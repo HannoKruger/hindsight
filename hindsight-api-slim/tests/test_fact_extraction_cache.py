@@ -139,6 +139,37 @@ async def test_a_different_mission_is_extracted_again():
 
 
 @pytest.mark.asyncio
+async def test_another_bank_never_receives_a_cached_extraction():
+    from hindsight_api.engine.memory_engine import _current_bank_id
+
+    llm = _llm()
+    config = _config()
+
+    first_bank = _current_bank_id.set("bank-a")
+    try:
+        await _extract_chunk(llm, config)
+    finally:
+        _current_bank_id.reset(first_bank)
+    second_bank = _current_bank_id.set("bank-b")
+    try:
+        await _extract_chunk(llm, config)
+    finally:
+        _current_bank_id.reset(second_bank)
+
+    assert llm.call.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_different_extraction_mode_is_extracted_again():
+    llm = _llm()
+
+    await _extract_chunk(llm, _config(retain_extraction_mode="concise"))
+    await _extract_chunk(llm, _config(retain_extraction_mode="verbose"))
+
+    assert llm.call.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_a_refused_chunk_is_not_cached():
     llm = _llm(refuse_on_first_call_for="Alpha")
     config = _config()

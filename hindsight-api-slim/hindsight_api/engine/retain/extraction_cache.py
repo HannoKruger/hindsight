@@ -31,6 +31,8 @@ def _schema_fingerprint(response_schema: Any) -> str:
 
 def chunk_extraction_key(
     *,
+    schema: str | None,
+    bank_id: str | None,
     llm_config: Any,
     system_prompt: str,
     response_schema: Any,
@@ -43,6 +45,7 @@ def chunk_extraction_key(
     temperature: float | None,
     strict_schema: bool | None,
     max_completion_tokens: int | None,
+    parsing_settings: dict[str, Any],
 ) -> str:
     """Identify one extraction by everything that decides what the model is asked.
 
@@ -50,8 +53,13 @@ def chunk_extraction_key(
     is often re-claimed with a different set of folded peers, which renumbers its
     chunks without changing their text, and the position does not change which facts
     a chunk holds.
+
+    The tenant schema and bank are part of the key so one bank never receives
+    another's extraction, and response timing cannot reveal what another bank saved.
     """
     identity = {
+        "schema": schema,
+        "bank_id": bank_id,
         "provider": getattr(llm_config, "provider", None),
         "model": getattr(llm_config, "model", None),
         "base_url": getattr(llm_config, "base_url", None),
@@ -66,6 +74,7 @@ def chunk_extraction_key(
         "temperature": temperature,
         "strict_schema": strict_schema,
         "max_completion_tokens": max_completion_tokens,
+        "parsing_settings": parsing_settings,
     }
     encoded = json.dumps(identity, sort_keys=True, default=str).encode()
     return hashlib.sha256(encoded).hexdigest()

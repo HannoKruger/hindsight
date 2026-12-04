@@ -1353,8 +1353,12 @@ async def _extract_facts_from_chunk(
     extraction_mode = config.retain_extraction_mode
     extract_causal_links = config.retain_extract_causal_links
 
+    from ..memory_engine import get_current_bank_id, get_current_schema
+
     mission_preamble = _retain_mission_preamble(config)
     cache_key = chunk_extraction_key(
+        schema=get_current_schema(),
+        bank_id=get_current_bank_id(),
         llm_config=llm_config,
         system_prompt=prompt,
         response_schema=response_schema,
@@ -1367,6 +1371,12 @@ async def _extract_facts_from_chunk(
         temperature=config.llm_temperature_retain,
         strict_schema=config.llm_strict_schema_retain,
         max_completion_tokens=config.retain_max_completion_tokens,
+        parsing_settings={
+            "extraction_mode": config.retain_extraction_mode,
+            "extract_causal_links": config.retain_extract_causal_links,
+            "entity_labels": config.entity_labels,
+            "entities_allow_free_form": config.entities_allow_free_form,
+        },
     )
     cached_facts = chunk_extraction_cache.get(cache_key)
     if cached_facts is not None:
