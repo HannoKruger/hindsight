@@ -1323,6 +1323,52 @@ def _coerce_fact_response(response: Any) -> dict[str, Any] | None:
     return None
 
 
+def _bank_scoped_extraction_key(
+    *,
+    config,
+    llm_config: "LLMConfig",
+    system_prompt: str,
+    response_schema: Any,
+    chunk: str,
+    event_date: datetime | None,
+    context: str,
+    metadata: dict[str, str] | None,
+    agent_name: str | None,
+    mission_preamble: str,
+) -> str | None:
+    """Cache key for one chunk extraction, or None when no bank is bound.
+
+    Without a bank, unrelated callers would share one cache scope, so they skip the cache.
+    """
+    from ..memory_engine import get_current_bank_id, get_current_schema
+
+    bank_id = get_current_bank_id()
+    if bank_id is None:
+        return None
+    return chunk_extraction_key(
+        schema=get_current_schema(),
+        bank_id=bank_id,
+        llm_config=llm_config,
+        system_prompt=system_prompt,
+        response_schema=response_schema,
+        chunk=chunk,
+        event_date=event_date,
+        context=context,
+        metadata=metadata,
+        agent_name=agent_name,
+        mission_preamble=mission_preamble,
+        temperature=config.llm_temperature_retain,
+        strict_schema=config.llm_strict_schema_retain,
+        max_completion_tokens=config.retain_max_completion_tokens,
+        parsing_settings={
+            "extraction_mode": config.retain_extraction_mode,
+            "extract_causal_links": config.retain_extract_causal_links,
+            "entity_labels": config.entity_labels,
+            "entities_allow_free_form": config.entities_allow_free_form,
+        },
+    )
+
+
 async def _extract_facts_from_chunk(
     chunk: str,
     chunk_index: int,
@@ -1353,12 +1399,9 @@ async def _extract_facts_from_chunk(
     extraction_mode = config.retain_extraction_mode
     extract_causal_links = config.retain_extract_causal_links
 
-    from ..memory_engine import get_current_bank_id, get_current_schema
-
     mission_preamble = _retain_mission_preamble(config)
-    cache_key = chunk_extraction_key(
-        schema=get_current_schema(),
-        bank_id=get_current_bank_id(),
+    cache_key = _bank_scoped_extraction_key(
+        config=config,
         llm_config=llm_config,
         system_prompt=prompt,
         response_schema=response_schema,
@@ -1368,17 +1411,8 @@ async def _extract_facts_from_chunk(
         metadata=metadata,
         agent_name=agent_name,
         mission_preamble=mission_preamble,
-        temperature=config.llm_temperature_retain,
-        strict_schema=config.llm_strict_schema_retain,
-        max_completion_tokens=config.retain_max_completion_tokens,
-        parsing_settings={
-            "extraction_mode": config.retain_extraction_mode,
-            "extract_causal_links": config.retain_extract_causal_links,
-            "entity_labels": config.entity_labels,
-            "entities_allow_free_form": config.entities_allow_free_form,
-        },
     )
-    cached_facts = chunk_extraction_cache.get(cache_key)
+    cached_facts = None if cache_key is None else chunk_extraction_cache.get(cache_key)
     if cached_facts is not None:
         logger.info(f"Reusing extracted facts for chunk {chunk_index + 1}/{total_chunks} from an earlier attempt")
         return cached_facts, TokenUsage()
@@ -1692,7 +1726,8 @@ async def _extract_facts_from_chunk(
                 )
                 continue
 
-            chunk_extraction_cache.put(cache_key, chunk_facts)
+            if cache_key is not None:
+                chunk_extraction_cache.put(cache_key, chunk_facts)
             return chunk_facts, usage
 
         except BadRequestError as e:

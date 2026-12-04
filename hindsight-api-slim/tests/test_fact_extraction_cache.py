@@ -32,6 +32,15 @@ _SENTENCES = [
 
 
 @pytest.fixture(autouse=True)
+def _bound_bank():
+    from hindsight_api.engine.memory_engine import _current_bank_id
+
+    token = _current_bank_id.set("test-bank")
+    yield
+    _current_bank_id.reset(token)
+
+
+@pytest.fixture(autouse=True)
 def _patch_prompt_builder():
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
@@ -157,6 +166,24 @@ async def test_another_bank_never_receives_a_cached_extraction():
         _current_bank_id.reset(second_bank)
 
     assert llm.call.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_without_a_bound_bank_nothing_is_cached():
+    from hindsight_api.engine.memory_engine import _current_bank_id
+
+    llm = _llm()
+    config = _config()
+
+    unbound = _current_bank_id.set(None)
+    try:
+        await _extract_chunk(llm, config)
+        await _extract_chunk(llm, config)
+    finally:
+        _current_bank_id.reset(unbound)
+
+    assert llm.call.call_count == 2
+    assert len(chunk_extraction_cache) == 0
 
 
 @pytest.mark.asyncio
