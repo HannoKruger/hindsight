@@ -428,6 +428,60 @@ async def test_claim_waits_for_a_processing_peer(backend, bank):
     assert _own(rows, bank) == [], "a document with a retain in flight must yield nothing"
 
 
+async def _age_operation(backend, operation_id: str, seconds: int) -> None:
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE async_operations SET created_at = now() - make_interval(secs => $2) WHERE operation_id = $1",
+            uuid.UUID(operation_id),
+            seconds,
+        )
+
+
+@pytest.mark.asyncio
+async def test_settle_holds_a_young_document_retain_but_not_others(backend, bank):
+    """A document retain waits out the settle window; a multi-document batch does not."""
+    young = await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "one"}])
+    batch = await _insert_retain_op(backend, bank, None, contents=[{"content": "no document"}])
+
+    rows = await _claiming(
+        backend,
+        lambda conn: backend.ops.claim_tasks(
+            conn, "async_operations", "w1", {}, _UNBOUNDED_CLAIM, document_settle_seconds=600
+        ),
+    )
+
+    claimed = _own(rows, bank)
+    assert young not in claimed
+    assert batch in claimed
+
+
+@pytest.mark.asyncio
+async def test_settled_document_retain_folds_the_turns_queued_behind_it(backend, bank):
+    """Once the oldest append is old enough it is claimed, and its young peers fold into it."""
+    first = await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "one"}])
+    second = await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "two"}])
+    third = await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "three"}])
+    await _age_operation(backend, first, 900)
+
+    poller = _poller(backend, "w-settle")
+
+    async def claim_and_fold(conn):
+        rows = await backend.ops.claim_tasks(
+            conn, "async_operations", "w-settle", {}, _UNBOUNDED_CLAIM, document_settle_seconds=600
+        )
+        own_rows = [row for row in rows if row["bank_id"] == bank]
+        folds = {}
+        for row in own_rows:
+            payload = row["task_payload"]
+            task_dict = json.loads(payload) if isinstance(payload, str) else payload
+            folds[str(row["operation_id"])] = await poller._fold_retain_peers(conn, "async_operations", row, task_dict)
+        return folds
+
+    folds = await _claiming(backend, claim_and_fold)
+
+    assert folds == {first: [second, third]}
+
+
 @pytest.mark.asyncio
 async def test_fetch_foldable_peers_returns_submission_order(backend, bank):
     first = await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "one"}])

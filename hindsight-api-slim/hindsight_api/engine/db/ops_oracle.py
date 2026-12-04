@@ -1405,8 +1405,11 @@ class OracleOps(DataAccessOps):
         shared_limit,
         *,
         consolidation_bank_priority=None,
+        document_settle_seconds=0,
     ):
         """Oracle two-step claiming to avoid ORA-02014 with NOT EXISTS + FOR UPDATE."""
+        if document_settle_seconds > 0:
+            raise NotImplementedError("HINDSIGHT_API_RETAIN_DOCUMENT_SETTLE_SECONDS is supported on PostgreSQL only")
         all_rows = []
         claimed_ids = []
 

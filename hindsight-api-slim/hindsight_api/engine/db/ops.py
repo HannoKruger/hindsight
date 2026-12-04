@@ -25,7 +25,7 @@ from .base import DatabaseConnection
 from .result import ResultRow
 
 
-def document_serialization_sql(table: str, alias: str) -> str:
+def document_serialization_sql(table: str, alias: str, settle_seconds: int = 0) -> str:
     """SQL predicate keeping one document to a single in-flight retain.
 
     A retain that targets exactly one document carries it in
@@ -56,12 +56,22 @@ def document_serialization_sql(table: str, alias: str) -> str:
     fragment carries no SQL comments on purpose — it is rewritten for Oracle by
     regex (``db/oracle.py``).
 
+    ``settle_seconds`` holds a candidate until it is that old. Peers queued behind
+    it in the meantime fold into its execution, so a client that saves a session
+    after every turn pays for one extraction per burst instead of one per turn. The
+    age clause uses PostgreSQL's ``make_interval``, so only the PostgreSQL backend
+    passes a non-zero value.
+
     Args:
         table: Fully-qualified async_operations table.
         alias: Alias of the outer candidate row in the calling query.
+        settle_seconds: Minimum age of a candidate before it can be claimed.
     """
+    settle_clause = (
+        f"{alias}.created_at <= NOW() - make_interval(secs => {int(settle_seconds)}) AND " if settle_seconds > 0 else ""
+    )
     return f"""
-        ({alias}.serialization_key IS NULL OR NOT EXISTS (
+        ({alias}.serialization_key IS NULL OR {settle_clause}NOT EXISTS (
             SELECT 1 FROM {table} doc_peer
             WHERE doc_peer.bank_id = {alias}.bank_id
               AND doc_peer.serialization_key = {alias}.serialization_key
@@ -751,6 +761,7 @@ class DataAccessOps(ABC):
         shared_limit: int,
         *,
         consolidation_bank_priority: dict[str, int] | None = None,
+        document_settle_seconds: int = 0,
     ) -> list[ResultRow]:
         """Claim pending tasks from the async_operations table.
 

@@ -597,6 +597,7 @@ class WorkerPoller:
                 reserved_limits,
                 shared_limit,
                 consolidation_bank_priority=self._consolidation_bank_priority,
+                document_settle_seconds=get_config().retain_document_settle_seconds,
             )
 
             if not all_rows:

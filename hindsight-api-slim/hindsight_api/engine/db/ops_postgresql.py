@@ -1601,9 +1601,11 @@ class PostgreSQLOps(DataAccessOps):
         shared_limit,
         *,
         consolidation_bank_priority=None,
+        document_settle_seconds=0,
     ):
         all_rows = []
         claimed_ids = []
+        document_serialization = document_serialization_sql(table, "o", settle_seconds=document_settle_seconds)
 
         # --- Phase 1: claim from reserved pools ---
         for op_type, limit in reserved_limits.items():
@@ -1637,7 +1639,7 @@ class PostgreSQLOps(DataAccessOps):
                       AND o.operation_type = $1
                       AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
                       AND {graph_maintenance_bank_serialization_sql(table, "o")}
-                      AND {document_serialization_sql(table, "o")}
+                      AND {document_serialization}
                     ORDER BY o.created_at
                     LIMIT $2
                     FOR UPDATE SKIP LOCKED
@@ -1667,7 +1669,7 @@ class PostgreSQLOps(DataAccessOps):
                       AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
                       AND o.operation_id != ALL($1::uuid[])
                       AND {graph_maintenance_bank_serialization_sql(table, "o")}
-                      AND {document_serialization_sql(table, "o")}
+                      AND {document_serialization}
                     ORDER BY o.created_at
                     LIMIT $2
                     FOR UPDATE SKIP LOCKED
@@ -1685,7 +1687,7 @@ class PostgreSQLOps(DataAccessOps):
                       AND o.operation_type != 'consolidation'
                       AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
                       AND {graph_maintenance_bank_serialization_sql(table, "o")}
-                      AND {document_serialization_sql(table, "o")}
+                      AND {document_serialization}
                     ORDER BY o.created_at
                     LIMIT $1
                     FOR UPDATE SKIP LOCKED

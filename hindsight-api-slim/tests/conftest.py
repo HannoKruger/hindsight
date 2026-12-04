@@ -82,6 +82,20 @@ async def _teardown_memory_engine(mem: MemoryEngine) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _empty_chunk_extraction_cache():
+    """Tests reuse the same chunk text with different mocked answers.
+
+    The extraction cache is process-wide, so without this one test's answer would be
+    served to the next and its mocked LLM would never be called.
+    """
+    from hindsight_api.engine.retain.extraction_cache import chunk_extraction_cache
+
+    chunk_extraction_cache.clear()
+    yield
+    chunk_extraction_cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def _cleanup_leaked_span_recorders():
     """Fail-safe for the process-global LLM-trace recorder registry (#2229).
 

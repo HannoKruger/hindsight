@@ -27,6 +27,7 @@ from .entity_labels import (
     is_label_entity,
     parse_entity_labels,
 )
+from .extraction_cache import chunk_extraction_cache, chunk_extraction_key
 
 
 def _extract_map_entities(
@@ -1352,6 +1353,26 @@ async def _extract_facts_from_chunk(
     extraction_mode = config.retain_extraction_mode
     extract_causal_links = config.retain_extract_causal_links
 
+    mission_preamble = _retain_mission_preamble(config)
+    cache_key = chunk_extraction_key(
+        llm_config=llm_config,
+        system_prompt=prompt,
+        response_schema=response_schema,
+        chunk=chunk,
+        event_date=event_date,
+        context=context,
+        metadata=metadata,
+        agent_name=agent_name,
+        mission_preamble=mission_preamble,
+        temperature=config.llm_temperature_retain,
+        strict_schema=config.llm_strict_schema_retain,
+        max_completion_tokens=config.retain_max_completion_tokens,
+    )
+    cached_facts = chunk_extraction_cache.get(cache_key)
+    if cached_facts is not None:
+        logger.info(f"Reusing extracted facts for chunk {chunk_index + 1}/{total_chunks} from an earlier attempt")
+        return cached_facts, TokenUsage()
+
     # Build user message — the bank mission rides here (not in the cached prefix).
     user_message = _build_user_message(
         chunk,
@@ -1361,7 +1382,7 @@ async def _extract_facts_from_chunk(
         context,
         metadata,
         agent_name,
-        mission_preamble=_retain_mission_preamble(config),
+        mission_preamble=mission_preamble,
     )
 
     # Opt into context caching when the provider supports it. The prompt and
@@ -1661,6 +1682,7 @@ async def _extract_facts_from_chunk(
                 )
                 continue
 
+            chunk_extraction_cache.put(cache_key, chunk_facts)
             return chunk_facts, usage
 
         except BadRequestError as e:
