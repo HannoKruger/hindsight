@@ -2817,8 +2817,6 @@ def _build_observations_for_llm(
             if sf is None:
                 continue
             sf_data: dict[str, Any] = {"text": sf.text}
-            if sf.context:
-                sf_data["context"] = sf.context
             if sf.occurred_start:
                 sf_data["occurred_start"] = sf.occurred_start
             if sf.occurred_end:
@@ -2830,6 +2828,24 @@ def _build_observations_for_llm(
             obs_data["source_memories"] = source_memories
         obs_list.append(obs_data)
     return obs_list
+
+
+def _observations_prompt_text(
+    observations: "list[MemoryFact]",
+    source_facts: "dict[str, MemoryFact]",
+) -> str:
+    """Existing observations as compact JSON, the bulk of every consolidation prompt.
+
+    Source facts leave out their retain context: it is one sentence per document, repeated on
+    every fact, and was a fifth of the payload. Pretty-printing was another tenth.
+    """
+    if not observations:
+        return "[]"
+    return json.dumps(
+        _build_observations_for_llm(observations, source_facts),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def _dedupe_updates(updates: list[_UpdateAction], *, batch_label: str) -> list[_UpdateAction]:
@@ -2882,11 +2898,7 @@ async def _consolidate_batch_with_llm(
     """Single LLM call for a batch of facts against a pooled set of observations."""
     if config is None:
         raise ValueError("config is required for _consolidate_batch_with_llm")
-    if union_observations:
-        obs_list = _build_observations_for_llm(union_observations, union_source_facts)
-        observations_text = json.dumps(obs_list, indent=2, ensure_ascii=False)
-    else:
-        observations_text = "[]"
+    observations_text = _observations_prompt_text(union_observations, union_source_facts)
 
     def _fact_line(m: dict[str, Any]) -> str:
         text = f"[{m['id']}] {m['text']}"
