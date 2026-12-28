@@ -35,6 +35,7 @@ from ...config import get_config
 from ...worker.stage import set_stage
 from ..db import DatabaseBackend
 from ..db_utils import acquire_with_retry
+from ..llm_interface import ProviderRateLimitResetError
 from ..llm_trace import (
     record_created_memory_ids,
     record_source_memory_ids,
@@ -3025,6 +3026,10 @@ async def _consolidate_batch_with_llm(
                 obs_count=len(union_observations),
                 prompt_chars=len(system_prompt) + len(user_content),
             )
+        except ProviderRateLimitResetError:
+            # A refusal until a known time says nothing about these memories. Counting it as a
+            # failure would bisect the batch and stamp consolidation_failed_at on every one of them.
+            raise
         except Exception as exc:
             last_exc = exc
             logger.warning(

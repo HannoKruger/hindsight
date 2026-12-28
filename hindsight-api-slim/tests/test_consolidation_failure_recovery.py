@@ -7,12 +7,14 @@ and focus exclusively on the consolidation code paths.
 """
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
 
 from hindsight_api.engine.consolidation.consolidator import run_consolidation_job
+from hindsight_api.engine.llm_interface import ProviderRateLimitResetError
 from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.providers.mock_llm import MockLLM
 from hindsight_api.engine.task_backend import SyncTaskBackend
@@ -257,6 +259,37 @@ class TestConsolidationFailedAt:
 
         assert row["consolidated_at"] is None, "consolidated_at must NOT be set for a permanently failed memory"
         assert row["consolidation_failed_at"] is not None, "consolidation_failed_at must be set"
+
+        await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    @pytest.mark.memory_backend_incompatible
+    async def test_a_refusal_until_a_known_time_leaves_memories_waiting(
+        self, memory_no_llm_verify: MemoryEngine, request_context
+    ):
+        """The job ends with the refusal, so the worker defers it, and the memories are picked up by the next run."""
+        bank_id = f"test-refused-{uuid.uuid4().hex[:8]}"
+        await memory_no_llm_verify.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        async with memory_no_llm_verify._pool.acquire() as conn:
+            await _insert_memories(conn, bank_id, ["Erin bakes bread.", "Frank repairs clocks."])
+
+        def refuse(messages, scope):
+            raise ProviderRateLimitResetError(retry_at=datetime.now(UTC) + timedelta(minutes=5), message="busy")
+
+        refusing_llm = MockLLM(provider="mock", api_key="", base_url="", model="mock-model")
+        refusing_llm.set_response_callback(refuse)
+        _inject_mock_llm(memory_no_llm_verify, refusing_llm)
+        with pytest.raises(ProviderRateLimitResetError):
+            await run_consolidation_job(
+                memory_engine=memory_no_llm_verify, bank_id=bank_id, request_context=request_context
+            )
+
+        _inject_mock_llm(memory_no_llm_verify, _make_always_success_mock_llm())
+        result = await run_consolidation_job(
+            memory_engine=memory_no_llm_verify, bank_id=bank_id, request_context=request_context
+        )
+        assert result["memories_processed"] == 2
+        assert result["memories_failed"] == 0
 
         await memory_no_llm_verify.delete_bank(bank_id, request_context=request_context)
 

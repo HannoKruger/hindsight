@@ -1,10 +1,12 @@
 """Tests for consolidation retry budget configurability (issue #1042)."""
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from hindsight_api.engine.consolidation.consolidator import _consolidate_batch_with_llm
+from hindsight_api.engine.llm_interface import ProviderRateLimitResetError
 
 
 @pytest.fixture
@@ -57,6 +59,22 @@ class TestConsolidationRetryBudget:
         )
         assert result.failed
         assert mock_llm_config.call.call_count == 5
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_until_a_known_time_reaches_the_worker(self, mock_llm_config, mock_config):
+        """The worker defers the operation; reporting a failed batch would mark its memories failed for good."""
+        refusal = ProviderRateLimitResetError(retry_at=datetime.now(UTC) + timedelta(minutes=5), message="busy")
+        mock_llm_config.call.side_effect = refusal
+        with pytest.raises(ProviderRateLimitResetError) as raised:
+            await _consolidate_batch_with_llm(
+                llm_config=mock_llm_config,
+                memories=[{"id": "m1", "text": "test"}],
+                union_observations=[],
+                union_source_facts={},
+                config=mock_config,
+            )
+        assert raised.value.retry_at == refusal.retry_at
+        assert mock_llm_config.call.call_count == 1
 
     @pytest.mark.asyncio
     async def test_max_retries_threaded_to_call(self, mock_llm_config, mock_config):
