@@ -12251,6 +12251,7 @@ class MemoryEngine(MemoryEngineInterface):
                     tag_groups=tag_groups,
                     exclude_ids=exclude_mental_model_ids,
                     last_memory_write_at=last_memory_write_at,
+                    content_max_tokens=config.reflect_mental_model_max_tokens,
                 )
 
         # Get reflect source facts config (hierarchical: env → tenant → bank)

@@ -14,6 +14,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from ..token_encoding import truncate_to_tokens
+
 if TYPE_CHECKING:
     from asyncpg import Connection
 
@@ -21,6 +23,17 @@ if TYPE_CHECKING:
     from ..memory_engine import MemoryEngine
 
 logger = logging.getLogger(__name__)
+
+PAGE_CUT_NOTICE = "\n\n[This page is longer. Search observations or recall for the rest.]"
+
+
+def _cut_page(content: str | None, max_tokens: int) -> str | None:
+    if not content or max_tokens < 0:
+        return content
+    truncation = truncate_to_tokens(content, max_tokens)
+    if truncation.original_tokens <= max_tokens:
+        return content
+    return truncation.text + PAGE_CUT_NOTICE
 
 
 #: Retrieval plumbing that the reflect agent never reads, dropped from tool
@@ -97,6 +110,7 @@ async def tool_search_mental_models(
     tag_groups: "list | None" = None,
     exclude_ids: list[str] | None = None,
     last_memory_write_at: datetime | None = None,
+    content_max_tokens: int = -1,
 ) -> dict[str, Any]:
     """
     Search user-curated mental models by semantic similarity.
@@ -115,6 +129,7 @@ async def tool_search_mental_models(
         exclude_ids: Optional list of mental model IDs to exclude (e.g., when refreshing a mental model)
         last_memory_write_at: The bank's newest memory write, resolved once per reflect. Skips the
             per-model staleness query for any model refreshed at or after it.
+        content_max_tokens: Token cap per model's content (-1 = whole content)
 
     Returns:
         Dict with matching mental models including content and freshness info
@@ -187,7 +202,7 @@ async def tool_search_mental_models(
             {
                 "id": str(row["id"]),
                 "name": row["name"],
-                "content": row["content"],
+                "content": _cut_page(row["content"], content_max_tokens),
                 "tags": row["tags"] or [],
                 "relevance": round(row["relevance"], 4),
                 "updated_at": last_refreshed_at.isoformat() if last_refreshed_at else None,

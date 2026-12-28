@@ -1873,6 +1873,7 @@ export HINDSIGHT_API_OBSERVATIONS_MISSION="Observations are recurring patterns i
 | `HINDSIGHT_API_REFLECT_WALL_TIMEOUT` | Wall-clock timeout in seconds for the entire reflect operation. If exceeded, the request returns HTTP 504. | `300` |
 | `HINDSIGHT_API_REFLECT_MISSION` | Global reflect mission (identity and reasoning framing). Overridden per bank via config API. | - |
 | `HINDSIGHT_API_REFLECT_SOURCE_FACTS_MAX_TOKENS` | Token budget for source facts in `search_observations` during reflect. `-1` disables source facts (default), `0` enables with no limit, `>0` enables with a token budget. Hierarchical — can be overridden per bank via config API. | `-1` |
+| `HINDSIGHT_API_REFLECT_MENTAL_MODEL_MAX_TOKENS` | Token cap per mental model in `search_mental_models` during reflect. A longer one is cut and the agent is told to search for the rest. `-1` sends whole mental models (default). Set it on slow or small-context models, where a few long pages fill the prompt. | `-1` |
 
 #### Internal recall (used by mental model refresh)
 

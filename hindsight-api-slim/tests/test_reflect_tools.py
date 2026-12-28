@@ -6,8 +6,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from hindsight_api.config import HindsightConfig
 from hindsight_api.engine.reflect.agent import _execute_tool, _summarize_input
 from hindsight_api.engine.reflect.tools import (
+    PAGE_CUT_NOTICE,
     _document_metadata_from_retain_params,
     tool_expand,
     tool_search_mental_models,
@@ -124,6 +126,51 @@ async def test_tool_search_mental_models_exact_empty_scope_selects_global_models
     assert "(tags IS NULL OR tags = '{}')" in re.sub(r"\s+", " ", query).strip()
     assert args == ["test-global-mental-model-scope", "[0.1, 0.2]", 5]
     assert result["mental_models"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "cap", "expected"),
+    [
+        ("word " * 50, 10, "word" + " word" * 9 + PAGE_CUT_NOTICE),
+        ("word " * 50, -1, "word " * 50),
+        ("Short page.", 10, "Short page."),
+        (None, 10, None),
+    ],
+    ids=["long page is cut", "no cap", "short page is whole", "empty page"],
+)
+async def test_tool_search_mental_models_caps_each_page(content: str | None, cap: int, expected: str | None) -> None:
+    model_id = uuid.uuid4()
+    row = {
+        "id": model_id,
+        "name": "Deploys",
+        "content": content,
+        "tags": [],
+        "last_refreshed_at": None,
+        "last_memory_seen_at": None,
+        "trigger": None,
+        "relevance": 0.5,
+    }
+    conn = MagicMock()
+    conn.fetch = AsyncMock(return_value=[row])
+    memory_engine = MagicMock()
+    memory_engine.compute_mental_models_are_stale = AsyncMock(return_value={str(model_id): False})
+
+    result = await tool_search_mental_models(
+        memory_engine=memory_engine,
+        conn=conn,
+        bank_id="test-mental-model-cap",
+        query="deploys",
+        query_embedding=[0.1, 0.2],
+        content_max_tokens=cap,
+    )
+
+    assert [model["content"] for model in result["mental_models"]] == [expected]
+
+
+def test_mental_model_cap_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HINDSIGHT_API_REFLECT_MENTAL_MODEL_MAX_TOKENS", "3000")
+    assert HindsightConfig.from_env().reflect_mental_model_max_tokens == 3000
 
 
 @pytest.mark.asyncio
