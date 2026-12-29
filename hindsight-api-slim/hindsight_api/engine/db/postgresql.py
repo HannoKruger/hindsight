@@ -20,6 +20,27 @@ from .pool_instrumentation import PoolStats, instrument_acquire
 
 logger = logging.getLogger(__name__)
 
+
+class PooledConnection(asyncpg.Connection):
+    """A connection whose socket closes even when ``close()`` itself is cancelled.
+
+    asyncpg's ``close()`` marks the protocol as closing before it waits. A second
+    cancellation during that wait makes it call ``abort()``, which returns early on a
+    protocol that is already closing. The pool then forgets the connection while the
+    server keeps it open, until the server has none left for anyone.
+    """
+
+    __slots__ = ()
+
+    async def close(self, *, timeout: float | None = None) -> None:
+        transport = self._transport
+        try:
+            await super().close(timeout=timeout)
+        except BaseException:
+            transport.abort()
+            raise
+
+
 # GUC names this server rejected as unknown. Process-wide and never cleared: the
 # server's extension set does not change under a running process, and re-probing
 # would reintroduce the per-acquire cost this exists to avoid.
@@ -263,6 +284,7 @@ class PostgreSQLBackend(DatabaseBackend):
             timeout=acquire_timeout,
             init=pool_init,
             setup=pool_setup,
+            connection_class=PooledConnection,
         )
         logger.info(
             f"PostgreSQL pool created (min={min_size}, max={max_size}, "
