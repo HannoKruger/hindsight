@@ -33,7 +33,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 import httpx
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI, LengthFinishReasonError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, LengthFinishReasonError
 
 from hindsight_api.config import DEFAULT_LLM_TIMEOUT, ENV_LLM_TIMEOUT
 from hindsight_api.engine.bank_attribution import apply_bank_attribution
@@ -529,6 +529,35 @@ def _raise_provider_quota_defer(
         message=(
             f"Provider quota exhausted ({provider}/{model}, scope={scope}); retry at {retry_at.isoformat()}: {summary}"
         ),
+    ) from e
+
+
+# A model host that is off or restarting gives no time to come back at.
+UNREACHABLE_RETRY_DELAY = timedelta(minutes=5)
+
+# LiteLLM reports a host it cannot connect to as its own 500.
+_PROXY_UNREACHABLE_MARKER = "Connection error"
+
+
+def _is_provider_unreachable(e: APIConnectionError | APIStatusError) -> bool:
+    """Whether nothing answered at all, which says nothing about the request itself.
+
+    A timeout is excluded: a smaller request can still succeed, so callers must see it.
+    """
+    if isinstance(e, APIStatusError):
+        return e.status_code == 500 and _PROXY_UNREACHABLE_MARKER in _status_error_body_text(e)
+    return not isinstance(e, APITimeoutError)
+
+
+def _raise_provider_unreachable_defer(
+    e: APIConnectionError | APIStatusError, *, provider: str, model: str, scope: str
+) -> None:
+    if not _is_provider_unreachable(e):
+        return
+    retry_at = datetime.now(UTC) + UNREACHABLE_RETRY_DELAY
+    raise ProviderRateLimitResetError(
+        retry_at=retry_at,
+        message=f"Provider unreachable ({provider}/{model}, scope={scope}); retry at {retry_at.isoformat()}: {e}",
     ) from e
 
 
@@ -1190,6 +1219,7 @@ class OpenAICompatibleLLM(LLMInterface):
                     continue
                 else:
                     logger.error(f"Connection error after {max_retries + 1} attempts: {str(e)}")
+                    _raise_provider_unreachable_defer(e, provider=self.provider, model=self.model, scope=scope)
                     raise
 
             except APIStatusError as e:
@@ -1257,6 +1287,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         f"API error after {max_retries + 1} attempts ({self.provider}/{self.model}, "
                         f"scope={scope}): {_summarize_status_error(e)}"
                     )
+                    _raise_provider_unreachable_defer(e, provider=self.provider, model=self.model, scope=scope)
                     raise
             except ProviderResponseError as e:
                 last_exception = e
@@ -1505,6 +1536,7 @@ class OpenAICompatibleLLM(LLMInterface):
                     f"Connection error in tool call after {max_retries + 1} attempts "
                     f"({self.provider}/{self.model}, scope={scope}): {str(e)}"
                 )
+                _raise_provider_unreachable_defer(e, provider=self.provider, model=self.model, scope=scope)
                 raise
 
             except APIStatusError as e:
@@ -1534,6 +1566,7 @@ class OpenAICompatibleLLM(LLMInterface):
                     f"API error in tool call after {max_retries + 1} attempts "
                     f"({self.provider}/{self.model}, scope={scope}): {_summarize_status_error(e)}"
                 )
+                _raise_provider_unreachable_defer(e, provider=self.provider, model=self.model, scope=scope)
                 raise
             except Exception:
                 raise
