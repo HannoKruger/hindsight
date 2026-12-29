@@ -23,42 +23,81 @@ import asyncio
 import io
 import json
 import logging
-import os
 import re
 import time
 from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable
+from types import SimpleNamespace
+from typing import Any, Callable, Literal
 from urllib.parse import parse_qs, urlparse, urlunparse
 
-import httpx
-from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, LengthFinishReasonError
+import aiohttp
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    LengthFinishReasonError,
+    Timeout,
+)
+from pydantic import ValidationError
 
-from hindsight_api.config import DEFAULT_LLM_TIMEOUT, ENV_LLM_TIMEOUT
+from hindsight_api.config import get_config
+from hindsight_api.engine.aiohttp_session import LoopLocalSession, UpstreamHTTPError, raise_for_status
+from hindsight_api.engine.azure_entra import openai_api_key
 from hindsight_api.engine.bank_attribution import apply_bank_attribution
 from hindsight_api.engine.cache_affinity import (
     CacheAffinityMode,
     apply_cache_affinity,
+    apply_opencode_session,
     parse_cache_affinity,
     resolve_cache_affinity,
 )
 from hindsight_api.engine.llm_interface import (
-    LLM_TOOL_CHOICE_AUTO,
     SPEND_LIMIT_RETRY_DELAY,
     LLMInterface,
-    LLMToolChoice,
-    LLMToolChoiceMode,
     OutputTooLongError,
+    ProviderContentPolicyError,
     ProviderRateLimitResetError,
     is_spend_limit_error,
 )
-from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
+from hindsight_api.engine.llm_trace import LLMResponseUsage, current_response_usage, stash_response_usage
+from hindsight_api.engine.llm_transport import (
+    build_aiohttp_timeout,
+    build_sdk_timeout,
+    describe_llm_error,
+)
+from hindsight_api.engine.llm_wrapper import parse_llm_json, validate_reply
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
-from hindsight_api.engine.response_models import LLMToolCall, LLMToolCallResult, TokenUsage
-from hindsight_api.engine.structured_output import strict_json_schema
+from hindsight_api.engine.providers.openai_compatible_headers import (
+    with_openai_compatible_user_agent,
+    with_openrouter_attribution,
+)
+from hindsight_api.engine.providers.tools_via_schema import native_call_reply, with_schema_on_turn
+from hindsight_api.engine.remote_retry import jittered_backoff
+from hindsight_api.engine.response_models import (
+    BatchRequest,
+    BatchRequestCounts,
+    BatchResult,
+    BatchStatus,
+    BatchSubmission,
+    TokenUsage,
+)
+from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
 from hindsight_api.metrics import get_metrics_collector
 from hindsight_api.worker.stage import set_stage
+
+from ..response_models import LLMCallResult
+
+# The line that introduces the schema pasted into the prompt on the soft path. It was "You
+# must respond with valid JSON matching this schema:", and Gemma 4 on vLLM, writing retain
+# unconstrained, sometimes answered with the schema itself instead of the facts: 6 of 2,278
+# retain chunks. Worded as a description the answer must not repeat, 0 of 1,615.
+_SCHEMA_INSTRUCTION = (
+    "Respond with one JSON object holding your answer, shaped as this JSON Schema describes. "
+    "The schema is a description, not the answer: never repeat it."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +105,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_LLM_SEED = 4242
 JSON_MODE_USER_HINT = "Return valid json only."
 DEFAULT_VERIFICATION_MAX_COMPLETION_TOKENS = 512
+OPENAI_BATCH_ENDPOINT: Literal["/v1/chat/completions"] = "/v1/chat/completions"
 
 
 def _validate_ollama_num_ctx(value: Any) -> int | None:
@@ -78,19 +118,6 @@ def _validate_ollama_num_ctx(value: Any) -> int | None:
         raise ValueError(f"ollama_num_ctx must be >= 1, got {value}")
     return value
 
-
-# Provider implementations that advertise tool_choice="required"
-# but silently ignore it: instead of forcing a tool call they return
-# finish_reason "stop"/"tool_calls" with an EMPTY tool_calls array and no error.
-# Reflect's agent loop then sees no tool call, runs synthesis with no retrieval,
-# and answers "I don't have information" even when the bank holds the answer.
-# See issues #1563 (LM Studio), #1179 (LM Studio + Qwen), #1877 (vLLM with
-# --enable-auto-tool-choice). The generic OpenAI provider is intentionally not
-# inferred from its URL: custom OpenAI-compatible endpoints can implement the
-# required-tool contract, and silently downgrading them changes request semantics.
-# llama-server (the "llamacpp" provider) honors "required" correctly and is
-# intentionally excluded (#1179).
-_TOOL_CHOICE_REQUIRED_UNSUPPORTED_PROVIDERS = frozenset({"lmstudio", "ollama"})
 
 # Local providers whose OpenAI-compatible surface always lives under a `/v1`
 # path (LM Studio: http://localhost:1234/v1, Ollama: http://localhost:11434/v1).
@@ -120,9 +147,11 @@ def _ensure_v1_base_url(base_url: str) -> str:
 class ProviderResponseError(RuntimeError):
     """Raised when a provider returns a success response without usable content."""
 
-    def __init__(self, message: str, *, retryable: bool = True):
+    def __init__(self, message: str, *, retryable: bool = True, served_by: str | None = None):
         super().__init__(message)
         self.retryable = retryable
+        # The upstream a gateway routed the call to (OpenRouter's response "provider").
+        self.served_by = served_by
 
 
 def _is_json(text: str) -> bool:
@@ -189,6 +218,36 @@ def _strip_code_fences(content: str) -> str:
     return candidate
 
 
+def parse_json_reply(content: str, response_format: Any, *, skip_validation: bool, complete: bool = True) -> Any:
+    """Decode and validate a structured reply, repairing small slips instead of paying for a retry.
+
+    A trailing comma or a raw newline inside a string used to fail ``json.loads`` and buy a
+    fresh generation, or fail the call outright; ``parse_llm_json`` fixes both locally (#7231).
+    Every provider's structured-reply path goes through here so they all repair the same way.
+
+    Repair only ever turns a would-be retry into a success. Pass ``complete=False`` for a reply
+    the provider reported as cut off (token cap): repairing it would close its brackets and hand
+    back partial data as a whole reply, so it is parsed strictly. A repaired reply that does not
+    fit the schema raises ``json.JSONDecodeError`` too, like the unparseable reply it came from,
+    so the caller's retry ladder still gets its fresh generation. Strict JSON that fails the
+    schema keeps raising ``ValidationError``.
+    """
+    text = _strip_code_fences(content)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        if not complete:
+            raise
+        data = parse_llm_json(text)  # raises JSONDecodeError when nothing can be recovered
+        if skip_validation:
+            return data
+        try:
+            return validate_reply(response_format, data)
+        except ValidationError as exc:
+            raise json.JSONDecodeError(f"repaired reply does not fit the schema: {exc}", text, 0) from exc
+    return data if skip_validation else validate_reply(response_format, data)
+
+
 # Reasoning/thinking tags emitted by extended-thinking models. Some providers
 # (e.g. MiniMax-M3) leak the chain-of-thought wrapped in these tags into the
 # response body instead of a separate reasoning_content field. Each entry is
@@ -213,9 +272,23 @@ def _strip_reasoning_tags(text: str) -> str:
     (e.g. a mental-model markdown blob from MiniMax-M3) leaks the raw
     ``<think>...</think>`` verbatim into stored memories.
 
-    Handles two cases:
-    1. Closed blocks: ``<think>...</think>`` removed wherever they appear.
-    2. Unclosed blocks: a dangling ``<think>`` with no closing tag (model output
+    Handles three cases:
+    1. Orphan close tag: ``reasoning</think>answer`` with no open tag. Chat
+       templates that prefill ``<think>`` into the generation prompt (Qwen3
+       thinking models, DeepSeek-R1-0528, Spark-X2.5) produce this whenever the
+       server runs without a reasoning parser, since the open tag was part of
+       the prompt rather than the completion. Everything up to the first close
+       tag is dropped, unless the response *starts* with ``{``, ``[`` or a code
+       fence -- there the close tag is a quoted literal, not a reasoning
+       boundary. The guard is deliberately that narrow: a stricter one (any
+       fence anywhere before the tag) would stop stripping the common case
+       where the reasoning itself drafts a fenced block. So a close tag quoted
+       inside an answer that opens with prose is still read as a boundary and
+       cuts the prose -- accepted, since it needs the model to talk about the
+       closing tag on its own, against leaking reasoning into every mental
+       model for this family of templates.
+    2. Closed blocks: ``<think>...</think>`` removed wherever they appear.
+    3. Unclosed blocks: a dangling ``<think>`` with no closing tag (model output
        truncated mid-thought) is removed to end-of-string, but only when it starts
        its own line (line-start, possibly indented). Inline occurrences (e.g. a
        JSON value quoting ``<think>`` verbatim) are real content and must be kept
@@ -230,7 +303,13 @@ def _strip_reasoning_tags(text: str) -> str:
     for open_tag, close_tag in _REASONING_TAG_PAIRS:
         open_re = re.escape(open_tag)
         close_re = re.escape(close_tag)
-        # Closed blocks first.
+        # Orphan close tag from a prefilled open tag (see case 1 above).
+        close_at = text.find(close_tag)
+        if close_at != -1:
+            head = text[:close_at]
+            if open_tag not in head and not head.lstrip().startswith(("{", "[", "```")):
+                text = text[close_at + len(close_tag) :]
+        # Closed blocks.
         text = re.sub(rf"{open_re}.*?{close_re}", "", text, flags=re.DOTALL)
         # Unclosed (truncated) blocks: strip only when the open tag starts its own
         # line, from there to end-of-string. The line-start anchor preserves inline
@@ -277,6 +356,22 @@ def _summarize_provider_error_payload(error: Any, max_len: int = 400) -> str:
     return summary
 
 
+# Finish reasons that positively say a generation ran to its own end. Repair is
+# gated on one of these because json_repair closes an unterminated string or list
+# by inventing the terminator, so repairing a body that may have been cut turns a
+# loud failure into a short answer reported as a complete one. A missing or
+# unrecognised reason is not evidence of completion.
+#
+# This is deliberately stricter than litellm_llm.py, which repairs any reply that was
+# not cut at "length". An explicit "length" raises before either
+# path reaches repair, so the gate's only remaining effect is to withhold repair from
+# a provider that omits or renames finish_reason — and those are exactly the proxies
+# and gateways this provider fronts. Losing the repair there is the cheaper mistake:
+# a JSONDecodeError is loud and the caller can split, while a silently short answer
+# is indistinguishable from a complete one. Same reasoning as #3827.
+COMPLETED_FINISH_REASONS = frozenset({"stop", "tool_calls", "function_call", "end_turn"})
+
+
 def _finish_reason_for_choice(choice: Any) -> Any:
     return _response_get(choice, "finish_reason")
 
@@ -286,7 +381,15 @@ def _message_for_choice(choice: Any) -> Any:
 
 
 def _message_content(message: Any) -> Any:
-    return _response_get(message, "content")
+    content = _response_get(message, "content")
+    # Mistral's reasoning models send content as typed blocks, e.g.
+    # [{"type": "thinking", ...}, {"type": "text", "text": "ok"}]. Keep the text
+    # blocks and drop the thinking ones; usage already counts the reasoning (#6758).
+    if isinstance(content, list):
+        return "".join(
+            _response_get(block, "text") or "" for block in content if _response_get(block, "type") == "text"
+        )
+    return content
 
 
 def _message_tool_calls(message: Any) -> Any:
@@ -295,6 +398,31 @@ def _message_tool_calls(message: Any) -> Any:
 
 def _message_refusal(message: Any) -> Any:
     return _response_get(message, "refusal")
+
+
+def _served_by(response: Any) -> str | None:
+    """The upstream a gateway such as OpenRouter served the call from, when it says."""
+    served_by = _response_get(response, "provider")
+    return served_by if isinstance(served_by, str) else None
+
+
+def _raise_if_generation_failed(response: Any, choice: Any, *, provider: str, model: str, scope: str) -> None:
+    # OpenRouter reports an upstream that died mid-generation as HTTP 200 with
+    # finish_reason="error" and the cause on the choice. That is a transport failure,
+    # not an answer: whatever content or tool calls it carries are partial, so it is
+    # retried like a 5xx instead of being read as "the model chose nothing" (#5612).
+    # LiteLLM rewrites this finish_reason to "stop" and keeps the original, and the
+    # error, under the choice's provider_specific_fields.
+    litellm_fields = _response_get(choice, "provider_specific_fields") or {}
+    if _finish_reason_for_choice(choice) == "error" or litellm_fields.get("native_finish_reason") == "error":
+        served_by = _served_by(response)
+        raise ProviderResponseError(
+            f"Provider ended generation with an error ({provider}/{model}, scope={scope}, "
+            f"finish_reason=error, served_by={served_by}): "
+            f"{_summarize_provider_error_payload(_response_get(choice, 'error') or litellm_fields.get('error'))}",
+            retryable=True,
+            served_by=served_by,
+        )
 
 
 def _first_choice_or_error(response: Any, *, provider: str, model: str, scope: str) -> Any:
@@ -315,11 +443,75 @@ def _first_choice_or_error(response: Any, *, provider: str, model: str, scope: s
             f"Provider returned no choices ({provider}/{model}, scope={scope})",
             retryable=True,
         )
-    return choices[0]
+    choice = choices[0]
+    _raise_if_generation_failed(response, choice, provider=provider, model=model, scope=scope)
+    return choice
 
 
-def _content_or_error(response: Any, *, provider: str, model: str, scope: str) -> tuple[str, Any]:
-    """Extract message.content while turning provider shape issues into useful errors."""
+def record_retried_attempt(
+    *,
+    provider: str,
+    model: str,
+    scope: str,
+    messages: list[dict[str, Any]],
+    error: BaseException,
+    started: float,
+) -> None:
+    """Trace a failed attempt that is about to be retried.
+
+    Any retried failure: an unusable or unparsable reply, a 429/5xx, a timeout, a dropped connection (#6630).
+
+    The final failure is traced by the wrapper, but a retried attempt otherwise leaves
+    only a log line: it was still billed (often for reasoning tokens), and counting
+    these per upstream is how a flaky gateway route is found (#5612).
+    """
+    from hindsight_api.tracing import get_span_recorder
+
+    usage = current_response_usage()
+    # Consumed here: a later attempt that dies before any reply (a timeout) would
+    # otherwise attach this attempt's tokens again and count them twice.
+    stash_response_usage(None)
+    duration = time.perf_counter() - started
+    get_metrics_collector().record_llm_call(
+        provider=provider,
+        model=model,
+        scope=scope,
+        duration=duration,
+        input_tokens=usage.input_tokens if usage else 0,
+        output_tokens=usage.output_tokens if usage else 0,
+        success=False,
+        cached_input_tokens=usage.cached_tokens if usage else 0,
+        thoughts_tokens=usage.thoughts_tokens if usage else 0,
+    )
+    get_span_recorder().record_llm_call(
+        provider=provider,
+        model=model,
+        scope=scope,
+        messages=messages,
+        response_content=None,
+        input_tokens=usage.input_tokens if usage else 0,
+        output_tokens=usage.output_tokens if usage else 0,
+        cached_tokens=usage.cached_tokens if usage else 0,
+        thoughts_tokens=usage.thoughts_tokens if usage else 0,
+        duration=duration,
+        error=error,
+        served_by=getattr(error, "served_by", None),
+    )
+
+
+def _is_openrouter(provider: str, base_url: str | None) -> bool:
+    """True for the openrouter provider and for openai pointed at an OpenRouter base URL."""
+    return provider == "openrouter" or urlparse(base_url or "").hostname == "openrouter.ai"
+
+
+def _content_or_error(
+    response: Any, *, provider: str, model: str, scope: str, response_format: Any = None
+) -> tuple[str, Any]:
+    """Extract message.content, turning provider shape issues into useful errors.
+
+    Raises ``OutputTooLongError`` on a token-limit truncation and
+    ``ProviderResponseError`` on every other unusable success shape.
+    """
 
     choice = _first_choice_or_error(response, provider=provider, model=model, scope=scope)
     message = _message_for_choice(choice)
@@ -331,33 +523,218 @@ def _content_or_error(response: Any, *, provider: str, model: str, scope: str) -
             retryable=True,
         )
 
+    # chat.completions.create() signals truncation only through finish_reason; unlike
+    # .parse(), it never raises LengthFinishReasonError for the handler in call() to convert.
+    # Checked before the content branch below: an empty response can still be a truncation,
+    # and reading it as empty content instead raises a *retryable* ProviderResponseError,
+    # which re-sends the same request against the same limit (#3811).
+    #
+    # Raised for every scope, not just the ones that recover from it. That matches the
+    # sibling OpenAI-shaped providers (litellm_llm, openai_responses_llm), and it means
+    # a truncated free-form answer — reflect synthesis, a mental-model page — now fails
+    # the call instead of being returned as if complete. Note this is the opposite of
+    # what gemini_llm does for the same signal (it logs a warning and returns the cut
+    # text, see #3365): there the truncation is common because reasoning tokens eat the
+    # visible budget, so failing every such call would be worse than surfacing it. The
+    # two can diverge only until one of them is shown wrong by a real workload.
+    if finish_reason == "length":
+        raise OutputTooLongError(
+            f"LLM output exceeded token limits ({provider}/{model}, scope={scope}). "
+            "Input may need to be split into smaller chunks."
+        )
+
     content = _message_content(message)
     if content is None or content == "":
         tool_calls = _message_tool_calls(message)
+        native = native_call_reply(response_format, tool_calls)
+        if native is not None:
+            return native, choice
         refusal = _message_refusal(message)
-        retryable = finish_reason not in {"content_filter"}
+        if finish_reason == "content_filter":
+            # A content block is permanent, like the other providers' refusals: the
+            # worker fails it once and HTTP answers 422 instead of retrying (#6503).
+            raise ProviderContentPolicyError(
+                f"Provider blocked the request ({provider}/{model}, scope={scope}, "
+                "finish_reason=content_filter); not retrying"
+            )
         raise ProviderResponseError(
             f"Provider returned empty message content ({provider}/{model}, scope={scope}, "
             f"finish_reason={finish_reason}, has_tool_calls={bool(tool_calls)}, "
             f"refusal={bool(refusal)})",
-            retryable=retryable,
+            retryable=True,
         )
     return content, choice
 
 
 def _usage_from_openai_response(response: Any) -> LLMResponseUsage:
-    """Extract prompt/completion/cached token counts from an OpenAI-shaped usage block."""
+    """Extract input / visible-output / cached / reasoning counts from an OpenAI-shaped usage block."""
+    usage = visible_token_usage(response)
+    return LLMResponseUsage(
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cached_tokens=usage.cached_tokens,
+        thoughts_tokens=usage.thoughts_tokens,
+    )
+
+
+def visible_token_usage(response: Any) -> TokenUsage:
+    """Normalize an OpenAI-shaped usage block into visible-only output plus reasoning.
+
+    The ``TokenUsage`` contract — and the Gemini provider — treat
+    ``output_tokens``/``total_tokens`` as *visible* output, with reasoning
+    surfaced separately in ``thoughts_tokens``. OpenAI-compatible upstreams do
+    not agree on where reasoning lives in the wire format:
+
+    * folded (OpenAI's own reasoning models): ``total = prompt + completion``
+      and ``completion`` already includes ``reasoning``;
+    * unfolded (several gateways and proxies): ``total = prompt + completion +
+      reasoning`` and ``completion`` is already visible-only.
+
+    Subtracting ``reasoning`` from ``completion`` unconditionally clamps a real,
+    non-empty completion to 0 on the unfolded shape whenever reasoning exceeds
+    visible output — routine for high-effort model variants (#3851). Detecting
+    the shape by comparing ``prompt + completion`` against ``total`` is no
+    better: proxies are a token or two off on ``total``, and near-miss drift on
+    the unfolded shape lands back on the clamp.
+
+    ``total`` reads as ``prompt + visible + reasoning`` under *both* shapes, so
+    visible output is derived from it and never needs the shape to be known.
+    The result is then clamped to the only two admissible readings —
+    ``completion`` (unfolded) and ``completion - reasoning`` (folded) — so an
+    upstream whose ``total`` is drifted or outright unusable degrades to the
+    nearer of those instead of to a bogus count. A missing or zero ``total``
+    leaves nothing to derive from and falls back to the folded reading.
+    """
     usage = getattr(response, "usage", None)
-    input_tokens = (usage.prompt_tokens or 0) if usage else 0
-    output_tokens = (usage.completion_tokens or 0) if usage else 0
+    input_tokens = (getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+    completion_tokens = (getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+    reported_total = (getattr(usage, "total_tokens", 0) or 0) if usage else 0
     cached_tokens = 0
     if usage and getattr(usage, "prompt_tokens_details", None):
         cached_tokens = getattr(usage.prompt_tokens_details, "cached_tokens", 0) or 0
-    return LLMResponseUsage(
+    thoughts_tokens = 0
+    if usage and getattr(usage, "completion_tokens_details", None):
+        thoughts_tokens = getattr(usage.completion_tokens_details, "reasoning_tokens", 0) or 0
+
+    folded_reading = max(0, completion_tokens - thoughts_tokens)
+    if not thoughts_tokens:
+        output_tokens = completion_tokens
+    elif reported_total > 0:
+        derived = (reported_total - thoughts_tokens) - input_tokens
+        output_tokens = min(completion_tokens, max(folded_reading, derived))
+    else:
+        output_tokens = folded_reading
+
+    return TokenUsage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        total_tokens=input_tokens + output_tokens,
         cached_tokens=cached_tokens,
+        thoughts_tokens=thoughts_tokens,
     )
+
+
+def batch_result_from_chat_completion(custom_id: str, body: dict[str, Any] | None, error: Any = None) -> BatchResult:
+    """One batch output line, given as an OpenAI chat-completion ``body`` (or an ``error``), as a BatchResult.
+
+    Shared by the providers whose batch output is OpenAI-shaped. A line whose body is
+    an error response (non-2xx, no choices) is a failed request, not an empty answer.
+    """
+    if error:
+        return BatchResult(custom_id=custom_id, error=str(error))
+    body = body or {}
+    choices = body.get("choices") or []
+    if not choices and body.get("error"):
+        return BatchResult(custom_id=custom_id, error=str(body["error"]))
+    content = _message_content(choices[0].get("message") or {}) if choices else None
+    usage = TokenUsage()
+    if body.get("usage"):
+        # The same usage block a live call returns, read the same way (cached and reasoning tokens included).
+        usage_obj = json.loads(json.dumps(body["usage"]), object_hook=lambda d: SimpleNamespace(**d))
+        usage = visible_token_usage(SimpleNamespace(usage=usage_obj))
+    return BatchResult(custom_id=custom_id, content=content, usage=usage)
+
+
+_TEXT_PART_TYPES = ("text", "input_text")
+
+
+def _content_text(content: Any) -> str:
+    """The text of a message, whether its content is a string or a list of parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") in _TEXT_PART_TYPES)
+    return ""
+
+
+def _append_text(content: Any, text: str) -> Any:
+    """``text`` put after a message's text, keeping any image/file parts.
+
+    After, not in front: the last user turn of a tool loop opens with the previous turn's tool
+    result, which the next turn sends again, so text put in front of it broke the provider's
+    cached prefix there on every turn (#6422). A part list (multimodal) gets it in its last
+    text part, or in a new text part when the message is images only.
+    """
+    if isinstance(content, str):
+        return f"{content}\n\n{text}"
+    parts = list(content)
+    for i in range(len(parts) - 1, -1, -1):
+        part = parts[i]
+        if isinstance(part, dict) and part.get("type") in _TEXT_PART_TYPES:
+            parts[i] = {**part, "text": f"{part.get('text', '')}\n\n{text}"}
+            return parts
+    # Responses-API parts are typed input_*; chat parts are plain.
+    responses_shape = any(isinstance(p, dict) and str(p.get("type", "")).startswith("input_") for p in parts)
+    return [*parts, {"type": "input_text" if responses_shape else "text", "text": text}]
+
+
+#: ``data:<media type>;base64,<payload>`` — the OpenAI-style image part's URL form.
+_DATA_URI_RE = re.compile(r"^data:[\w.+-]+/[\w.+-]+;base64,(?P<data>.*)$", re.DOTALL)
+
+
+def _to_ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Translate OpenAI-style content-part lists into Ollama's native /api/chat shape.
+
+    Native ``/api/chat`` takes ``content`` as a plain string and images as a
+    sibling ``images`` list of bare base64 (no ``data:`` prefix); a part list in
+    ``content`` is rejected with "cannot unmarshal array" (#6353). Text parts
+    are joined in order; string-content messages pass through untouched. Parts
+    Ollama has no field for (URL images, PDFs) raise ``ValueError``.
+    """
+    converted: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            converted.append(message)
+            continue
+        texts: list[str] = []
+        images: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in _TEXT_PART_TYPES:
+                texts.append(part.get("text", ""))
+            elif kind == "image_url":
+                match = _DATA_URI_RE.match((part.get("image_url") or {}).get("url", ""))
+                if match is None:
+                    # Ollama only takes inline base64; it cannot fetch a URL.
+                    raise ValueError("Ollama native API needs images as base64 data URIs, got a URL")
+                images.append(match.group("data"))
+            else:
+                # Ollama has no document input. Failing beats silently retaining a
+                # memory with the PDF missing from it.
+                name = (part.get("file") or {}).get("filename") if kind == "file" else None
+                raise ValueError(
+                    f"Ollama cannot read {kind!r} attachments{f' ({name})' if name else ''}; "
+                    "only images are supported. Use a provider with document input (e.g. Gemini, Anthropic) "
+                    "as the vision provider, or send the document's text instead."
+                )
+        native = {**message, "content": "\n\n".join(t for t in texts if t)}
+        if images:
+            native["images"] = images
+        converted.append(native)
+    return converted
 
 
 def _ensure_json_word_in_user_message(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -367,17 +744,21 @@ def _ensure_json_word_in_user_message(messages: list[dict[str, Any]]) -> list[di
     user_indexes = [
         index
         for index, message in enumerate(normalized)
-        if message.get("role") == "user" and isinstance(message.get("content"), str)
+        # A multimodal turn (a retained image) counts too. When only string turns
+        # counted, an image-only conversation got the hint as a new user turn after the
+        # image one, and strict chat templates refuse two user turns in a row with
+        # "Conversation roles must alternate" (#6349).
+        if message.get("role") == "user" and isinstance(message.get("content"), (str, list))
     ]
     if not user_indexes:
         normalized.append({"role": "user", "content": JSON_MODE_USER_HINT})
         return normalized
 
-    if any("json" in normalized[index]["content"] for index in user_indexes):
+    if any("json" in _content_text(normalized[index]["content"]) for index in user_indexes):
         return normalized
 
     last_user = user_indexes[-1]
-    normalized[last_user]["content"] = f"{JSON_MODE_USER_HINT}\n\n{normalized[last_user]['content']}"
+    normalized[last_user]["content"] = _append_text(normalized[last_user]["content"], JSON_MODE_USER_HINT)
     return normalized
 
 
@@ -413,9 +794,78 @@ _RATE_LIMIT_RESET_AT_RE = re.compile(
     re.IGNORECASE,
 )
 _RATE_LIMIT_WINDOW_RE = re.compile(
-    r"\b(?:for|in)\s+(?P<amount>\d+)\s*(?P<unit>second|minute|hour|day)s?\b",
+    # "try again in 5 hours", "retry for 30 seconds" — and the imperative form
+    # "Wait 10 seconds and try again", which gateways emit without any
+    # preposition at all. Without `wait` that message parses to nothing and the
+    # caller falls back to a blind exponential backoff that can be shorter than
+    # the pause the server just asked for.
+    r"\b(?:for|in|wait)\s+(?P<amount>\d+)\s*(?P<unit>second|minute|hour|day)s?\b",
     re.IGNORECASE,
 )
+
+# Go's time.Duration.String() format used by OpenAI's x-ratelimit-reset-requests
+# / x-ratelimit-reset-tokens response headers, e.g. "6m0s", "8.64s", "233ms".
+# These are structured, computer-generated values (unlike the free-text error
+# message, which is written for humans and shouldn't be scraped when a
+# proper header is available) but their components run together with no
+# separator, so they must be consumed contiguously from the start or bailed
+# on (a naive single-component match would silently read "6m0s" as "0s").
+_GO_DURATION_RE = re.compile(r"(?P<amount>\d+(?:\.\d+)?)(?P<unit>ms|s|m|h|d)")
+_GO_DURATION_UNIT_SECONDS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+
+def _parse_go_duration_seconds(text: str) -> float | None:
+    total = 0.0
+    pos = 0
+    for m in _GO_DURATION_RE.finditer(text.strip()):
+        if m.start() != pos:
+            break
+        total += float(m.group("amount")) * _GO_DURATION_UNIT_SECONDS[m.group("unit")]
+        pos = m.end()
+    return total if pos else None
+
+
+def _retry_after_seconds_in_body(e: APIStatusError) -> float | None:
+    """Seconds from a machine-readable ``retry_after`` field in the error body.
+
+    Some OpenAI-compatible gateways state the pause as a number in the JSON body
+    (``{"detail": {"retry_after": 27}}``) rather than in a ``Retry-After``
+    header or in prose. That number is the most reliable hint available for
+    those providers: reading it turns a blind backoff into the wait the server
+    actually asked for. Searched recursively because the field sits under
+    ``detail``/``error`` as often as at the top level.
+    """
+
+    def walk(node: Any, depth: int = 0) -> float | None:
+        if depth > 4:
+            return None
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(key, str) and key.lower() in ("retry_after", "retryafter"):
+                    try:
+                        seconds = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if seconds > 0:
+                        return seconds
+            for value in node.values():
+                found = walk(value, depth + 1)
+                if found is not None:
+                    return found
+        elif isinstance(node, list):
+            for value in node:
+                found = walk(value, depth + 1)
+                if found is not None:
+                    return found
+        return None
+
+    body: Any = getattr(e, "body", None)
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, TypeError):
+            return None
+    return walk(body)
 
 
 def _status_error_body_text(e: APIStatusError) -> str:
@@ -474,34 +924,66 @@ def _parse_reset_at_datetime(value: str) -> datetime | None:
 
 def _rate_limit_retry_at(e: APIStatusError) -> datetime | None:
     now = datetime.now(UTC)
+    retry_candidates: list[datetime] = []
     response = getattr(e, "response", None)
     headers = getattr(response, "headers", None)
+    has_future_retry_after = False
     if headers is not None:
         retry_at = _parse_retry_after_header(headers.get("retry-after") or headers.get("Retry-After"), now)
         if retry_at is not None and retry_at > now:
-            return retry_at
+            retry_candidates.append(retry_at)
+            has_future_retry_after = True
+
+        # Requests, tokens, and longer body-reported quotas are independent
+        # budgets. Collect every future reset so a full/near-full header budget
+        # cannot hide a longer daily or usage-cap window reported in the body.
+        reset_seconds: list[float] = []
+        for key in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
+            if key in headers:
+                seconds = _parse_go_duration_seconds(headers[key])
+                if seconds is not None and seconds > 0:
+                    reset_seconds.append(seconds)
+        if reset_seconds:
+            retry_candidates.append(now + timedelta(seconds=max(reset_seconds)))
 
     body_text = _status_error_body_text(e)
+    body_retry_at: datetime | None = None
     reset_match = _RATE_LIMIT_RESET_AT_RE.search(body_text)
     if reset_match:
         retry_at = _parse_reset_at_datetime(reset_match.group("reset_at"))
         if retry_at is not None and retry_at > now:
-            return retry_at
+            body_retry_at = retry_at
 
-    window_match = _RATE_LIMIT_WINDOW_RE.search(body_text)
-    if not window_match:
-        return None
-    amount = int(window_match.group("amount"))
-    unit = window_match.group("unit").lower()
-    if unit == "second":
-        seconds = amount
-    elif unit == "minute":
-        seconds = amount * 60
-    elif unit == "hour":
-        seconds = amount * 3600
-    else:
-        seconds = amount * 86400
-    return now + timedelta(seconds=seconds)
+    if body_retry_at is None:
+        # A numeric field beats prose: it needs no locale-specific parsing and
+        # is what the gateway's own client libraries read.
+        seconds = _retry_after_seconds_in_body(e)
+        if seconds is not None:
+            body_retry_at = now + timedelta(seconds=seconds)
+
+    if body_retry_at is None:
+        window_match = _RATE_LIMIT_WINDOW_RE.search(body_text)
+        if window_match:
+            amount = int(window_match.group("amount"))
+            unit = window_match.group("unit").lower()
+            if unit == "second":
+                seconds = amount
+            elif unit == "minute":
+                seconds = amount * 60
+            elif unit == "hour":
+                seconds = amount * 3600
+            else:
+                seconds = amount * 86400
+            retry_at = now + timedelta(seconds=seconds)
+            if retry_at > now:
+                body_retry_at = retry_at
+
+    # Retry-After is an explicit server instruction and must not be extended
+    # by a less reliable, free-text error message. Body hints remain useful
+    # alongside reset headers when Retry-After is absent.
+    if body_retry_at is not None and not has_future_retry_after:
+        retry_candidates.append(body_retry_at)
+    return max(retry_candidates, default=None)
 
 
 def _raise_provider_quota_defer(
@@ -539,18 +1021,18 @@ UNREACHABLE_RETRY_DELAY = timedelta(minutes=5)
 _PROXY_UNREACHABLE_MARKER = "Connection error"
 
 
-def _is_provider_unreachable(e: APIConnectionError | APIStatusError) -> bool:
+def _is_provider_unreachable(e: APIConnectionError | APIStatusError | TimeoutError) -> bool:
     """Whether nothing answered at all, which says nothing about the request itself.
 
     A timeout is excluded: a smaller request can still succeed, so callers must see it.
     """
     if isinstance(e, APIStatusError):
         return e.status_code == 500 and _PROXY_UNREACHABLE_MARKER in _status_error_body_text(e)
-    return not isinstance(e, APITimeoutError)
+    return not isinstance(e, APITimeoutError | TimeoutError)
 
 
 def _raise_provider_unreachable_defer(
-    e: APIConnectionError | APIStatusError, *, provider: str, model: str, scope: str
+    e: APIConnectionError | APIStatusError | TimeoutError, *, provider: str, model: str, scope: str
 ) -> None:
     if not _is_provider_unreachable(e):
         return
@@ -573,6 +1055,7 @@ class OpenAICompatibleLLM(LLMInterface):
     - MiniMax: MiniMax-M3 / MiniMax-M2.7 models via OpenAI-compatible API (https://api.minimax.io/v1)
     - DeepSeek: deepseek-v4-flash / deepseek-v4-pro / deepseek-chat / deepseek-reasoner via https://api.deepseek.com
     - opencode-go: deepseek-v4-flash via https://opencode.ai/zen/go/v1
+    - Meta: Muse Spark models via Meta Model API (https://api.meta.ai/v1)
     """
 
     def __init__(
@@ -600,9 +1083,7 @@ class OpenAICompatibleLLM(LLMInterface):
             base_url: Base URL for the API (uses defaults for groq/ollama/lmstudio if empty).
             model: Model name.
             reasoning_effort: Reasoning effort level for supported models
-                ("none", "low", "medium", "high"). "none" is required when calling
-                function tools on some reasoning models, which reject every other
-                value — including omitting the parameter entirely.
+                ("none", "low", "medium", "high").
             timeout: Request timeout in seconds (uses env var or 120s default).
             groq_service_tier: Groq service tier ("on_demand", "flex", "auto").
             extra_body: Extra body params merged into every API call.
@@ -634,6 +1115,7 @@ class OpenAICompatibleLLM(LLMInterface):
             "opencode-go",
             "atlas",
             "fireworks",
+            "meta",
         ]
         if self.provider not in valid_providers:
             raise ValueError(f"OpenAICompatibleLLM only supports: {', '.join(valid_providers)}. Got: {self.provider}")
@@ -662,6 +1144,8 @@ class OpenAICompatibleLLM(LLMInterface):
                 self.base_url = "https://opencode.ai/zen/go/v1"
             elif self.provider == "atlas":
                 self.base_url = "https://api.atlascloud.ai/v1"
+            elif self.provider == "meta":
+                self.base_url = "https://api.meta.ai/v1"
             elif self.provider == "fireworks":
                 # OpenAI-compatible inference host (online path). The batch API
                 # lives on a separate control-plane host — see FireworksLLM.
@@ -689,6 +1173,7 @@ class OpenAICompatibleLLM(LLMInterface):
                 "zai",
                 "opencode-go",
                 "atlas",
+                "meta",
                 "ollama-cloud",
             )
             and not self.api_key
@@ -703,7 +1188,7 @@ class OpenAICompatibleLLM(LLMInterface):
         self._config_extra_body = extra_body or {}
 
         # Get timeout config
-        self.timeout = timeout or float(os.getenv(ENV_LLM_TIMEOUT, str(DEFAULT_LLM_TIMEOUT)))
+        self.timeout = timeout or get_config().llm_timeout
 
         # Backend prompt-cache pinning. "auto" is resolved ONCE here rather than
         # per call: base_url is immutable after construction, so the answer can
@@ -713,10 +1198,15 @@ class OpenAICompatibleLLM(LLMInterface):
             parse_cache_affinity(cache_affinity), self.provider, self.base_url
         )
 
+        if self.provider == "openrouter":
+            default_headers = with_openrouter_attribution(default_headers)
+
         # Create OpenAI client — extract query params from base_url (e.g. Azure api-version)
-        client_kwargs: dict[str, Any] = {"api_key": self.api_key, "max_retries": 0}
-        if default_headers:
-            client_kwargs["default_headers"] = default_headers
+        client_kwargs: dict[str, Any] = {
+            "api_key": openai_api_key(self.api_key),
+            "max_retries": 0,
+            "default_headers": with_openai_compatible_user_agent(default_headers),
+        }
         if self.base_url:
             parsed = urlparse(self.base_url)
             if parsed.query:
@@ -728,9 +1218,29 @@ class OpenAICompatibleLLM(LLMInterface):
             else:
                 client_kwargs["base_url"] = self.base_url
         if self.timeout:
-            client_kwargs["timeout"] = self.timeout
+            # Per-phase, not a bare float: a float sets connect to the full request
+            # budget too, so an endpoint that never completes its handshake stalls for
+            # the whole llm_timeout instead of failing in seconds (issue #3881). Built with
+            # openai's own Timeout: openai 3.x runs on httpx2 and rejects an httpx.Timeout
+            # at construction, while 2.x re-exports httpx's, so it fits both (#7065).
+            client_kwargs["timeout"] = build_sdk_timeout(self.timeout, Timeout)
 
         self._client = AsyncOpenAI(**client_kwargs)
+        # Ollama's native /api/chat is not reachable through the SDK, so that path
+        # talks HTTP itself (see _call_ollama_native). Lazily created per loop.
+        #
+        # It honours the configured timeout like every other path does. A literal
+        # 300.0 used to sit there and silently capped ENV_LLM_TIMEOUT: on a CPU
+        # ollama host a single fact-extraction prompt can need longer than 300 s
+        # just to be ingested, and the call was aborted mid-prompt with a bare
+        # "Ollama connection error" that no configuration could fix.
+        #
+        # NOTE the other direction too: `self.timeout` is always set (see above —
+        # ENV_LLM_TIMEOUT or DEFAULT_LLM_TIMEOUT, currently 120 s), so for a
+        # deployment that never set ENV_LLM_TIMEOUT this LOWERS the native timeout
+        # from the old 300 s literal to 120 s. That is the point — one knob,
+        # honoured everywhere — and such a deployment must raise ENV_LLM_TIMEOUT.
+        self._ollama_http = LoopLocalSession(timeout=build_aiohttp_timeout(self.timeout))
         logger.info(
             f"OpenAI-compatible client initialized: provider={self.provider}, model={self.model}, "
             f"base_url={self.base_url or 'default'}, "
@@ -749,17 +1259,6 @@ class OpenAICompatibleLLM(LLMInterface):
             f"Cache affinity resolved: provider={self.provider}, base_url={self.base_url or 'default'}, "
             f"mode={self._cache_affinity.value}"
         )
-
-    def _drops_tool_choice_required(self) -> bool:
-        """Whether this endpoint silently ignores ``tool_choice="required"``.
-
-        Only explicitly identified provider implementations are classified as
-        unsupported. A custom base URL does not identify endpoint capabilities:
-        an OpenAI-compatible endpoint may correctly enforce required tool calls,
-        and replacing ``required`` with ``auto`` would violate the caller's named
-        tool choice after the tools list has been narrowed.
-        """
-        return self.provider in _TOOL_CHOICE_REQUIRED_UNSUPPORTED_PROVIDERS
 
     def _verification_max_completion_tokens(self) -> int:
         """Return the startup verification budget for OpenAI-compatible gateways."""
@@ -811,7 +1310,7 @@ class OpenAICompatibleLLM(LLMInterface):
         return any(x in model_lower for x in ["gpt-4o", "gpt-4.1", "gpt-4-", "gpt-3.5"])
 
     def _supports_reasoning_model(self) -> bool:
-        """Check if the current model is a reasoning model (o1, o3, GPT-5, DeepSeek).
+        """Check if the current model is a reasoning model (o1, o3, GPT-5/6, DeepSeek).
 
         **Deprecated as a capability check — this list is frozen. Do not add models to
         it.** Guessing capability from a name never worked outside OpenAI's own products:
@@ -831,7 +1330,7 @@ class OpenAICompatibleLLM(LLMInterface):
             # DeepSeek model as a reasoning model injects reasoning_effort,
             # which conflicts with thinking-disabled flash calls.
             return any(x in model_lower for x in ["v4-pro", "reasoner", "r1", "thinking"])
-        return any(x in model_lower for x in ["gpt-5", "o1", "o3"])
+        return any(x in model_lower for x in ["gpt-5", "gpt-6", "o1", "o3"])
 
     def _get_max_reasoning_tokens(self) -> int | None:
         """Get max reasoning tokens for reasoning models."""
@@ -878,7 +1377,9 @@ class OpenAICompatibleLLM(LLMInterface):
     def _apply_provider_extra_body_defaults(self, extra_body: dict[str, Any]) -> None:
         """Apply provider-specific extra_body defaults while preserving user overrides."""
         if self.provider == "minimax":
-            extra_body.setdefault("thinking", {"type": "disabled"})
+            # M3.1 always thinks: ``thinking.type="disabled"`` is an HTTP 400 there (#5718).
+            thinking = "adaptive" if "m3.1" in self.model.lower() else "disabled"
+            extra_body.setdefault("thinking", {"type": thinking})
 
     async def call(
         self,
@@ -892,9 +1393,8 @@ class OpenAICompatibleLLM(LLMInterface):
         max_backoff: float = 60.0,
         skip_validation: bool = False,
         strict_schema: bool = False,
-        return_usage: bool = False,
         attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> Any:
+    ) -> LLMCallResult:
         """
         Make an LLM API call with retry logic.
 
@@ -911,11 +1411,8 @@ class OpenAICompatibleLLM(LLMInterface):
             strict_schema: Use strict json_schema (grammar-enforced) response_format instead of
                 the soft json_object path. Supported by OpenAI and schema-capable self-hosted
                 backends (llama.cpp, vLLM). Server-wide via HINDSIGHT_API_LLM_STRICT_SCHEMA.
-            return_usage: If True, return tuple (result, TokenUsage) instead of just result.
 
         Returns:
-            If return_usage=False: Parsed response if response_format is provided, otherwise text content.
-            If return_usage=True: Tuple of (result, TokenUsage) with token counts.
 
         Raises:
             OutputTooLongError: If output exceeds token limits.
@@ -943,11 +1440,10 @@ class OpenAICompatibleLLM(LLMInterface):
                 max_backoff=max_backoff,
                 skip_validation=skip_validation,
                 scope=scope,
-                return_usage=return_usage,
                 attempt_context=attempt_context,
             )
 
-        start_time = time.time()
+        start_time = time.perf_counter()
 
         # Build call parameters
         call_params: dict[str, Any] = {
@@ -980,6 +1476,11 @@ class OpenAICompatibleLLM(LLMInterface):
         # Provider-specific parameters
         extra_body: dict[str, Any] = {**self._config_extra_body}
         self._apply_provider_extra_body_defaults(extra_body)
+        # OpenAI takes service_tier as a native top-level param; other servers on this
+        # class (lmstudio, ollama, ...) don't know it, and Groq sends its own tier via
+        # extra_body below. This path used to drop the tier entirely (#5439).
+        if self.provider == "openai" and self.openai_service_tier:
+            call_params["service_tier"] = self.openai_service_tier
         if self.provider == "groq":
             call_params["seed"] = DEFAULT_LLM_SEED
             # Add service_tier if configured
@@ -993,9 +1494,11 @@ class OpenAICompatibleLLM(LLMInterface):
 
         # Prepare response format ONCE before retry loop
         if response_format is not None:
+            # A backend without json_schema takes the schema in the prompt instead.
+            strict_schema = strict_schema and self._supports_strict_schema()
             schema = None
             if hasattr(response_format, "model_json_schema"):
-                schema = strict_json_schema(response_format) if strict_schema else response_format.model_json_schema()
+                schema = strict_json_schema(response_format) if strict_schema else provider_json_schema(response_format)
 
             if strict_schema and schema is not None:
                 # Use OpenAI's strict JSON schema enforcement
@@ -1008,11 +1511,21 @@ class OpenAICompatibleLLM(LLMInterface):
                     },
                 }
             else:
-                # Soft enforcement: add schema to prompt and use json_object mode
+                # Soft enforcement: the schema in the prompt, plus json_object, or, with
+                # ENV_LLM_OPENAI_COMPATIBLE_ENFORCE_SCHEMA, the schema enforced by the backend.
+                # The prompt keeps the schema either way: a grammar forces only the required
+                # fields, and without the text Gemma 4 never wrote the optional ones it is not
+                # told about (event dates on 0 of 390 facts, 252 of 402 with the text).
+                enforce = schema is not None and self._supports_json_mode(scope) and self._enforces_schema()
                 if schema is not None:
-                    schema_msg = f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, indent=2, ensure_ascii=False)}"
+                    schema_msg = (
+                        f"\n\n{_SCHEMA_INSTRUCTION}\n{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
+                    )
 
-                    if call_params["messages"] and call_params["messages"][0].get("role") == "system":
+                    on_turn = with_schema_on_turn(call_params["messages"], schema_msg)
+                    if on_turn is not None:
+                        call_params["messages"] = on_turn
+                    elif call_params["messages"] and call_params["messages"][0].get("role") == "system":
                         first_msg = call_params["messages"][0]
                         if isinstance(first_msg, dict) and isinstance(first_msg.get("content"), str):
                             first_msg["content"] += schema_msg
@@ -1020,15 +1533,23 @@ class OpenAICompatibleLLM(LLMInterface):
                         first_msg = call_params["messages"][0]
                         if isinstance(first_msg, dict) and isinstance(first_msg.get("content"), str):
                             first_msg["content"] = schema_msg + "\n\n" + first_msg["content"]
-                # Providers that skip json_object grammar enforcement
-                skip_grammar = self.provider in ("lmstudio", "ollama", "volcano")
-                if self.provider == "llamacpp":
-                    from hindsight_api.config import get_config
-
-                    skip_grammar = get_config().llamacpp_no_grammar
-                if not skip_grammar:
+                if enforce:
+                    call_params["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {"name": "response", "strict": False, "schema": schema},
+                    }
+                elif self._supports_json_mode(scope):
                     call_params["messages"] = _ensure_json_word_in_user_message(call_params["messages"])
                     call_params["response_format"] = {"type": "json_object"}
+
+        # OpenRouter load-balances one model across upstreams, and an upstream that
+        # does not support response_format may answer with empty content and
+        # finish_reason=stop instead of an error (#3494). require_parameters limits
+        # routing to upstreams that honour every parameter sent. Operator-set
+        # provider routing keys win; the provider dict is copied, not mutated.
+        if "response_format" in call_params and _is_openrouter(self.provider, self.base_url):
+            body = call_params.setdefault("extra_body", {})
+            body["provider"] = {"require_parameters": True, **body.get("provider", {})}
 
         apply_bank_attribution(call_params)
         # Cache pinning, alongside the other identity injection above and, like
@@ -1039,10 +1560,12 @@ class OpenAICompatibleLLM(LLMInterface):
         # deterministic (the schema text is fixed per response_format), so the id
         # stays stable across the calls of one run.
         apply_cache_affinity(call_params, self._cache_affinity)
+        apply_opencode_session(call_params, base_url=self.base_url)
 
         last_exception = None
 
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             # Surface attempt count in worker stage so JSON-schema retry loops
             # are visible from logs (small models on strict structured output
             # often loop here). Cheap no-op outside worker context.
@@ -1050,7 +1573,12 @@ class OpenAICompatibleLLM(LLMInterface):
                 if response_format is not None:
                     async with attempt_context() if attempt_context is not None else nullcontext():
                         set_stage(f"llm.{self.provider}.{scope}.attempt={attempt + 1}/{max_retries + 1}")
-                        response = await self._client.chat.completions.create(**call_params)
+                        # Wall-clock cap: the SDK's timeout is per phase and its read timeout restarts
+                        # on every byte, so an upstream trickling keep-alive whitespace never trips it
+                        # and the call pins its worker slot forever (#4763).
+                        response = await asyncio.wait_for(
+                            self._request_client().chat.completions.create(**call_params), timeout=self.timeout
+                        )
                     # Stash usage before parse/validate, which may raise locally
                     # even though the provider charged for these tokens (#2387).
                     stash_response_usage(_usage_from_openai_response(response))
@@ -1060,6 +1588,7 @@ class OpenAICompatibleLLM(LLMInterface):
                         provider=self.provider,
                         model=self.model,
                         scope=scope,
+                        response_format=response_format,
                     )
 
                     # Strip reasoning model thinking tags (closed and unclosed).
@@ -1069,52 +1598,62 @@ class OpenAICompatibleLLM(LLMInterface):
                     if len(content) < original_len:
                         logger.debug(f"Stripped {original_len - len(content)} chars of reasoning tokens")
 
-                    # Strip markdown code fences if present — any provider may
-                    # produce these (confirmed with MiniMax, some Ollama models,
-                    # Claude via proxies). No-op when content is already bare JSON.
-                    clean_content = _strip_code_fences(content)
+                    # Fences (MiniMax, some Ollama models, Claude via proxies) are stripped and
+                    # small slips repaired locally instead of paid for with a retry (#7231). The
+                    # repair runs only for a generation that reported reaching its own end: a
+                    # provider that omits finish_reason would otherwise have a truncated body
+                    # repaired into schema-valid partial data. Before #7231 the repair ran only
+                    # once the retry budget was spent, so every slip cost a full re-generation.
+                    finish_reason = _finish_reason_for_choice(first_choice)
                     try:
-                        json_data = json.loads(clean_content)
-                    except json.JSONDecodeError:
-                        # Fallback to parsing raw content in case stripping was wrong
-                        try:
-                            json_data = json.loads(content)
-                        except json.JSONDecodeError as json_err:
-                            # Truncate content for logging
-                            content_preview = content[:500] if content else "<empty>"
-                            if content and len(content) > 700:
-                                content_preview = f"{content[:500]}...TRUNCATED...{content[-200:]}"
-                            logger.warning(
-                                f"JSON parse error from LLM response (attempt {attempt + 1}/{max_retries + 1}): {json_err}\n"
-                                f"  Model: {self.provider}/{self.model}\n"
-                                f"  Content length: {len(content) if content else 0} chars\n"
-                                f"  Content preview: {content_preview!r}\n"
-                                f"  Finish reason: {_finish_reason_for_choice(first_choice)}"
+                        result = parse_json_reply(
+                            content,
+                            response_format,
+                            skip_validation=skip_validation,
+                            complete=finish_reason in COMPLETED_FINISH_REASONS,
+                        )
+                    except json.JSONDecodeError as json_err:
+                        content_preview = content[:500] if content else "<empty>"
+                        if content and len(content) > 700:
+                            content_preview = f"{content[:500]}...TRUNCATED...{content[-200:]}"
+                        logger.warning(
+                            f"JSON parse error from LLM response (attempt {attempt + 1}/{max_retries + 1}): {json_err}\n"
+                            f"  Model: {self.provider}/{self.model}\n"
+                            f"  Content length: {len(content) if content else 0} chars\n"
+                            f"  Content preview: {content_preview!r}\n"
+                            f"  Finish reason: {finish_reason}"
+                        )
+                        # Retry for the whole configured budget. Two identical bodies are not
+                        # proof the next one repeats: temperature is set by the caller and not
+                        # read here.
+                        if attempt < max_retries:
+                            record_retried_attempt(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                messages=messages,
+                                error=json_err,
+                                started=attempt_started,
                             )
-                            # Retry on JSON parse errors
-                            if attempt < max_retries:
-                                backoff = min(initial_backoff * (2**attempt), max_backoff)
-                                await asyncio.sleep(backoff)
-                                last_exception = json_err
-                                continue
-                            else:
-                                logger.error(f"JSON parse error after {max_retries + 1} attempts, giving up")
-                                raise
-
-                    if skip_validation:
-                        result = json_data
-                    else:
-                        result = response_format.model_validate(json_data)
+                            backoff = min(initial_backoff * (2**attempt), max_backoff)
+                            await asyncio.sleep(backoff)
+                            last_exception = json_err
+                            continue
+                        logger.error(f"JSON parse error after {attempt + 1} attempts, giving up")
+                        raise
                 else:
                     async with attempt_context() if attempt_context is not None else nullcontext():
                         set_stage(f"llm.{self.provider}.{scope}.attempt={attempt + 1}/{max_retries + 1}")
-                        response = await self._client.chat.completions.create(**call_params)
+                        response = await asyncio.wait_for(
+                            self._request_client().chat.completions.create(**call_params), timeout=self.timeout
+                        )
                     stash_response_usage(_usage_from_openai_response(response))
                     result, first_choice = _content_or_error(
                         response,
                         provider=self.provider,
                         model=self.model,
                         scope=scope,
+                        response_format=response_format,
                     )
 
                     # Free-form (non-structured) output also leaks reasoning tags:
@@ -1125,25 +1664,17 @@ class OpenAICompatibleLLM(LLMInterface):
                     result = _strip_reasoning_tags(result)
 
                 # Record token usage metrics
-                duration = time.time() - start_time
+                duration = time.perf_counter() - start_time
                 usage = response.usage
-                response_usage = _usage_from_openai_response(response)
-                input_tokens = response_usage.input_tokens
-                output_tokens = response_usage.output_tokens
-                total_tokens = usage.total_tokens or 0 if usage else 0
-                cached_tokens = response_usage.cached_tokens
-                thoughts_tokens = 0
-                if usage and getattr(usage, "completion_tokens_details", None):
-                    thoughts_tokens = getattr(usage.completion_tokens_details, "reasoning_tokens", 0) or 0
-                # OpenAI-compatible providers fold reasoning tokens into
-                # ``completion_tokens`` (and thus ``total_tokens``), but the
-                # TokenUsage contract — and the Gemini provider — treat
-                # ``output_tokens``/``total_tokens`` as visible-only, surfacing
-                # reasoning separately in ``thoughts_tokens``. Subtract so the
-                # two fields don't double-count reasoning (cost over-attribution).
-                if thoughts_tokens:
-                    output_tokens = max(0, output_tokens - thoughts_tokens)
-                    total_tokens = max(0, total_tokens - thoughts_tokens)
+                # ``output_tokens``/``total_tokens`` are visible-only past this
+                # point, with reasoning surfaced separately in
+                # ``thoughts_tokens`` — see ``visible_token_usage``.
+                token_counts = visible_token_usage(response)
+                input_tokens = token_counts.input_tokens
+                output_tokens = token_counts.output_tokens
+                total_tokens = token_counts.total_tokens
+                cached_tokens = token_counts.cached_tokens
+                thoughts_tokens = token_counts.thoughts_tokens
 
                 # Record LLM metrics. ``output_tokens`` is visible-only by now, so
                 # ``thoughts_tokens`` has to be recorded alongside it or the reasoning
@@ -1178,28 +1709,25 @@ class OpenAICompatibleLLM(LLMInterface):
                     finish_reason=finish_reason,
                     error=None,
                     cached_tokens=cached_tokens,
+                    thoughts_tokens=thoughts_tokens,
+                    served_by=_served_by(response),
                 )
 
                 # Log slow calls
                 if duration > 10.0 and usage:
                     ratio = max(1, output_tokens) / max(1, input_tokens)
                     cache_info = f", cached_tokens={cached_tokens}" if cached_tokens > 0 else ""
+                    # Without the reasoning count a high-effort call reads as a
+                    # slow, near-empty completion (#3851).
+                    thoughts_info = f", thoughts_tokens={thoughts_tokens}" if thoughts_tokens > 0 else ""
                     logger.info(
                         f"slow llm call: scope={scope}, model={self.provider}/{self.model}, "
                         f"input_tokens={input_tokens}, output_tokens={output_tokens}, "
-                        f"total_tokens={total_tokens}{cache_info}, time={duration:.3f}s, ratio out/in={ratio:.2f}"
+                        f"total_tokens={total_tokens}{cache_info}{thoughts_info}, "
+                        f"time={duration:.3f}s, ratio out/in={ratio:.2f}"
                     )
 
-                if return_usage:
-                    token_usage = TokenUsage(
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        total_tokens=total_tokens,
-                        cached_tokens=cached_tokens,
-                        thoughts_tokens=thoughts_tokens,
-                    )
-                    return result, token_usage
-                return result
+                return LLMCallResult(content=result, usage=token_counts)
 
             except LengthFinishReasonError as e:
                 logger.warning(f"LLM output exceeded token limits: {str(e)}")
@@ -1207,18 +1735,26 @@ class OpenAICompatibleLLM(LLMInterface):
                     "LLM output exceeded token limits. Input may need to be split into smaller chunks."
                 ) from e
 
-            except APIConnectionError as e:
+            except (APIConnectionError, TimeoutError) as e:
                 last_exception = e
                 status_code = getattr(e, "status_code", None) or getattr(
                     getattr(e, "response", None), "status_code", None
                 )
-                logger.warning(f"APIConnectionError (HTTP {status_code}), attempt {attempt + 1}: {str(e)[:200]}")
+                logger.warning(f"Connection error (HTTP {status_code}), attempt {attempt + 1}: {describe_llm_error(e)}")
                 if attempt < max_retries:
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
                     await asyncio.sleep(backoff)
                     continue
                 else:
-                    logger.error(f"Connection error after {max_retries + 1} attempts: {str(e)}")
+                    logger.error(f"Connection error after {max_retries + 1} attempts: {describe_llm_error(e)}")
                     _raise_provider_unreachable_defer(e, provider=self.provider, model=self.model, scope=scope)
                     raise
 
@@ -1235,42 +1771,65 @@ class OpenAICompatibleLLM(LLMInterface):
                     e, provider=self.provider, model=self.model, scope=scope, max_backoff=max_backoff
                 )
 
-                # Handle tool_use_failed error - model outputted in tool call format
+                # Groq rejects a reply that makes a native tool call when the request
+                # declared no tools: 400 "Tool choice is none, but model called a tool",
+                # code tool_use_failed, the call in failed_generation. gpt-oss does this
+                # on schema tool turns, which describe functions in the prompt but send
+                # no tools (#6832). Retrying resends the same request and mostly fails
+                # the same way, so read the call from the error, as native_call_reply
+                # reads one from a reply that arrived (#6520).
+                # The openai SDK unwraps the top-level "error" key into e.body; the old
+                # check read e.body["error"] and so never fired. It also built an
+                # {"actions": [...]} shape no tool turn's schema has since asked for.
                 if e.status_code == 400 and response_format is not None:
                     try:
-                        error_body = e.body if hasattr(e, "body") else {}
-                        if isinstance(error_body, dict):
-                            error_info: dict[str, Any] = error_body.get("error") or {}
-                            if error_info.get("code") == "tool_use_failed":
-                                failed_gen = error_info.get("failed_generation", "")
-                                if failed_gen:
-                                    # Parse tool call format and convert to expected format
-                                    tool_call = json.loads(failed_gen)
-                                    tool_name = tool_call.get("name", "")
-                                    tool_args = tool_call.get("arguments", {})
-                                    converted = {"actions": [{"tool": tool_name, **tool_args}]}
-                                    if skip_validation:
-                                        result = converted
-                                    else:
-                                        result = response_format.model_validate(converted)
+                        body: Any = e.body if isinstance(e.body, dict) else {}
+                        failed_gen = body.get("failed_generation") if body.get("code") == "tool_use_failed" else None
+                        native = (
+                            native_call_reply(response_format, [{"function": json.loads(failed_gen)}])
+                            if failed_gen
+                            else None
+                        )
+                        if native is not None:
+                            result = json.loads(native)
 
-                                    # Record metrics
-                                    duration = time.time() - start_time
-                                    metrics = get_metrics_collector()
-                                    metrics.record_llm_call(
-                                        provider=self.provider,
-                                        model=self.model,
-                                        scope=scope,
-                                        duration=duration,
-                                        input_tokens=0,
-                                        output_tokens=0,
-                                        success=True,
-                                    )
-                                    if return_usage:
-                                        return result, TokenUsage(input_tokens=0, output_tokens=0, total_tokens=0)
-                                    return result
-                    except (json.JSONDecodeError, KeyError, TypeError):
-                        pass  # Failed to parse tool_use_failed, continue with normal retry
+                            # Record metrics
+                            duration = time.perf_counter() - start_time
+                            metrics = get_metrics_collector()
+                            metrics.record_llm_call(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                duration=duration,
+                                input_tokens=0,
+                                output_tokens=0,
+                                success=True,
+                            )
+                            # A recovered call is a successful one: the wrapper
+                            # will not trace it, so record the span here (#5381).
+                            try:
+                                from hindsight_api.tracing import _serialize_for_span, get_span_recorder
+
+                                get_span_recorder().record_llm_call(
+                                    provider=self.provider,
+                                    model=self.model,
+                                    scope=scope,
+                                    messages=messages,
+                                    response_content=_serialize_for_span(result),
+                                    input_tokens=0,
+                                    output_tokens=0,
+                                    duration=duration,
+                                    finish_reason=None,
+                                    error=None,
+                                )
+                            except Exception:
+                                logger.debug("Span recording failed", exc_info=True)
+                            return LLMCallResult(
+                                content=result,
+                                usage=TokenUsage(input_tokens=0, output_tokens=0, total_tokens=0),
+                            )
+                    except (json.JSONDecodeError, AttributeError, TypeError):
+                        pass  # An unreadable failed_generation: retry as for any other 400
 
                 last_exception = e
                 if attempt < max_retries:
@@ -1278,10 +1837,15 @@ class OpenAICompatibleLLM(LLMInterface):
                         f"APIStatusError ({self.provider}/{self.model}, scope={scope}, "
                         f"attempt {attempt + 1}/{max_retries + 1}): {_summarize_status_error(e)}"
                     )
-                    backoff = min(initial_backoff * (2**attempt), max_backoff)
-                    jitter = backoff * 0.2 * (2 * (time.time() % 1) - 1)
-                    sleep_time = backoff + jitter
-                    await asyncio.sleep(sleep_time)
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
+                    await asyncio.sleep(jittered_backoff(attempt, initial_backoff, max_backoff))
                 else:
                     logger.error(
                         f"API error after {max_retries + 1} attempts ({self.provider}/{self.model}, "
@@ -1292,6 +1856,14 @@ class OpenAICompatibleLLM(LLMInterface):
             except ProviderResponseError as e:
                 last_exception = e
                 if e.retryable and attempt < max_retries:
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     logger.warning(
                         f"Provider response error ({self.provider}/{self.model}, scope={scope}, "
                         f"attempt {attempt + 1}/{max_retries + 1}): {e}"
@@ -1312,269 +1884,6 @@ class OpenAICompatibleLLM(LLMInterface):
             raise last_exception
         raise RuntimeError("LLM call failed after all retries with no exception captured")
 
-    async def call_with_tools(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        max_completion_tokens: int | None = None,
-        temperature: float | None = None,
-        scope: str = "tools",
-        max_retries: int = 5,
-        initial_backoff: float = 1.0,
-        max_backoff: float = 30.0,
-        tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_AUTO,
-        attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> LLMToolCallResult:
-        """
-        Make an LLM API call with tool/function calling support.
-
-        Args:
-            messages: List of message dicts. Can include tool results with role='tool'.
-            tools: List of tool definitions in OpenAI format.
-            max_completion_tokens: Maximum tokens in response.
-            temperature: Sampling temperature (0.0-2.0).
-            scope: Scope identifier for tracking.
-            max_retries: Maximum retry attempts.
-            initial_backoff: Initial backoff time in seconds.
-            max_backoff: Maximum backoff time in seconds.
-            tool_choice: Canonical tool-selection policy.
-
-        Returns:
-            LLMToolCallResult with content and/or tool_calls.
-        """
-        start_time = time.time()
-
-        request_tool_choice: str | None
-        if tool_choice.mode is LLMToolChoiceMode.NAMED:
-            forced_name = tool_choice.selected_function_name
-            filtered = [tool for tool in tools if tool.get("function", {}).get("name") == forced_name]
-            if len(filtered) != 1:
-                raise ValueError(
-                    f"Named tool_choice must reference exactly one declared tool; "
-                    f"found {len(filtered)} definitions for {forced_name!r}"
-                )
-            tools = filtered
-            request_tool_choice = LLMToolChoiceMode.REQUIRED.value
-        elif tool_choice.mode is LLMToolChoiceMode.AUTO:
-            request_tool_choice = None
-        else:
-            request_tool_choice = tool_choice.mode.value
-
-        # DeepSeek accepts tool calls but rejects explicit required/named
-        # tool_choice values. The tools list has already been narrowed for
-        # forced calls, so omitting tool_choice preserves the practical behavior.
-        if "deepseek" in self.model.lower() and tool_choice.mode is not LLMToolChoiceMode.AUTO:
-            request_tool_choice = None
-
-        # LM Studio and Ollama silently drop tool_choice="required", returning an
-        # empty tool_calls array instead of forcing a call (#1563/#1179).
-        # Downgrade to auto (None) so the model still gets to call a tool. Named
-        # tool_choice dicts were already normalized to "required" + a single
-        # filtered tool above, so the call stays practically forced even under
-        # auto. Generic OpenAI-compatible endpoints retain the canonical
-        # ``required`` contract regardless of whether they use a custom base URL.
-        if request_tool_choice == LLMToolChoiceMode.REQUIRED.value and self._drops_tool_choice_required():
-            request_tool_choice = None
-
-        # DeepSeek tool-call replies can carry provider-specific reasoning_content.
-        # The normalized tool result does not retain it, but replaying assistant
-        # tool_calls without the field can trigger a 400. DeepSeek accepts an
-        # empty-string fallback, matching the provider's history-replay contract.
-        if "deepseek" in self.model.lower():
-            normalized_messages: list[dict[str, Any]] = []
-            for msg in messages:
-                if msg.get("role") == "assistant" and msg.get("tool_calls") and "reasoning_content" not in msg:
-                    normalized_msg = dict(msg)
-                    normalized_msg["reasoning_content"] = ""
-                    normalized_messages.append(normalized_msg)
-                else:
-                    normalized_messages.append(msg)
-            messages = normalized_messages
-
-        # Build call parameters
-        call_params: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "tools": tools,
-        }
-        if request_tool_choice is not None:
-            call_params["tool_choice"] = request_tool_choice
-
-        if max_completion_tokens is not None:
-            call_params[self._max_tokens_param_name()] = max_completion_tokens
-        if temperature is not None:
-            # MiniMax requires temperature in (0.0, 1.0] — clamp accordingly
-            if self.provider == "minimax":
-                temperature = max(0.01, min(temperature, 1.0))
-            call_params["temperature"] = temperature
-
-        # Set reasoning_effort for reasoning models, matching call(). Omitting it
-        # here is not a neutral default: OpenAI rejects function tools on a
-        # reasoning model unless reasoning_effort is present and set to "none",
-        # so leaving it out fails exactly like sending an unsupported value.
-        if self._sends_reasoning_effort():
-            call_params["reasoning_effort"] = self.reasoning_effort
-
-        # Provider-specific parameters. Note for Ollama: unlike call(), this path
-        # has no native /api/chat equivalent here, so a configured ollama_num_ctx
-        # cannot reach the server — the OpenAI-compatible endpoint has no field for
-        # it and sending one under "options" is silently dropped (issue #3599).
-        # Porting tool calls to the native API means translating the tool-call
-        # request and response shapes both ways, so it is deliberately not done.
-        extra_body: dict[str, Any] = {**self._config_extra_body}
-        self._apply_provider_extra_body_defaults(extra_body)
-        if self.provider == "groq":
-            call_params["seed"] = DEFAULT_LLM_SEED
-        if extra_body:
-            call_params["extra_body"] = extra_body
-
-        apply_bank_attribution(call_params)
-        apply_cache_affinity(call_params, self._cache_affinity)
-
-        last_exception = None
-
-        for attempt in range(max_retries + 1):
-            try:
-                async with attempt_context() if attempt_context is not None else nullcontext():
-                    set_stage(f"llm.{self.provider}.tools.attempt={attempt + 1}/{max_retries + 1}")
-                    response = await self._client.chat.completions.create(**call_params)
-
-                message = response.choices[0].message
-                finish_reason = response.choices[0].finish_reason
-
-                # Extract tool calls if present
-                tool_calls: list[LLMToolCall] = []
-                if message.tool_calls:
-                    for tc in message.tool_calls:
-                        try:
-                            args = json.loads(tc.function.arguments) if tc.function.arguments else {}
-                        except json.JSONDecodeError:
-                            args = {"_raw": tc.function.arguments}
-                        tool_calls.append(LLMToolCall(id=tc.id, name=tc.function.name, arguments=args))
-
-                content = message.content
-
-                # Record metrics
-                duration = time.time() - start_time
-                usage = response.usage
-                input_tokens = usage.prompt_tokens or 0 if usage else 0
-                output_tokens = usage.completion_tokens or 0 if usage else 0
-                cached_tokens = 0
-                if usage and getattr(usage, "prompt_tokens_details", None):
-                    cached_tokens = getattr(usage.prompt_tokens_details, "cached_tokens", 0) or 0
-                thoughts_tokens = 0
-                if usage and getattr(usage, "completion_tokens_details", None):
-                    thoughts_tokens = getattr(usage.completion_tokens_details, "reasoning_tokens", 0) or 0
-                # See ``call()``: OpenAI-compatible ``completion_tokens`` includes
-                # reasoning, so make ``output_tokens`` visible-only to avoid
-                # double-counting it against ``thoughts_tokens``.
-                if thoughts_tokens:
-                    output_tokens = max(0, output_tokens - thoughts_tokens)
-
-                # See ``call()``: record the reasoning and cached counts too, so no
-                # billed token is dropped from the metrics counters.
-                metrics = get_metrics_collector()
-                metrics.record_llm_call(
-                    provider=self.provider,
-                    model=self.model,
-                    scope=scope,
-                    duration=duration,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    success=True,
-                    cached_input_tokens=cached_tokens,
-                    thoughts_tokens=thoughts_tokens,
-                )
-
-                # Record OpenTelemetry span
-                from hindsight_api.tracing import get_span_recorder
-
-                span_recorder = get_span_recorder()
-                # Convert LLMToolCall objects to dicts for span recording
-                tool_calls_dict = (
-                    [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls]
-                    if tool_calls
-                    else None
-                )
-                span_recorder.record_llm_call(
-                    provider=self.provider,
-                    model=self.model,
-                    scope=scope,
-                    messages=messages,
-                    response_content=content,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    duration=duration,
-                    finish_reason=finish_reason,
-                    error=None,
-                    tool_calls=tool_calls_dict,
-                )
-
-                return LLMToolCallResult(
-                    content=content,
-                    tool_calls=tool_calls,
-                    finish_reason=finish_reason,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    cached_tokens=cached_tokens,
-                    thoughts_tokens=thoughts_tokens,
-                )
-
-            except APIConnectionError as e:
-                last_exception = e
-                status_code = getattr(e, "status_code", None) or getattr(
-                    getattr(e, "response", None), "status_code", None
-                )
-                if attempt < max_retries:
-                    logger.warning(
-                        f"APIConnectionError in tool call ({self.provider}/{self.model}, scope={scope}, "
-                        f"attempt {attempt + 1}/{max_retries + 1}, HTTP {status_code}): {str(e)[:200]}"
-                    )
-                    await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
-                    continue
-                logger.error(
-                    f"Connection error in tool call after {max_retries + 1} attempts "
-                    f"({self.provider}/{self.model}, scope={scope}): {str(e)}"
-                )
-                _raise_provider_unreachable_defer(e, provider=self.provider, model=self.model, scope=scope)
-                raise
-
-            except APIStatusError as e:
-                if e.status_code in (401, 403):
-                    logger.error(
-                        f"Auth error in tool call (HTTP {e.status_code}, {self.provider}/{self.model}), "
-                        f"not retrying: {_summarize_status_error(e)}"
-                    )
-                    raise
-
-                # Diagnostic dump (opt-in) of the exact request behind any 4xx.
-                dump_request_on_4xx(scope=scope, provider=self.provider, model=self.model, err=e, request=call_params)
-
-                _raise_provider_quota_defer(
-                    e, provider=self.provider, model=self.model, scope=scope, max_backoff=max_backoff
-                )
-
-                last_exception = e
-                if attempt < max_retries:
-                    logger.warning(
-                        f"APIStatusError in tool call ({self.provider}/{self.model}, scope={scope}, "
-                        f"attempt {attempt + 1}/{max_retries + 1}): {_summarize_status_error(e)}"
-                    )
-                    await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
-                    continue
-                logger.error(
-                    f"API error in tool call after {max_retries + 1} attempts "
-                    f"({self.provider}/{self.model}, scope={scope}): {_summarize_status_error(e)}"
-                )
-                _raise_provider_unreachable_defer(e, provider=self.provider, model=self.model, scope=scope)
-                raise
-            except Exception:
-                raise
-
-        if last_exception:
-            raise last_exception
-        raise RuntimeError("Tool call failed after all retries")
-
     async def _call_ollama_native(
         self,
         messages: list[dict[str, str]],
@@ -1586,7 +1895,6 @@ class OpenAICompatibleLLM(LLMInterface):
         max_backoff: float,
         skip_validation: bool,
         scope: str = "memory",
-        return_usage: bool = False,
         attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ) -> Any:
         """
@@ -1598,10 +1906,10 @@ class OpenAICompatibleLLM(LLMInterface):
         message text, so free-form calls can reach the one endpoint that honours
         ``options.num_ctx``.
         """
-        start_time = time.time()
+        start_time = time.perf_counter()
 
         # Get the JSON schema from the Pydantic model
-        schema = response_format.model_json_schema() if hasattr(response_format, "model_json_schema") else None
+        schema = provider_json_schema(response_format) if hasattr(response_format, "model_json_schema") else None
 
         # Build the base URL for Ollama's native API
         # Default OpenAI-compatible URL is http://localhost:11434/v1
@@ -1615,7 +1923,7 @@ class OpenAICompatibleLLM(LLMInterface):
         # Build request payload
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": _to_ollama_messages(messages),
             "stream": False,
             # Disable thinking by default (qwen3.5, etc.). Override via
             # extra_body, e.g. {"think": "low"} for gpt-oss models (see #3246).
@@ -1655,291 +1963,364 @@ class OpenAICompatibleLLM(LLMInterface):
         if self.api_key and self.api_key != "local":
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        async with httpx.AsyncClient(timeout=300.0) as client:
-            for attempt in range(max_retries + 1):
-                try:
-                    async with attempt_context() if attempt_context is not None else nullcontext():
-                        set_stage(f"llm.ollama_native.{scope}.attempt={attempt + 1}/{max_retries + 1}")
-                        response = await client.post(native_url, json=payload, headers=headers)
-                    response.raise_for_status()
+        session = self._ollama_http.get()
+        for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
+            try:
+                async with attempt_context() if attempt_context is not None else nullcontext():
+                    set_stage(f"llm.ollama_native.{scope}.attempt={attempt + 1}/{max_retries + 1}")
+                    # Wall-clock cap: sock_read resets on every byte, like the SDK path (#4763).
+                    async with asyncio.timeout(self.timeout):
+                        async with session.post(native_url, json=payload, headers=headers) as response:
+                            await raise_for_status(response)
+                            body_text = await response.text()
 
-                    result = response.json()
-                    content = result.get("message", {}).get("content", "")
+                result = json.loads(body_text)
+                # Stash usage before the guards below, which can raise on a
+                # capped response. Ollama charges for those tokens and the
+                # capped calls are the expensive ones, so raising first would
+                # drop exactly the calls worth accounting for.
+                stash_response_usage(
+                    LLMResponseUsage(
+                        input_tokens=result.get("prompt_eval_count", 0) or 0,
+                        output_tokens=result.get("eval_count", 0) or 0,
+                    )
+                )
+                content = result.get("message", {}).get("content", "")
+                if not content:
+                    content = native_call_reply(response_format, result.get("message", {}).get("tool_calls")) or ""
 
-                    if response_format is None:
-                        # Free-form output: no schema, nothing to parse. Reasoning
-                        # models still wrap their chain-of-thought in <think> tags
-                        # in the message body, so strip them exactly like the
-                        # OpenAI-compatible path does.
-                        text = _strip_reasoning_tags(content)
-                        if not text:
-                            raise ProviderResponseError(
-                                f"Provider returned empty message content (ollama/{self.model}, "
-                                f"scope={scope}, done_reason={result.get('done_reason')})",
-                                retryable=True,
-                            )
-                    else:
-                        # Strip markdown code fences if present (safety net —
-                        # Ollama with schema enforcement usually returns bare JSON,
-                        # but some models may still wrap in fences)
-                        clean_content = _strip_code_fences(content)
-                        try:
-                            json_data = json.loads(clean_content)
-                        except json.JSONDecodeError:
-                            # Fallback to raw content
-                            try:
-                                json_data = json.loads(content)
-                            except json.JSONDecodeError as json_err:
-                                content_preview = content[:500] if content else "<empty>"
-                                if content and len(content) > 700:
-                                    content_preview = f"{content[:500]}...TRUNCATED...{content[-200:]}"
-                                logger.warning(
-                                    f"Ollama JSON parse error (attempt {attempt + 1}/{max_retries + 1}): {json_err}\n"
-                                    f"  Model: ollama/{self.model}\n"
-                                    f"  Content length: {len(content) if content else 0} chars\n"
-                                    f"  Content preview: {content_preview!r}"
-                                )
-                                if attempt < max_retries:
-                                    backoff = min(initial_backoff * (2**attempt), max_backoff)
-                                    await asyncio.sleep(backoff)
-                                    last_exception = json_err
-                                    continue
-                                else:
-                                    raise
-
-                    # Extract token usage from Ollama response
-                    duration = time.time() - start_time
-                    input_tokens = result.get("prompt_eval_count", 0) or 0
-                    output_tokens = result.get("eval_count", 0) or 0
-                    total_tokens = input_tokens + output_tokens
-
-                    # Record LLM metrics
-                    metrics = get_metrics_collector()
-                    metrics.record_llm_call(
-                        provider=self.provider,
-                        model=self.model,
-                        scope=scope,
-                        duration=duration,
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        success=True,
+                # Same case as the OpenAI-compatible path, different key: Ollama
+                # reports a token cap as done_reason "length". Raised ahead of the
+                # free-form/structured split, and ahead of reading the content, for
+                # the two reasons _content_or_error gives:
+                #
+                #   - a cap that lands on a closing brace still parses and still
+                #     validates, so the structured path would return a short answer
+                #     as a complete one;
+                #   - a cap reached before the first visible token leaves content
+                #     empty, and the free-form branch below reads that as a
+                #     *retryable* ProviderResponseError, which re-sends the same
+                #     request against the same limit (#3811).
+                #
+                # Free-form calls raise too, matching the sibling path since #3827:
+                # a truncated reflect synthesis or mental-model page fails rather
+                # than being returned as if it were complete.
+                if result.get("done_reason") == "length":
+                    raise OutputTooLongError(
+                        f"LLM output exceeded token limits (ollama/{self.model}, scope={scope}). "
+                        "Input may need to be split into smaller chunks."
                     )
 
-                    # Return text as-is, or validate against the Pydantic model
-                    if response_format is None:
-                        validated_result = text
-                    elif skip_validation:
-                        validated_result = json_data
-                    else:
-                        validated_result = response_format.model_validate(json_data)
-
-                    # Record trace span. The native path carries every Ollama
-                    # structured call and, once num_ctx is set, the free-form ones
-                    # too, so without this those calls are missing from traces.
-                    from hindsight_api.tracing import _serialize_for_span, get_span_recorder
-
-                    get_span_recorder().record_llm_call(
-                        provider=self.provider,
-                        model=self.model,
-                        scope=scope,
-                        messages=payload["messages"],
-                        response_content=_serialize_for_span(validated_result),
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        duration=duration,
-                        finish_reason=result.get("done_reason"),
-                        error=None,
-                    )
-
-                    if return_usage:
-                        token_usage = TokenUsage(
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            total_tokens=total_tokens,
+                if response_format is None:
+                    # Free-form output: no schema, nothing to parse. Reasoning
+                    # models still wrap their chain-of-thought in <think> tags
+                    # in the message body, so strip them exactly like the
+                    # OpenAI-compatible path does.
+                    text = _strip_reasoning_tags(content)
+                    if not text:
+                        raise ProviderResponseError(
+                            f"Provider returned empty message content (ollama/{self.model}, "
+                            f"scope={scope}, done_reason={result.get('done_reason')})",
+                            retryable=True,
                         )
-                        return validated_result, token_usage
-                    return validated_result
-
-                except ProviderResponseError as e:
-                    last_exception = e
-                    if e.retryable and attempt < max_retries:
-                        logger.warning(f"Ollama response error (attempt {attempt + 1}/{max_retries + 1}): {e}")
-                        backoff = min(initial_backoff * (2**attempt), max_backoff)
-                        await asyncio.sleep(backoff)
-                        continue
-                    logger.error(f"Ollama response error after {attempt + 1} attempts: {e}")
-                    raise
-
-                except httpx.HTTPStatusError as e:
-                    last_exception = e
-                    if attempt < max_retries:
+                else:
+                    # Fences stripped and small slips repaired locally, gated like the
+                    # OpenAI-compatible path above: only a generation that reported reaching
+                    # its own end gets structurally repaired (#7231).
+                    try:
+                        validated_result = parse_json_reply(
+                            content,
+                            response_format,
+                            skip_validation=skip_validation,
+                            complete=result.get("done_reason") in COMPLETED_FINISH_REASONS,
+                        )
+                    except json.JSONDecodeError as json_err:
+                        content_preview = content[:500] if content else "<empty>"
+                        if content and len(content) > 700:
+                            content_preview = f"{content[:500]}...TRUNCATED...{content[-200:]}"
                         logger.warning(
-                            f"Ollama HTTP error (attempt {attempt + 1}/{max_retries + 1}): {e.response.status_code}"
+                            f"Ollama JSON parse error (attempt {attempt + 1}/{max_retries + 1}): {json_err}\n"
+                            f"  Model: ollama/{self.model}\n"
+                            f"  Content length: {len(content) if content else 0} chars\n"
+                            f"  Content preview: {content_preview!r}\n"
+                            f"  done_reason: {result.get('done_reason')!r}"
                         )
-                        backoff = min(initial_backoff * (2**attempt), max_backoff)
-                        await asyncio.sleep(backoff)
-                        continue
-                    else:
-                        logger.error(f"Ollama HTTP error after {max_retries + 1} attempts: {e}")
+                        if attempt < max_retries:
+                            record_retried_attempt(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                messages=messages,
+                                error=json_err,
+                                started=attempt_started,
+                            )
+                            backoff = min(initial_backoff * (2**attempt), max_backoff)
+                            await asyncio.sleep(backoff)
+                            last_exception = json_err
+                            continue
+                        logger.error(f"Ollama JSON parse error after {attempt + 1} attempts, giving up")
                         raise
 
-                except httpx.RequestError as e:
-                    last_exception = e
-                    if attempt < max_retries:
-                        logger.warning(f"Ollama connection error (attempt {attempt + 1}/{max_retries + 1}): {e}")
-                        backoff = min(initial_backoff * (2**attempt), max_backoff)
-                        await asyncio.sleep(backoff)
-                        continue
-                    else:
-                        logger.error(f"Ollama connection error after {max_retries + 1} attempts: {e}")
-                        raise
+                # Extract token usage from Ollama response
+                duration = time.perf_counter() - start_time
+                input_tokens = result.get("prompt_eval_count", 0) or 0
+                output_tokens = result.get("eval_count", 0) or 0
+                total_tokens = input_tokens + output_tokens
 
-                except Exception as e:
-                    logger.error(f"Unexpected error during Ollama call: {type(e).__name__}: {e}")
+                # Record LLM metrics
+                metrics = get_metrics_collector()
+                metrics.record_llm_call(
+                    provider=self.provider,
+                    model=self.model,
+                    scope=scope,
+                    duration=duration,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    success=True,
+                )
+
+                if response_format is None:
+                    validated_result = text
+
+                # Record trace span. The native path carries every Ollama
+                # structured call and, once num_ctx is set, the free-form ones
+                # too, so without this those calls are missing from traces.
+                from hindsight_api.tracing import _serialize_for_span, get_span_recorder
+
+                get_span_recorder().record_llm_call(
+                    provider=self.provider,
+                    model=self.model,
+                    scope=scope,
+                    messages=payload["messages"],
+                    response_content=_serialize_for_span(validated_result),
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    duration=duration,
+                    finish_reason=result.get("done_reason"),
+                    error=None,
+                )
+
+                token_usage = TokenUsage(
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    total_tokens=total_tokens,
+                )
+                return LLMCallResult(content=validated_result, usage=token_usage)
+
+            except ProviderResponseError as e:
+                last_exception = e
+                if e.retryable and attempt < max_retries:
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
+                    logger.warning(f"Ollama response error (attempt {attempt + 1}/{max_retries + 1}): {e}")
+                    backoff = min(initial_backoff * (2**attempt), max_backoff)
+                    await asyncio.sleep(backoff)
+                    continue
+                logger.error(f"Ollama response error after {attempt + 1} attempts: {e}")
+                raise
+
+            except UpstreamHTTPError as e:
+                last_exception = e
+                # Ollama answers a request it cannot serve (prompt over the context, bad
+                # schema, unknown model) with a 4xx that resending fails the same way; each
+                # retry also re-reads the whole prompt (#7260). Only 408/429/5xx may pass.
+                retryable = e.status_code >= 500 or e.status_code in (408, 429)
+                if retryable and attempt < max_retries:
+                    logger.warning(f"Ollama HTTP error (attempt {attempt + 1}/{max_retries + 1}): {e.status_code}")
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
+                    backoff = min(initial_backoff * (2**attempt), max_backoff)
+                    await asyncio.sleep(backoff)
+                    continue
+                else:
+                    logger.error(f"Ollama HTTP error after {attempt + 1} attempts: {e}")
                     raise
+
+            # Connection failures and per-phase timeouts (aiohttp raises the latter as
+            # asyncio.TimeoutError subclasses, not as ClientError).
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                last_exception = e
+                if attempt < max_retries:
+                    logger.warning(f"Ollama connection error (attempt {attempt + 1}/{max_retries + 1}): {e}")
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
+                    backoff = min(initial_backoff * (2**attempt), max_backoff)
+                    await asyncio.sleep(backoff)
+                    continue
+                else:
+                    logger.error(f"Ollama connection error after {max_retries + 1} attempts: {e}")
+                    raise
+
+            except OutputTooLongError:
+                # Expected and handled upstream by splitting the input, so it
+                # does not belong in the unexpected-error log below.
+                raise
+
+            except Exception as e:
+                logger.error(f"Unexpected error during Ollama call: {type(e).__name__}: {e}")
+                raise
 
         if last_exception:
             raise last_exception
         raise RuntimeError("Ollama call failed after all retries")
+
+    def _supports_strict_schema(self) -> bool:
+        """Whether the backend accepts a strict ``json_schema`` response_format.
+
+        DeepSeek answers it with HTTP 400 "This response_format type is unavailable now"
+        and takes only ``json_object``. Every reflect turn asks for a strict schema, so
+        sending it there failed every turn.
+        """
+        return self.provider != "deepseek"
+
+    def _enforces_schema(self) -> bool:
+        """Whether the soft path asks the backend to enforce the schema rather than json_object."""
+        from hindsight_api.config import get_config
+
+        return get_config().llm_openai_compatible_enforce_schema
+
+    def _supports_json_mode(self, scope: str) -> bool:
+        """Whether to send ``json_object`` on the soft path, or the schema in the prompt only."""
+        from hindsight_api.config import get_config
+
+        config = get_config()
+        if scope.startswith("retain") and config.retain_llm_openai_compatible_json_mode is not None:
+            return config.retain_llm_openai_compatible_json_mode
+        if config.llm_openai_compatible_json_mode is not None:
+            return config.llm_openai_compatible_json_mode
+        if self.provider == "llamacpp":
+            return not config.llamacpp_no_grammar
+        # These don't honour json_object reliably. z.ai is worse than unreliable:
+        # in json_object mode it deletes the literal token "json" from the
+        # generated text, so `fleet --json` is stored as `fleet --` and
+        # `latest.json` as `latest.` — still valid JSON, silently corrupted (#5175).
+        return self.provider not in ("lmstudio", "ollama", "volcano", "zai")
+
+    def supports_vision(self) -> bool | None:
+        """Known only for OpenAI itself; unknown for every other backend here.
+
+        This class serves a dozen providers, most of which are gateways or
+        proxies whose model catalogue mixes vision-capable and text-only models
+        (groq, openrouter, ollama, lmstudio, ...). Claiming support on their
+        behalf would silently drop images for the text-only half, so they return
+        ``None`` and an operator running a vision model opts in explicitly with
+        ``HINDSIGHT_API_LLM_VISION=true``.
+        """
+        return True if self.provider == "openai" else None
 
     async def supports_batch_api(self) -> bool:
         """Check if this provider supports batch API operations."""
         # Only OpenAI and Groq support batch API
         return self.provider in ("openai", "groq")
 
-    async def submit_batch(
-        self,
-        requests: list[dict[str, Any]],
-        endpoint: str = "/v1/chat/completions",
-        completion_window: str = "24h",
-    ) -> dict[str, Any]:
-        """
-        Submit a batch of requests to OpenAI/Groq Batch API.
-
-        Args:
-            requests: List of request dicts with custom_id, method, url, body
-            endpoint: API endpoint (e.g., "/v1/chat/completions")
-            completion_window: Completion window (e.g., "24h")
-
-        Returns:
-            Dict with batch metadata including batch_id
-
-        Raises:
-            NotImplementedError: If provider doesn't support batch API
-        """
+    async def submit_batch(self, requests: list[BatchRequest]) -> BatchSubmission:
+        """Upload the requests as a JSONL file and create an OpenAI/Groq batch over it."""
         if not await self.supports_batch_api():
             raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
 
         logger.info(f"Submitting batch with {len(requests)} requests to {self.provider}")
 
-        # Format requests as JSONL
-        jsonl_content = "\n".join(json.dumps(req, ensure_ascii=False) for req in requests)
-
-        # Upload file to provider (wrap in BytesIO with filename)
+        jsonl_content = "\n".join(
+            json.dumps(
+                {"custom_id": req.custom_id, "method": "POST", "url": OPENAI_BATCH_ENDPOINT, "body": req.body},
+                ensure_ascii=False,
+            )
+            for req in requests
+        )
         file_bytes = io.BytesIO(jsonl_content.encode("utf-8"))
         file_bytes.name = "batch_input.jsonl"  # OpenAI SDK needs a filename
 
-        file_response = await self._client.files.create(
-            file=file_bytes,
-            purpose="batch",
-        )
-
+        file_response = await self._client.files.create(file=file_bytes, purpose="batch")
         logger.debug(f"Uploaded batch file: {file_response.id}")
 
-        # Create batch
         batch_response = await self._client.batches.create(
             input_file_id=file_response.id,
-            endpoint=endpoint,
-            completion_window=completion_window,
+            endpoint=OPENAI_BATCH_ENDPOINT,
+            completion_window="24h",
+        )
+        logger.info(f"Batch submitted: {batch_response.id}, status={batch_response.status}")
+        return BatchSubmission(batch_id=batch_response.id, status=batch_response.status)
+
+    async def get_batch_status(self, batch_id: str) -> BatchStatus:
+        """Get the status of an OpenAI/Groq batch."""
+        if not await self.supports_batch_api():
+            raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
+
+        batch = await self._client.batches.retrieve(batch_id)
+        counts = batch.request_counts
+        return BatchStatus(
+            batch_id=batch.id,
+            status=batch.status,
+            request_counts=BatchRequestCounts(
+                total=counts.total if counts else 0,
+                completed=counts.completed if counts else 0,
+                failed=counts.failed if counts else 0,
+            ),
+            error=str(batch.errors) if batch.errors else None,
         )
 
-        logger.info(f"Batch submitted: {batch_response.id}, status={batch_response.status}")
-
-        return {
-            "batch_id": batch_response.id,
-            "status": batch_response.status,
-            "input_file_id": file_response.id,
-            "created_at": batch_response.created_at,
-            "request_count": len(requests),
-        }
-
-    async def get_batch_status(self, batch_id: str) -> dict[str, Any]:
-        """
-        Get the status of a batch job.
-
-        Args:
-            batch_id: Batch identifier
-
-        Returns:
-            Dict with status info (batch_id, status, completed_at, etc.)
-        """
+    async def retrieve_batch_results(self, batch_id: str) -> list[BatchResult]:
+        """Download a completed OpenAI/Groq batch's output file."""
         if not await self.supports_batch_api():
             raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
 
         batch = await self._client.batches.retrieve(batch_id)
-
-        result = {
-            "batch_id": batch.id,
-            "status": batch.status,
-            "created_at": batch.created_at,
-            "request_counts": {
-                "total": batch.request_counts.total if batch.request_counts else 0,
-                "completed": batch.request_counts.completed if batch.request_counts else 0,
-                "failed": batch.request_counts.failed if batch.request_counts else 0,
-            },
-        }
-
-        if batch.completed_at:
-            result["completed_at"] = batch.completed_at
-        if batch.output_file_id:
-            result["output_file_id"] = batch.output_file_id
-        if batch.error_file_id:
-            result["error_file_id"] = batch.error_file_id
-        if batch.errors:
-            result["errors"] = batch.errors
-
-        return result
-
-    async def retrieve_batch_results(self, batch_id: str) -> list[dict[str, Any]]:
-        """
-        Retrieve completed batch results.
-
-        Args:
-            batch_id: Batch identifier
-
-        Returns:
-            List of result dicts (one per request, matched by custom_id)
-        """
-        if not await self.supports_batch_api():
-            raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
-
-        # Get batch status
-        batch = await self._client.batches.retrieve(batch_id)
-
         if batch.status != "completed":
             raise ValueError(f"Batch {batch_id} is not completed yet (status: {batch.status})")
-
         if not batch.output_file_id:
             raise ValueError(f"Batch {batch_id} has no output file")
 
-        # Download results file
         logger.debug(f"Downloading results for batch {batch_id} from file {batch.output_file_id}")
         file_content = await self._client.files.content(batch.output_file_id)
 
-        # Parse JSONL results
         results = []
         for line in file_content.text.strip().split("\n"):
             if line:
-                results.append(json.loads(line))
+                entry = json.loads(line)
+                response = entry.get("response") or {}
+                results.append(
+                    batch_result_from_chat_completion(entry["custom_id"], response.get("body"), entry.get("error"))
+                )
 
         logger.info(f"Retrieved {len(results)} results for batch {batch_id}")
-
         return results
 
     async def cleanup(self) -> None:
         """Clean up resources (close OpenAI client connections)."""
         if hasattr(self, "_client") and self._client:
             await self._client.close()
+        if hasattr(self, "_ollama_http"):
+            await self._ollama_http.close()
+
+    def supports_request_overrides(self) -> bool:
+        # Ollama's structured/num_ctx calls take a native HTTP path outside the SDK client.
+        return self.provider != "ollama"
+
+    def _request_client(self) -> Any:
+        """The SDK client for one call, with the credentials an LLM request extension chose."""
+        # Lazy: importing the extensions package here would be circular.
+        from hindsight_api.extensions.llm_request import request_client
+
+        return request_client(self._client)
 
     def supports_attempt_scoped_concurrency(self) -> bool:
         return True

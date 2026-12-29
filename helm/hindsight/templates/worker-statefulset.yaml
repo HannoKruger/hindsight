@@ -6,6 +6,9 @@ metadata:
   labels:
     {{- include "hindsight.worker.labels" . | nindent 4 }}
 spec:
+  {{- with include "hindsight.revisionHistoryLimit" (dict "local" .Values.worker.revisionHistoryLimit "root" .) }}
+  {{ . }}
+  {{- end }}
   serviceName: {{ include "hindsight.fullname" . }}-worker
   replicas: {{ .Values.worker.replicaCount }}
   selector:
@@ -26,8 +29,13 @@ spec:
       {{- if .Values.serviceAccount.create }}
       serviceAccountName: {{ include "hindsight.serviceAccountName" . }}
       {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.worker.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.worker.extraInitContainers }}
+      initContainers:
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
       containers:
       - name: worker
         securityContext:
@@ -50,8 +58,8 @@ spec:
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: {{ include "hindsight.secretName" . }}
-              key: postgres-password
+              name: {{ .Values.postgresql.external.existingSecret | default (include "hindsight.secretName" .) }}
+              key: {{ .Values.postgresql.external.existingSecretPasswordKey | default "postgres-password" }}
         {{- end }}
         - name: HINDSIGHT_API_DATABASE_URL
           value: {{ include "hindsight.databaseUrl" . | quote }}
@@ -89,6 +97,9 @@ spec:
               key: {{ $key }}
         {{- end }}
         {{- end }}
+        {{- with .Values.worker.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
         livenessProbe:
           {{- toYaml .Values.worker.livenessProbe | nindent 10 }}
         readinessProbe:
@@ -105,6 +116,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- end }}
+      {{- with .Values.worker.extraContainers }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -112,6 +126,10 @@ spec:
       {{- with (.Values.worker.affinity | default .Values.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.worker.topologySpreadConstraints | default .Values.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "hindsight.topologySpreadConstraints" (dict "constraints" . "selectorLabels" (include "hindsight.worker.selectorLabels" $)) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

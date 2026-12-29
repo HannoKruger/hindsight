@@ -39,7 +39,7 @@ async def _refresh_with_trigger(
 ) -> dict[str, Any]:
     """Run one delta refresh and hand back everything worth asserting on."""
     bank_id = f"test-trigger-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id, request_context=request_context)
     mm = await memory.create_mental_model(
         bank_id=bank_id,
         name="API Reference",
@@ -50,6 +50,17 @@ async def _refresh_with_trigger(
         trigger={"mode": "delta", **trigger},
         request_context=request_context,
     )
+    # A real memory in the model's scope, retained after it: a refresh with nothing to
+    # read skips the reflect loop entirely (#3875), and every assertion here is about
+    # what reaches that call. Tagged to match, and written after the model's creation
+    # timestamp, so it falls inside the delta window these tests run in.
+    await memory.retain_batch_async(
+        bank_id=bank_id,
+        contents=[{"content": "The recall endpoint accepts a tags_match parameter."}],
+        document_tags=["team:core"],
+        request_context=request_context,
+    )
+    await memory.wait_for_background_tasks()
     reflect_calls = patch_reflect(memory, text="## Ops\n\nCandidate.\n", facts=_FACTS)
     llm_calls = patch_llm_call(memory, returns=_APPEND_OP)
 
@@ -115,6 +126,65 @@ class TestRetrievalFlagsReachReflect:
             memory, request_context, patch_reflect, patch_llm_call, {"recall_chunks_max_tokens": 777}
         )
         assert run["reflect_kwargs"]["recall_chunks_max_tokens_override"] == 777
+
+    async def test_reflect_search_observations_max_tokens(self, memory, request_context, patch_reflect, patch_llm_call):
+        """The per-model budget for search_observations (#4483), below the bank default."""
+        run = await _refresh_with_trigger(
+            memory,
+            request_context,
+            patch_reflect,
+            patch_llm_call,
+            {"reflect_search_observations_max_tokens": 3000},
+        )
+        assert run["reflect_kwargs"]["reflect_search_observations_max_tokens_override"] == 3000
+
+    async def test_reflect_search_observations_include_entities(
+        self, memory, request_context, patch_reflect, patch_llm_call
+    ):
+        """False must travel as False — not be read as "unset" and fall back to on."""
+        run = await _refresh_with_trigger(
+            memory,
+            request_context,
+            patch_reflect,
+            patch_llm_call,
+            {"reflect_search_observations_include_entities": False},
+        )
+        assert run["reflect_kwargs"]["reflect_search_observations_include_entities_override"] is False
+
+    async def test_budget(self, memory, request_context, patch_reflect, patch_llm_call):
+        """The per-model iteration budget (#4856) reaches reflect as the enum, not a string."""
+        from hindsight_api.engine.response_models import Budget
+
+        run = await _refresh_with_trigger(memory, request_context, patch_reflect, patch_llm_call, {"budget": "high"})
+        assert run["reflect_kwargs"]["budget"] == Budget.HIGH
+
+    async def test_budget_defaults_to_mid_not_the_ad_hoc_reflect_low(
+        self, memory, request_context, patch_reflect, patch_llm_call
+    ):
+        """A refresh writes a whole document; halving reflect_max_iterations starves it (#4856)."""
+        from hindsight_api.engine.memory_engine import DEFAULT_MENTAL_MODEL_REFRESH_BUDGET
+        from hindsight_api.engine.response_models import Budget
+
+        run = await _refresh_with_trigger(memory, request_context, patch_reflect, patch_llm_call, {})
+        assert run["reflect_kwargs"]["budget"] == DEFAULT_MENTAL_MODEL_REFRESH_BUDGET
+        assert DEFAULT_MENTAL_MODEL_REFRESH_BUDGET is Budget.MID
+
+    async def test_a_refresh_does_not_inherit_bank_reflect_default_options(
+        self, memory, request_context, patch_reflect, patch_llm_call
+    ):
+        """Refresh settings come from the trigger only.
+
+        reflect falls back to the bank's ``reflect_default_options`` exactly when an
+        argument arrives as ``None``, so a refresh that leaves nothing None can never
+        pick them up: a bank tuned for answering questions must not quietly retune
+        document synthesis.
+        """
+        from hindsight_api.engine.reflect.agent import DEFAULT_OBSERVATIONS_TOOL_MAX_TOKENS
+
+        run = await _refresh_with_trigger(memory, request_context, patch_reflect, patch_llm_call, {})
+        kwargs = run["reflect_kwargs"]
+        assert kwargs["reflect_search_observations_max_tokens_override"] == DEFAULT_OBSERVATIONS_TOOL_MAX_TOKENS
+        assert kwargs["reflect_search_observations_include_entities_override"] is True
 
     async def test_tags_match_applies_to_the_model_tags(self, memory, request_context, patch_reflect, patch_llm_call):
         run = await _refresh_with_trigger(memory, request_context, patch_reflect, patch_llm_call, {"tags_match": "all"})
@@ -223,7 +293,7 @@ class TestTriggerRoundTrip:
 
     async def test_every_flag_survives_create(self, memory, request_context):
         bank_id = f"test-trigger-rt-{uuid.uuid4().hex[:8]}"
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
         trigger = {
             "mode": "delta",
             "refresh_after_consolidation": True,
@@ -258,4 +328,114 @@ class TestTriggerRoundTrip:
         for key, value in trigger.items():
             assert stored["trigger"].get(key) == value, f"{key} did not survive create"
 
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    async def test_update_patches_the_trigger_instead_of_replacing_it(self, memory, request_context):
+        """Changing when a model refreshes must not reset how it refreshes.
+
+        ``update_mental_model`` overwrites the whole trigger column, so a caller that
+        sends only the field it wants used to strip every flag it did not mention —
+        the defect #3506 fixed for pages, on the endpoint every MCP agent
+        goes through.
+        """
+        bank_id = f"test-trigger-patch-{uuid.uuid4().hex[:8]}"
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
+        mm = await memory.create_mental_model(
+            bank_id=bank_id,
+            name="API Reference",
+            source_query="Document the API",
+            content="## Ops\n\nOriginal.\n",
+            trigger={
+                "mode": "delta",
+                "fact_types": ["observation"],
+                "recall_max_tokens": 1234,
+                "refresh_after_consolidation": True,
+            },
+            request_context=request_context,
+        )
+
+        await memory.update_mental_model(
+            bank_id=bank_id,
+            mental_model_id=mm["id"],
+            trigger={"refresh_cron": "0 3 * * *"},
+            request_context=request_context,
+        )
+        stored = await memory.get_mental_model(
+            bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context
+        )
+        assert stored["trigger"]["refresh_cron"] == "0 3 * * *"
+        assert stored["trigger"]["mode"] == "delta"
+        assert stored["trigger"]["fact_types"] == ["observation"]
+        assert stored["trigger"]["recall_max_tokens"] == 1234
+        # Moving onto a schedule clears the auto-refresh: storing both would be a pair
+        # the API itself rejects.
+        assert "refresh_after_consolidation" not in stored["trigger"]
+
+        # ...and back again.
+        await memory.update_mental_model(
+            bank_id=bank_id,
+            mental_model_id=mm["id"],
+            trigger={"refresh_after_consolidation": True},
+            request_context=request_context,
+        )
+        stored = await memory.get_mental_model(
+            bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context
+        )
+        assert stored["trigger"]["refresh_after_consolidation"] is True
+        assert "refresh_cron" not in stored["trigger"]
+        assert stored["trigger"]["recall_max_tokens"] == 1234
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    async def test_http_style_full_trigger_still_replaces(self, memory, request_context):
+        """The merge must not turn the HTTP contract into a patch by accident.
+
+        HTTP routes serialize the whole ``MentalModelTrigger``, defaults included, so
+        every key is present and the merge is a replacement. A flag cleared through
+        the API has to actually clear.
+        """
+        bank_id = f"test-trigger-replace-{uuid.uuid4().hex[:8]}"
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
+        mm = await memory.create_mental_model(
+            bank_id=bank_id,
+            name="API Reference",
+            source_query="Document the API",
+            content="## Ops\n\nOriginal.\n",
+            trigger={"mode": "delta", "recall_max_tokens": 1234, "keep_trace": True},
+            request_context=request_context,
+        )
+        from hindsight_api.engine.response_models import MentalModelTrigger
+
+        await memory.update_mental_model(
+            bank_id=bank_id,
+            mental_model_id=mm["id"],
+            trigger=MentalModelTrigger(mode="full").model_dump(),
+            request_context=request_context,
+        )
+        stored = await memory.get_mental_model(
+            bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context
+        )
+        assert stored["trigger"]["mode"] == "full"
+        assert stored["trigger"]["recall_max_tokens"] is None
+        assert stored["trigger"]["keep_trace"] is False
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    async def test_patch_stating_both_refresh_triggers_is_rejected(self, memory, request_context):
+        bank_id = f"test-trigger-excl-{uuid.uuid4().hex[:8]}"
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
+        mm = await memory.create_mental_model(
+            bank_id=bank_id,
+            name="API Reference",
+            source_query="Document the API",
+            content="## Ops\n\nOriginal.\n",
+            request_context=request_context,
+        )
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            await memory.update_mental_model(
+                bank_id=bank_id,
+                mental_model_id=mm["id"],
+                trigger={"refresh_after_consolidation": True, "refresh_cron": "0 3 * * *"},
+                request_context=request_context,
+            )
         await memory.delete_bank(bank_id, request_context=request_context)

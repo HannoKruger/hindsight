@@ -1,5 +1,6 @@
 ---
 title: "Give the Only Self-Improving AI Agent (Hermes) a Memory Upgrade It Deserves"
+description: "Swap Hermes Agent's file-based memory for Hindsight with one pip install. This plugin is now deprecated in favour of the Hermes plugin catalog."
 authors: [benfrank241]
 date: 2026-03-17T12:00
 tags: [hermes, agents, python, memory, tutorial, plugin]
@@ -9,7 +10,7 @@ image: /img/blog/hermes-agent-memory.png
 ![How to Add Persistent Memory to Hermes Agent](/img/blog/hermes-agent-memory.png)
 
 :::warning Deprecated
-The `hindsight-hermes` pip plugin described in this post is deprecated. Hermes now ships with a native Hindsight memory provider. See [Hindsight Is Now a Native Memory Provider in Hermes Agent](/blog/2026/04/06/hermes-native-memory-provider) for the current setup guide.
+The `hindsight-hermes` pip plugin described in this post is deprecated. Hindsight is now a Hermes memory provider installed from the Hermes plugin catalog: `hermes plugins install hindsight`, then `hermes memory setup`. See [What Changes Now That Hindsight Is a Hermes Plugin](/blog/2026/10/01/hindsight-hermes-plugin-what-changed) for the current setup guide.
 :::
 
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) is a self-improving AI agent with 40+ tools and a plugin system. Its built-in memory saves to local files. `hindsight-hermes` replaces it with structured fact extraction, entity resolution, and multi-strategy retrieval — via one pip install and three environment variables.
@@ -20,7 +21,7 @@ The `hindsight-hermes` pip plugin described in this post is deprecated. Hermes n
 - Hermes Agent's built-in memory is local file-based — no structure, no retrieval intelligence, no cross-machine sync
 - `hindsight-hermes` is a pip-installable plugin that registers Hindsight retain/recall/reflect as native Hermes tools
 - One `pip install`, three environment variables, disable the built-in `memory` tool, and you're done
-- Works with [Hindsight Cloud](https://ui.hindsight.vectorize.io/signup) (zero infra) or self-hosted
+- Works with [Hindsight Cloud](https://ui.hindsight.ai) (zero infra) or self-hosted
 
 ## The problem: good memory, but it could go further
 
@@ -57,9 +58,9 @@ You have two options: Hindsight Cloud (no setup) or self-hosted.
 
 **Option A: Hindsight Cloud**
 
-1. [Sign up at Hindsight Cloud](https://ui.hindsight.vectorize.io/signup)
+1. [Sign up at Hindsight Cloud](https://ui.hindsight.ai)
 2. Create a memory bank in the dashboard and copy your API key
-3. Your base URL is `https://api.hindsight.vectorize.io`
+3. Your base URL is `https://api.hindsight.ai`
 
 **Option B: Self-hosted with Docker**
 
@@ -67,7 +68,7 @@ You have two options: Hindsight Cloud (no setup) or self-hosted.
 docker run --rm -it --pull always -p 8888:8888 -p 9999:9999 \
   -e HINDSIGHT_API_LLM_API_KEY=YOUR_OPENAI_KEY \
   -v $HOME/.hindsight-docker:/home/hindsight/.pg0 \
-  ghcr.io/vectorize-io/hindsight:latest
+  images.hindsight.ai/hindsight:latest
 ```
 
 Wait for the health check:
@@ -120,7 +121,7 @@ export HINDSIGHT_API_URL=http://localhost:8888
 # Required — the memory bank (an isolated "brain" for this agent)
 export HINDSIGHT_BANK_ID=my-agent
 
-# Optional — only needed for Hindsight Cloud (https://api.hindsight.vectorize.io)
+# Optional — only needed for Hindsight Cloud (https://api.hindsight.ai)
 export HINDSIGHT_API_KEY=hsk_your-key-here
 
 # Optional — recall budget: low (fast), mid (default), high (thorough)
@@ -131,13 +132,14 @@ If neither `HINDSIGHT_API_URL` nor `HINDSIGHT_API_KEY` is set, the plugin silent
 
 ### Disable Hermes's built-in memory
 
-This is the step people miss. Hermes has its own `memory` tool that saves to `~/.hermes/`. If both are active, **the LLM defaults to the built-in one** — it's a single tool it already recognizes. Your Hindsight tools will sit unused.
+This is the step people miss. Hermes has its own memory store that saves to `~/.hermes/`. If both are active, **the LLM defaults to the built-in one** — it's a single tool it already recognizes. Your Hindsight tools will sit unused.
 
 ```bash
-hermes tools disable memory
+hermes config set memory.memory_enabled false        # MEMORY.md
+hermes config set memory.user_profile_enabled false  # USER.md (optional)
 ```
 
-This persists across sessions. Re-enable later with `hermes tools enable memory`.
+This persists across sessions. Re-enable later by setting the same flags back to `true`.
 
 ## Using the memory tools
 
@@ -215,7 +217,7 @@ curl -s http://localhost:8888/v1/default/banks/my-agent/memories/recall \
 
 1. **Plugin not in `/tools`.** The most common cause: `hindsight-hermes` is installed in a different Python environment than Hermes. Entry points are per-environment. Run `python -c "import importlib.metadata; print(list(importlib.metadata.entry_points(group='hermes_agent.plugins')))"` from the Hermes venv to verify.
 
-2. **LLM picks built-in memory.** Even with the plugin loaded, if both `memory` and `hindsight_retain` exist, the LLM chooses `memory`. Run `hermes tools disable memory`.
+2. **LLM picks built-in memory.** Even with the plugin loaded, if both `memory` and `hindsight_retain` exist, the LLM chooses `memory`. Run `hermes config set memory.memory_enabled false`.
 
 3. **Retain is asynchronous.** The API returns immediately; fact extraction happens in the background. If you retain and immediately recall in the same turn, the new facts may not be indexed yet. Design so recall happens on subsequent turns.
 
@@ -252,4 +254,4 @@ The key practical detail: disable Hermes's built-in `memory` tool. Otherwise the
 - **Use per-user banks.** Set `HINDSIGHT_BANK_ID` per user for isolated memory per person.
 - **Explore the MCP alternative.** Hermes supports MCP servers natively. You can connect Hindsight's MCP server directly (`http://localhost:8888/mcp`) instead of the plugin — no `hindsight-hermes` package needed. The tradeoff is that the plugin registers tools with Hermes-native schemas, while MCP tools need discovery.
 - **Use manual registration for more control.** If you want to set tags, recall filters, or skip the plugin system, `hindsight-hermes` exposes `register_tools()` and `memory_instructions()` functions for direct use.
-- **Read the docs.** Full integration reference at [hindsight.vectorize.io/sdks/integrations/hermes](https://hindsight.vectorize.io/sdks/integrations/hermes).
+- **Read the docs.** Full integration reference at [hindsight.ai/oss/sdks/integrations/hermes](https://hindsight.ai/oss/sdks/integrations/hermes).

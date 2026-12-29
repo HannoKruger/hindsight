@@ -38,6 +38,16 @@ A minimal policy:
 
 Once that policy is on a bank, every retain to that bank is screened with the 45 redaction patterns documented below.
 
+### Skipping individual patterns
+
+Some patterns can catch data you want to keep. For example, `credit_card` also matches long numeric IDs that happen to pass the card checksum. Add an `exclude` list of [pattern labels](#patterns-covered) to the rule, and those patterns are skipped while all the others still run:
+
+```json
+{ "on": "sensitive_data", "action": "redact", "exclude": ["credit_card", "ssn_us"] }
+```
+
+An unknown label is rejected with `422`.
+
 :::note Existing memories are not retroactively scanned
 Enabling Memory Defense on a bank only affects future retain calls. Memories already in the bank are not re-scanned or modified when you add or change a policy. If you need to scrub a bank that already contains unredacted content, you have to re-ingest the affected memories or remove them manually.
 :::
@@ -48,7 +58,7 @@ Memory Defense is off on every bank until you set a policy. A bank with no `memo
 
 ## Notifications
 
-When an item is redacted or blocked, Hindsight fires a [`memory_defense.triggered` webhook](../api/webhooks.mdx#memory_defensetriggered) if a webhook on the bank is subscribed to that event type. The payload reports the action taken, the document ID, and which redaction patterns matched — useful for routing security alerts to a SIEM or Slack. Clean items fire no event.
+When an item is redacted or blocked, Hindsight fires a [`memory_defense.triggered` webhook](../api/webhooks.md#memory_defensetriggered) if a webhook on the bank is subscribed to that event type. The payload reports the action taken, the document ID, and which redaction patterns matched — useful for routing security alerts to a SIEM or Slack. Clean items fire no event.
 
 The same redact/block decisions are also recorded as `memory_defense` entries in the [audit log](../configuration.md#audit-logging) (when audit logging is enabled), with the action and matched pattern labels in the entry metadata.
 
@@ -66,6 +76,7 @@ The 45 bundled patterns cover the categories below.
 | `google_oauth_token` | `ya29.<token>` |
 | `xai_key` | `xai-...` |
 | `groq_key` | `gsk_...` |
+| `hindsight_key` | `hsk_...` (Hindsight API keys) |
 | `huggingface_token` | `hf_...` |
 | `replicate_token` | `r8_...` |
 | `perplexity_key` | `pplx-...` |

@@ -6,10 +6,11 @@
  *
  * usage: node status.js --repo <path> [--bank <id>] [--harness <name>] [--api-url U] [--api-token X] [--config path]
  */
-import { deriveBankId } from "./core/bank";
+import { deriveBankIdOrSkip } from "./core/bank";
 import { applyBankConfig, loadConfig } from "./core/config";
 import { HindsightClient } from "./core/hindsight";
 import { syncStatus } from "./core/status";
+import { commandHeaders } from "./core/header-command";
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -20,18 +21,22 @@ function arg(name: string): string | undefined {
 const REPO = arg("repo");
 const cfg0 = loadConfig({ harness: arg("harness") ?? undefined, path: arg("config") });
 const BANK =
-  arg("bank") ?? (REPO ? deriveBankId(cfg0, REPO, arg("harness") ?? cfg0.harness) : cfg0.bankId);
+  arg("bank") ??
+  (REPO ? deriveBankIdOrSkip(cfg0, REPO, arg("harness") ?? cfg0.harness) : cfg0.bankId) ??
+  undefined;
 if (!BANK) {
   console.error("usage: node status.js --repo <path> [--bank <id>] [--api-url U]");
   process.exit(1);
 }
 
-const resolved0 = BANK ? applyBankConfig(cfg0, BANK) : { cfg: cfg0, bankId: BANK };
+const resolved0 = BANK ? applyBankConfig(cfg0, BANK, REPO) : { cfg: cfg0, bankId: BANK };
 const cfg = resolved0.cfg;
 const FINAL_BANK = resolved0.bankId ?? BANK;
 const client = new HindsightClient({
   apiUrl: arg("api-url") ?? cfg.apiUrl,
   apiToken: arg("api-token") ?? cfg.apiToken,
+  headers: cfg.apiHeaders,
+  headersProvider: commandHeaders(cfg.apiHeadersCommand),
   bank: FINAL_BANK!,
   maxParallelRetains: cfg.maxParallelRetains,
   observationScopes: cfg.observationScopes,

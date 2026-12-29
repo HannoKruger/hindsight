@@ -9,7 +9,7 @@ Provides:
 Usage:
     from hindsight_agentcore import HindsightRuntimeAdapter, TurnContext, configure
 
-    configure(hindsight_api_url="https://api.hindsight.vectorize.io", api_key="hsk_...")
+    configure(hindsight_api_url="https://api.hindsight.ai", api_key="hsk_...")
 
     adapter = HindsightRuntimeAdapter(agent_name="support-agent")
 
@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
+from importlib import metadata
 from typing import Any, Awaitable, Callable
 
 from .bank import BankResolver, TurnContext, default_bank_resolver
@@ -35,6 +36,12 @@ from .config import get_config
 from .errors import BankResolutionError
 
 logger = logging.getLogger(__name__)
+
+try:
+    _VERSION = metadata.version("hindsight-agentcore")
+except metadata.PackageNotFoundError:
+    _VERSION = "0.0.0"
+_USER_AGENT = f"hindsight-agentcore/{_VERSION}"
 
 
 @dataclass
@@ -126,9 +133,7 @@ class HindsightRuntimeAdapter:
         config = get_config()
 
         self._agent_name = agent_name
-        self._api_url = hindsight_api_url or (
-            config.hindsight_api_url if config else "https://api.hindsight.vectorize.io"
-        )
+        self._api_url = hindsight_api_url or (config.hindsight_api_url if config else "https://api.hindsight.ai")
         self._api_key = api_key or (config.api_key if config else None)
         self._bank_resolver = bank_resolver or default_bank_resolver
         self._recall_policy = recall_policy or RecallPolicy(
@@ -192,7 +197,7 @@ class HindsightRuntimeAdapter:
                     budget=budget,
                     max_tokens=max_tokens,
                 )
-                return resp.answer if resp and resp.answer else ""
+                return resp.text if resp and resp.text else ""
 
             resp = await client.arecall(
                 bank_id=bank_id,
@@ -317,6 +322,7 @@ class HindsightRuntimeAdapter:
                 base_url=self._api_url,
                 api_key=self._api_key,
                 timeout=self._timeout,
+                user_agent=_USER_AGENT,
             )
         return self._client
 

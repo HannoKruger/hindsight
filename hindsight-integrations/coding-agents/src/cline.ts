@@ -179,7 +179,11 @@ export function createClineHooks(
     },
     async afterRun({ snapshot }: { snapshot: ClineSnapshot }): Promise<void> {
       const turns = clineTranscript(snapshot.messages);
-      if (turns.length) await core.onTranscript(sessionId(snapshot, configuredSessionId), turns);
+      // afterRun: the run has ended, so the last turn is complete.
+      // Not followed by `core.flush()`, unlike the opencode/pi/amp exit hooks (#7671): afterRun ends
+      // every run, not the process, and Cline's plugin surface has no unload hook to flush from.
+      if (turns.length)
+        await core.onTranscript(sessionId(snapshot, configuredSessionId), turns, true);
     },
   };
 }
@@ -202,7 +206,7 @@ const plugin: ClinePlugin = {
     plugin.hooks.beforeModel = hooks.beforeModel;
     plugin.hooks.afterRun = hooks.afterRun;
     // This starts the shared SessionStart lifecycle once for the Cline session: bank cold-check,
-    // knowledge pages, and background seed. Do not await it in setup because Cline loads plugins
+    // pages, and background seed. Do not await it in setup because Cline loads plugins
     // before rendering its TUI; the first beforeModel waits for this shared lifecycle work.
   },
   hooks: {

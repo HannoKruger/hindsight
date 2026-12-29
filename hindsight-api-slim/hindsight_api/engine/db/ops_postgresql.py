@@ -7,23 +7,72 @@ efficient batch operations.
 import asyncio
 from datetime import datetime
 
+import asyncpg
+
 from .base import DatabaseConnection
 from .ops import (
+    ChunkIdOwnedByAnotherBank,
+    ClaimedOperations,
     DataAccessOps,
     LinkExpansionRows,
     TagListingParts,
     UpdatedWindow,
-    document_serialization_sql,
-    graph_maintenance_bank_serialization_sql,
+    bank_serialization_sql,
+    key_serialization_sql,
+    memory_unit_columns,
 )
 from .result import ResultRow
+
+# How long a bank create keeps trying to build its indexes before giving up (#5805).
+_INDEX_LOCK_BUDGET_SECONDS = 300.0
+
+
+async def create_index_without_queueing(conn: DatabaseConnection, ddl: str) -> None:
+    """Run a plain CREATE INDEX on a table every bank shares (memory_units, the knowledge-bank
+    passages) without parking in its lock queue.
+
+    The ShareLock it needs conflicts with every INSERT/UPDATE/DELETE, and Postgres
+    queues later lockers behind a waiting one. So while it waits — behind another bank
+    delete's DROP INDEX CONCURRENTLY, or a CONCURRENTLY build, both of which wait for
+    every older transaction to end — every write to the table, in every bank, waits
+    with it (#5805). Instead each attempt waits in a savepoint for at most twice
+    ``deadlock_timeout``, then leaves the queue and backs off so writers get through.
+
+    Twice, not less: a CONCURRENTLY build can be waiting on this very transaction, and
+    the deadlock detector only looks once a wait passes ``deadlock_timeout``. Waiting
+    past it keeps that cycle a DeadlockDetectedError, which the callers already retry
+    (#5830). The bank create itself still waits as long as the lock takes; callers
+    that cannot retry (import, a caller's own transaction) see no new failure short of
+    the budget, where the last lock error is raised.
+    """
+    deadline = asyncio.get_running_loop().time() + _INDEX_LOCK_BUDGET_SECONDS
+    delay = 0.1
+    while True:
+        try:
+            # Savepoint: a timed-out attempt rolls back alone, its lock wait and the
+            # local lock_timeout with it, and the caller's transaction carries on.
+            async with conn.transaction():
+                previous = await conn.fetchval("SELECT current_setting('lock_timeout')")
+                await conn.execute(
+                    "SELECT set_config('lock_timeout', (setting::int * 2)::text, true)"
+                    " FROM pg_settings WHERE name = 'deadlock_timeout'"
+                )
+                await conn.execute(ddl)
+                # A local setting outlives the savepoint's release; restore the caller's.
+                await conn.execute("SELECT set_config('lock_timeout', $1, true)", previous)
+            return
+        except asyncpg.LockNotAvailableError:
+            if asyncio.get_running_loop().time() >= deadline:
+                raise
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 2.0)
 
 
 def pg_search_vector_expr(
     config,
     *,
     text_col: str = "text",
-    context_col: str = "context",
+    context_col: str | None = "context",
     signals_col: str | None = "text_signals",
     native_inline: bool = True,
 ) -> str | None:
@@ -31,15 +80,16 @@ def pg_search_vector_expr(
 
     Single source of truth shared by ``memory_units`` (the batch insert over the
     ``input_data`` CTE columns and the curation-revert recompute) and
-    ``mental_models`` (the knowledge-page writes), so the per-backend tokenization
+    ``mental_models`` (the page writes), so the per-backend tokenization
     can never drift between the two tables. Returns ``None`` for backends that
     leave ``search_vector`` unpopulated — pgroonga / pg_textsearch / pg_search
     index the base text columns directly and keep only a dummy column, so there is
     nothing to build.
 
     The ``*_col`` arguments are the SQL for each text source (a column name or a
-    bind placeholder); pass ``signals_col=None`` for a two-column table like
-    ``mental_models`` (name + content). Pass ``native_inline=False`` when the
+    bind placeholder); pass ``None`` to leave a source out — ``signals_col=None`` for a
+    two-column table like ``mental_models`` (name + content), both for an observation,
+    whose ``search_vector`` covers its text alone. Pass ``native_inline=False`` when the
     table's native ``search_vector`` is a GENERATED column that populates itself
     (``mental_models``) — writing it inline would fail; only vchord's plain
     bm25vector column then needs an explicit value.
@@ -47,7 +97,7 @@ def pg_search_vector_expr(
     ``text_search_extension_native_language`` is validated as a PG identifier in
     ``HindsightConfig.validate()``, so embedding it as a SQL literal is safe.
     """
-    cols = [text_col, context_col] + ([signals_col] if signals_col is not None else [])
+    cols = [c for c in (text_col, context_col, signals_col) if c is not None]
     combined = " || ' ' || ".join(f"COALESCE({c}, '')" for c in cols)
     if config.text_search_extension == "vchord":
         return f"tokenize({combined}, 'llmlingua2')::bm25_catalog.bm25vector"
@@ -80,6 +130,38 @@ class PostgreSQLOps(DataAccessOps):
     def uses_observation_sources_table(self) -> bool:
         return False  # PG uses native array ops on source_memory_ids
 
+    async def fetch_reconcilable_batch_parents(self, conn: DatabaseConnection, table: str) -> list[ResultRow]:
+        # Matches children with `->>` equality rather than the `@>` containment the
+        # locked recheck (and the result_metadata GIN index) uses: `@>` against a
+        # per-parent expression forces a nested loop of index probes, one per
+        # pending parent, which is the cost this discovery pass exists to remove
+        # (51k parents took 7m46s before #5178). `->>` lets the planner hash the
+        # child set once and anti-join it.
+        #
+        # The two predicates are not identical, and the asymmetry is deliberately
+        # the safe way round: every child `->>` matches, `@>` matches too, so a
+        # parent this query skips is one the recheck would also have left alone.
+        # The reverse can happen (`@>` also matches a child whose result_metadata
+        # is a JSON array wrapping the object), which only makes discovery
+        # over-inclusive — the locked recheck below is authoritative and leaves
+        # such a parent pending.
+        return await conn.fetch(
+            f"""
+            SELECT parent.operation_id, parent.bank_id
+            FROM {table} parent
+            WHERE parent.operation_type = 'batch_retain'
+              AND parent.status = 'pending'
+              AND parent.task_payload IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM {table} child
+                  WHERE child.bank_id = parent.bank_id
+                    AND child.result_metadata->>'parent_operation_id' = parent.operation_id::text
+                    AND child.status NOT IN ('completed', 'failed')
+              )
+            """
+        )
+
     async def bulk_upsert_chunks(
         self,
         conn: DatabaseConnection,
@@ -91,7 +173,12 @@ class PostgreSQLOps(DataAccessOps):
         chunk_indices: list[int],
         content_hashes: list[str],
     ) -> None:
-        await conn.execute(
+        # The DO UPDATE is guarded on the conflicting row belonging to the SAME bank.
+        # `chunks` is keyed on chunk_id alone, so without the predicate an id that collides
+        # with another bank's row would silently overwrite that bank's chunk text (#4244).
+        # `chunk_ids` builds ids that cannot collide, but rows written before that fix can,
+        # so refuse the write rather than corrupt the other bank.
+        written = await conn.fetch(
             f"""
             INSERT INTO {table} (chunk_id, document_id, bank_id, chunk_text, chunk_index, content_hash)
             SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::integer[], $6::text[])
@@ -99,6 +186,8 @@ class PostgreSQLOps(DataAccessOps):
                 chunk_text = EXCLUDED.chunk_text,
                 chunk_index = EXCLUDED.chunk_index,
                 content_hash = EXCLUDED.content_hash
+            WHERE {table}.bank_id = EXCLUDED.bank_id
+            RETURNING chunk_id
             """,
             chunk_ids,
             document_ids,
@@ -107,6 +196,9 @@ class PostgreSQLOps(DataAccessOps):
             chunk_indices,
             content_hashes,
         )
+        if len(written) != len(chunk_ids):
+            skipped = sorted(set(chunk_ids) - {row["chunk_id"] for row in written})
+            raise ChunkIdOwnedByAnotherBank(skipped)
 
     async def lock_document_for_write(
         self,
@@ -150,6 +242,7 @@ class PostgreSQLOps(DataAccessOps):
         tags_list: list[str],
         observation_scopes_list: list,
         text_signals_list: list,
+        attachment_ids_list: list,
         text_search_extension: str = "native",
     ) -> list[str]:
         from ...config import get_config
@@ -169,14 +262,15 @@ class PostgreSQLOps(DataAccessOps):
             WITH input_data AS (
                 SELECT * FROM unnest(
                     $2::text[], $3::vector[], $4::timestamptz[], $5::timestamptz[], $6::timestamptz[], $7::timestamptz[],
-                    $8::text[], $9::text[], $10::jsonb[], $11::text[], $12::text[], $13::jsonb[], $14::jsonb[], $15::text[]
+                    $8::text[], $9::text[], $10::jsonb[], $11::text[], $12::text[], $13::jsonb[], $14::jsonb[], $15::text[],
+                    $16::jsonb[]
                 ) AS t(text, embedding, event_date, occurred_start, occurred_end, mentioned_at,
                        context, fact_type, metadata, chunk_id, document_id, tags_json,
-                       observation_scopes_json, text_signals)
+                       observation_scopes_json, text_signals, attachment_ids_json)
             )
             INSERT INTO {table} (bank_id, text, embedding, event_date, occurred_start, occurred_end, mentioned_at,
                                  context, fact_type, metadata, chunk_id, document_id, tags,
-                                 observation_scopes, text_signals{sv_insert_col})
+                                 observation_scopes, text_signals, attachment_ids{sv_insert_col})
             SELECT
                 $1,
                 text, embedding, event_date, occurred_start, occurred_end, mentioned_at,
@@ -186,7 +280,14 @@ class PostgreSQLOps(DataAccessOps):
                     '{{}}'::varchar[]
                 ),
                 observation_scopes_json,
-                text_signals{sv_select_val}
+                text_signals,
+                -- Same jsonb-array-to-text[] shape as `tags` just above: asyncpg
+                -- does not bind a list-of-lists to text[][], so each row's ids
+                -- travel as a JSON array and are unpacked here.
+                COALESCE(
+                    (SELECT array_agg(elem) FROM jsonb_array_elements_text(attachment_ids_json) AS elem),
+                    '{{}}'::text[]
+                ){sv_select_val}
             FROM input_data
             RETURNING id
         """
@@ -208,8 +309,55 @@ class PostgreSQLOps(DataAccessOps):
             tags_list,
             observation_scopes_list,
             text_signals_list,
+            attachment_ids_list,
         )
         return [str(row["id"]) for row in results]
+
+    async def delete_unit_links(
+        self,
+        conn: DatabaseConnection,
+        table: str,
+        bank_id: str,
+        unit_ids: list,
+        keep_link_types: list[str] | None = None,
+    ) -> None:
+        if not unit_ids:
+            return
+        # Two single-column arms rather than one `from = ANY OR to = ANY`, which no
+        # endpoint index can drive (#3387). The ORDER BY ... FOR UPDATE matches
+        # delete_chunks_by_ids so every writer locks shared links the same way.
+        keep = "WHERE NOT (ml.link_type = ANY($3::text[]))" if keep_link_types else ""
+        await conn.execute(
+            f"""
+            WITH matched_links AS MATERIALIZED (
+                SELECT ctid AS link_ctid FROM {table} WHERE from_unit_id = ANY($1::uuid[]) AND bank_id = $2
+                UNION
+                SELECT ctid AS link_ctid FROM {table} WHERE to_unit_id = ANY($1::uuid[]) AND bank_id = $2
+            ),
+            ordered_links AS MATERIALIZED (
+                SELECT ml.ctid
+                FROM {table} ml
+                JOIN matched_links ON ml.ctid = matched_links.link_ctid
+                {keep}
+                ORDER BY
+                    LEAST(ml.from_unit_id, ml.to_unit_id),
+                    GREATEST(ml.from_unit_id, ml.to_unit_id),
+                    ml.link_type,
+                    COALESCE(ml.entity_id, '00000000-0000-0000-0000-000000000000'::uuid),
+                    -- Without this the key ties for a pair written both ways (x->y and
+                    -- y->x), so two writers could lock the pair's rows in opposite
+                    -- orders and deadlock (#6051). Must stay in step with retain.py.
+                    ml.from_unit_id
+                FOR UPDATE OF ml
+            )
+            DELETE FROM {table} ml
+            USING ordered_links ol
+            WHERE ml.ctid = ol.ctid
+            """,
+            unit_ids,
+            bank_id,
+            *([keep_link_types] if keep_link_types else []),
+        )
 
     async def bulk_insert_links(
         self,
@@ -218,31 +366,43 @@ class PostgreSQLOps(DataAccessOps):
         sorted_links: list[tuple],
         bank_id: str,
         nil_entity_uuid: str,
-        exists_clause: str,
         chunk_size: int = 5000,
     ) -> None:
-        # exists_clause is unused on PostgreSQL: the memory_links → memory_units
-        # FKs are DEFERRABLE INITIALLY DEFERRED, so an INSERT takes no lock on the
-        # referenced parent rows until COMMIT — a concurrent committed DELETE in
-        # that window (consolidation pruning observations, document re-tracking)
-        # trips fk_memory_links_{to,from}_unit_id_memory_units at COMMIT (#1882),
+        # The memory_links → memory_units FKs are DEFERRABLE INITIALLY DEFERRED,
+        # so an INSERT takes no lock on the referenced parent rows until COMMIT —
+        # a concurrent committed DELETE in that window (consolidation pruning
+        # observations, document re-tracking) trips
+        # fk_memory_links_{to,from}_unit_id_memory_units at COMMIT (#1882),
         # and a WHERE EXISTS guard can't prevent it (the row passes the check,
         # then is deleted before the deferred check runs). Instead a CTE locks the
         # referenced units FOR KEY SHARE in the *same statement*: the lock blocks a
         # concurrent DELETE until our transaction commits and is held through the
         # deferred check, and the INSERT only takes links whose endpoints are in
         # the locked set, so rows that already vanished are dropped. Folding it
-        # into the one INSERT keeps this to a single round-trip — no extra query
-        # and no surrounding transaction needed. (Oracle's immediate FK has no
-        # such window and uses exists_clause via its own bulk_insert_links.)
-        from ..schema import fq_table
+        # into the one INSERT keeps a batch of up to chunk_size links to a single
+        # round-trip. A larger batch takes all its locks first (below), which only
+        # holds across its statements inside the caller's transaction — every
+        # caller runs in one. (Oracle's FK is immediate, so its
+        # own bulk_insert_links drops a vanished endpoint's link at insert time.)
+        from ..schema import fq_store_table
 
-        mu_table = fq_table("memory_units")
+        mu_table = fq_store_table("memory_units")
         from_ids = [lnk[0] for lnk in sorted_links]
         to_ids = [lnk[1] for lnk in sorted_links]
         types = [lnk[2] for lnk in sorted_links]
         weights = [lnk[3] for lnk in sorted_links]
         entity_ids = [lnk[4] for lnk in sorted_links]
+
+        if len(sorted_links) > chunk_size:
+            # Each chunk below locks its own endpoints ascending, but chunk two can need
+            # an id below one chunk one already holds. Against a delete locking the same
+            # units ascending that deadlocks (#7217), so take every endpoint first, in
+            # one ascending pass; the chunks then find their locks already held.
+            await conn.execute(
+                f"SELECT id FROM {mu_table} WHERE id = ANY($1::uuid[]) ORDER BY id FOR KEY SHARE",
+                sorted({str(x) for x in from_ids} | {str(x) for x in to_ids}),
+                timeout=300,
+            )
 
         for chunk_start in range(0, len(sorted_links), chunk_size):
             chunk_end = min(chunk_start + chunk_size, len(sorted_links))
@@ -408,24 +568,18 @@ class PostgreSQLOps(DataAccessOps):
         # concurrent caller the same lock order, so conflicting inserts
         # queue cleanly instead of cycling.
         sorted_unit_ids = sorted(unit_ids)
-        # DO UPDATE (not DO NOTHING) on a duplicate enqueue — #3034. The SET is a
-        # deliberate no-op that preserves enqueued_at; its only purpose is to take
-        # the existing row's lock. DO NOTHING does NOT lock the conflicting row, so
-        # a mutation that re-enqueues an already-queued unit could not block a
-        # worker from concurrently claiming (deleting) that row and processing the
-        # unit's pre-mutation state; the re-enqueue signal was then silently lost
-        # and the unit's derived links stayed stale with an empty queue. Locking
-        # the row serialises the mutation against the worker's claim for that
-        # (bank_id, unit_id): the worker either waits for the committed post-mutation
-        # state, or (if it claimed first) this INSERT lands a fresh row after the
-        # worker's delete commits. Row locks are acquired in sorted unit_id order,
-        # matching claim_graph_maintenance_batch, so the two never cycle.
+        # DO UPDATE (not DO NOTHING) on a duplicate enqueue — #3034. It keeps
+        # enqueued_at and clears claimed_at, and it takes the row's lock. A worker
+        # relinking the unit right now loses its claim, so its finishing delete
+        # leaves the row queued and the next pass sees this mutation's state.
+        # Callers run this as the last statement before commit (#6417), and claims
+        # commit before the relink starts, so these locks are only held briefly.
         await conn.execute(
             f"""
             INSERT INTO {table} (bank_id, unit_id)
             SELECT $1, v FROM unnest($2::uuid[]) AS t(v)
             ON CONFLICT (bank_id, unit_id)
-                DO UPDATE SET enqueued_at = {table}.enqueued_at
+                DO UPDATE SET claimed_at = NULL
             """,
             bank_id,
             sorted_unit_ids,
@@ -437,22 +591,19 @@ class PostgreSQLOps(DataAccessOps):
         table: str,
         bank_id: str,
         limit: int,
+        claimed_at: datetime,
+        stale_before: datetime,
     ) -> list[str]:
-        # Ordered locking (#3034). Choose the oldest batch by enqueued_at, but
-        # acquire the row locks in (bank_id, unit_id) order — the same order the
-        # enqueue upsert takes them — so a foreground mutation re-enqueueing an
-        # overlapping unit set can never cycle against a worker draining it. The
-        # `chosen` CTE is MATERIALIZED so the enqueued_at pick is fenced from the
-        # locking clause; `FOR UPDATE OF q ... ORDER BY q.unit_id` then puts
-        # LockRows above the Sort, so locks are taken ascending by unit_id (same
-        # idiom as prune_stale_cooccurrences' #2529 ordered lock). A concurrent
-        # enqueue holding one of these rows blocks this claim until it commits, at
-        # which point the worker deletes and processes the committed state.
+        # Choose the oldest claimable batch by enqueued_at, then lock it in
+        # (bank_id, unit_id) order — the order the enqueue upsert takes them — so
+        # this short claim never cycles against a concurrent enqueue. MATERIALIZED
+        # fences the enqueued_at pick from the locking clause; SKIP LOCKED leaves
+        # a row being re-queued right now to the next claim.
         rows = await conn.fetch(
             f"""
             WITH chosen AS MATERIALIZED (
                 SELECT bank_id, unit_id FROM {table}
-                WHERE bank_id = $1
+                WHERE bank_id = $1 AND (claimed_at IS NULL OR claimed_at < $4)
                 ORDER BY enqueued_at
                 LIMIT $2
             ),
@@ -460,37 +611,104 @@ class PostgreSQLOps(DataAccessOps):
                 SELECT q.bank_id, q.unit_id
                 FROM {table} q
                 JOIN chosen c ON c.bank_id = q.bank_id AND c.unit_id = q.unit_id
+                WHERE q.claimed_at IS NULL OR q.claimed_at < $4
                 ORDER BY q.unit_id
-                FOR UPDATE OF q
+                FOR UPDATE OF q SKIP LOCKED
             )
-            DELETE FROM {table} q
-            USING locked l
+            UPDATE {table} q SET claimed_at = $3
+            FROM locked l
             WHERE q.bank_id = l.bank_id AND q.unit_id = l.unit_id
             RETURNING q.unit_id
             """,
             bank_id,
             limit,
+            claimed_at,
+            stale_before,
         )
         return [str(row["unit_id"]) for row in rows]
 
-    async def enqueue_entity_maintenance(
+    async def finish_graph_maintenance_batch(
         self,
         conn: DatabaseConnection,
         table: str,
+        bank_id: str,
+        unit_ids: list[str],
+        claimed_at: datetime,
+    ) -> None:
+        await conn.execute(
+            f"DELETE FROM {table} WHERE bank_id = $1 AND unit_id = ANY($2::uuid[]) AND claimed_at = $3",
+            bank_id,
+            sorted(unit_ids),
+            claimed_at,
+        )
+
+    async def release_entity_postings(
+        self,
+        conn: DatabaseConnection,
+        queue_table: str,
+        entities_table: str,
         ue_table: str,
+        units_table: str,
         bank_id: str,
         unit_ids: list,
     ) -> int:
+        # Four statements in the caller's transaction, deliberately not one
+        # (#6175). This used to be a single statement: the queue INSERT as a
+        # data-modifying CTE, feeding a FOR UPDATE scan of the entities and the
+        # UPDATE of their mention_count. When a concurrent transaction has just
+        # changed one of those entity rows — another retain crediting a mention,
+        # or a second append releasing the same old postings — Postgres
+        # re-checks the row (EvalPlanQual), and the re-check re-runs pieces of
+        # the plan that read the INSERT's output. Under concurrent appends that
+        # failed with "ModifyTable should not be called during EvalPlanQual" or
+        # "ON CONFLICT DO UPDATE command cannot affect row a second time". With
+        # the INSERT in a statement of its own, no re-check can reach it.
+        #
         # Read the candidates straight out of unit_entities rather than making
         # callers pass entity ids: every caller runs this immediately before the
-        # rows go, and the join they'd have to write is this one.
+        # rows go, and the join they'd have to write is this one. The read is
+        # aggregated so one scan serves both halves — the queue insert wants the
+        # ids, the mention release wants the counts.
         #
-        # The inner ORDER BY is load-bearing, not cosmetic: it makes the INSERT
+        # The memories are locked before their postings are read (#6229). Their
+        # postings are only ever removed by a transaction retiring the memory,
+        # and every one of those comes through here, so holding the memory row
+        # means no one else can change its postings until this commits. Without
+        # it, two transactions retiring one memory (two deletes, a delete racing
+        # a bulk delete) both counted its postings and both debited them, and
+        # two edits replacing its entities had the second clear postings the
+        # first had just written without counting them. Now the second waits
+        # here, and its read below — a new statement — sees what the first left.
+        #
+        # Ascending id, FOR NO KEY UPDATE: the order and strength the
+        # stale-observation sweep locks these same rows with, which runs before
+        # this on every path. NO KEY UPDATE still lets the relinker's FK
+        # KEY SHARE through while it holds queue rows our caller may enqueue
+        # next (see delete_stale_observations). Memory rows come first, then
+        # queue rows, then entity rows.
+        await conn.execute(
+            f"SELECT id FROM {units_table} WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE",
+            unit_ids,
+        )
+        doomed = await conn.fetch(
+            f"""
+            SELECT entity_id, COUNT(*) AS n
+            FROM {ue_table}
+            WHERE unit_id = ANY($1::uuid[])
+            GROUP BY entity_id
+            ORDER BY entity_id
+            """,
+            unit_ids,
+        )
+        if not doomed:
+            return 0
+        entity_ids = [row["entity_id"] for row in doomed]
+
+        # The ascending order is load-bearing, not cosmetic: it makes the INSERT
         # take the (bank_id, entity_id) row locks ascending, the same order
         # claim_entity_maintenance_batch takes them, so a mutation enqueueing an
         # overlapping candidate set cannot cycle against a worker draining it.
-        # (Same protocol as enqueue_graph_maintenance, which sorts in Python
-        # because its ids arrive as a bind array.)
+        # (Same protocol as enqueue_graph_maintenance.)
         #
         # DO UPDATE (not DO NOTHING) on a duplicate — #3034. The SET is a
         # deliberate no-op preserving enqueued_at; its only purpose is to lock
@@ -500,23 +718,107 @@ class PostgreSQLOps(DataAccessOps):
         # would find the entity still referenced, keep it, and the re-enqueue
         # signal would be lost, stranding the orphan until some later delete
         # happened to name it again.
-        result = await conn.execute(
+        await conn.execute(
             f"""
-            INSERT INTO {table} (bank_id, entity_id)
-            SELECT $1, s.entity_id
-            FROM (
-                SELECT DISTINCT ue.entity_id
-                FROM {ue_table} ue
-                WHERE ue.unit_id = ANY($2::uuid[])
-                ORDER BY 1
-            ) s
+            INSERT INTO {queue_table} (bank_id, entity_id)
+            SELECT $1, v FROM unnest($2::uuid[]) AS t(v)
             ON CONFLICT (bank_id, entity_id)
-                DO UPDATE SET enqueued_at = {table}.enqueued_at
+                DO UPDATE SET enqueued_at = {queue_table}.enqueued_at
             """,
             bank_id,
-            unit_ids,
+            entity_ids,
         )
-        return int(result.split()[-1]) if isinstance(result, str) and result.startswith("INSERT") else 0
+
+        # Every queue row is now locked, so this transaction holds each
+        # entity's queue row before its `entities` row — the order the drain
+        # takes them in, so a delete and a worker draining the queue cannot
+        # deadlock. The entity locks themselves are taken ascending, the order
+        # restore_entity_postings and prune_orphan_entities use.
+        #
+        # The bank_id filter is not redundant even though a posting cannot name
+        # another bank's entity: mention_count is denormalised state, and
+        # scoping the write is what keeps that true if the invariant slips.
+        result = await conn.execute(
+            f"""
+            UPDATE {entities_table} e
+            SET mention_count = GREATEST(e.mention_count - v.n, 0)
+            FROM (
+                SELECT l.id, d.n
+                FROM {entities_table} l
+                JOIN unnest($2::uuid[], $3::bigint[]) AS d(id, n) ON d.id = l.id
+                WHERE l.bank_id = $1
+                ORDER BY l.id
+                FOR UPDATE OF l
+            ) v
+            WHERE e.id = v.id
+            """,
+            bank_id,
+            entity_ids,
+            [row["n"] for row in doomed],
+        )
+        # asyncpg returns "UPDATE N". Every posting names an existing entity in
+        # this bank (FK, and postings are intra-bank by construction), so the
+        # rows updated are the rows enqueued.
+        return int(result.split()[-1]) if isinstance(result, str) and result.startswith("UPDATE") else 0
+
+    async def restore_entity_postings(
+        self,
+        conn: DatabaseConnection,
+        ue_table: str,
+        entities_table: str,
+        bank_id: str,
+        unit_id: str,
+        entity_ids: list,
+    ) -> int:
+        if not entity_ids:
+            return 0
+        # Crediting a mention for a posting that was not written would be the
+        # same bug in the other direction: only the postings the insert actually
+        # added are credited. Some of `entity_ids` may have been swept as
+        # orphans while the memory sat archived, which the lock below filters
+        # out, and DO NOTHING covers a posting that somehow already exists.
+        #
+        # Three statements, not one with a modifying CTE, for the reason given
+        # in release_entity_postings (#6175): a concurrent change to one of
+        # these entity rows makes Postgres re-check it, and a re-check must not
+        # reach an INSERT. Locking the survivors first also means the final
+        # UPDATE only touches rows this transaction already holds.
+        #
+        # The entity rows are locked in ascending id order, the order
+        # release_entity_postings and prune_orphan_entities take them. No queue
+        # row is involved here, so there is no second lock set to sequence.
+        survivors = await conn.fetch(
+            f"""
+            SELECT id
+            FROM {entities_table}
+            WHERE bank_id = $1
+              AND id = ANY($2::uuid[])
+            ORDER BY id
+            FOR UPDATE
+            """,
+            bank_id,
+            entity_ids,
+        )
+        if not survivors:
+            return 0
+        posted = await conn.fetch(
+            f"""
+            INSERT INTO {ue_table} (unit_id, entity_id)
+            SELECT $1, v FROM unnest($2::uuid[]) AS t(v)
+            ON CONFLICT DO NOTHING
+            RETURNING entity_id
+            """,
+            unit_id,
+            [row["id"] for row in survivors],
+        )
+        if not posted:
+            return 0
+        result = await conn.execute(
+            f"UPDATE {entities_table} SET mention_count = mention_count + 1 WHERE bank_id = $1 AND id = ANY($2::uuid[])",
+            bank_id,
+            [row["entity_id"] for row in posted],
+        )
+        return int(result.split()[-1]) if isinstance(result, str) and result.startswith("UPDATE") else 0
 
     async def claim_entity_maintenance_batch(
         self,
@@ -527,7 +829,7 @@ class PostgreSQLOps(DataAccessOps):
     ) -> list:
         # Same claim shape as claim_graph_maintenance_batch: pick the oldest
         # batch by enqueued_at, but acquire the row locks in (bank_id, entity_id)
-        # order — the order enqueue_entity_maintenance takes them — so a
+        # order — the order release_entity_postings takes them — so a
         # concurrent enqueue can never cycle against this claim. `chosen` is
         # MATERIALIZED so the enqueued_at pick is fenced from the locking clause,
         # and `FOR UPDATE OF q ... ORDER BY q.entity_id` puts LockRows above the
@@ -638,21 +940,22 @@ class PostgreSQLOps(DataAccessOps):
         # made each per-row check cheaper; it kept the per-row structure, so the
         # product blew up again at scale.
         #
-        # `live` groups unit_entities by unit (self-join on unit_id) to emit every
-        # co-occurring (e1<e2) pair in one materialised pass: its cost is driven
-        # by unit degree (entities per unit — small), never by entity degree, so a
-        # hub contributes only its per-unit membership rather than a rescan per
-        # edge. The victims anti-join then hashes against it. MATERIALIZED keeps
-        # the planner from inlining `live` back into a per-row correlated plan.
+        # `live` is built in one materialised pass from unit_entities (self-join
+        # on unit_id), so cost is driven by unit membership, never by a rescan
+        # per edge. The victims anti-join then hashes against it. MATERIALIZED
+        # keeps the planner from inlining `live` back into a per-row correlated
+        # plan.
         #
-        # `live` is seeded from the *candidates'* units rather than the whole
-        # bank's (#3222 composed with #3367): graph maintenance is queue-driven,
-        # so this only has to decide about pairs in `incident`, and every such
-        # pair has a candidate as at least one endpoint. Any unit still
-        # witnessing such a pair therefore references a candidate, and so is in
-        # the seeded set — the scoped build cannot miss a live pair. That keeps
-        # the whole statement proportional to the batch instead of re-deriving
-        # every pair in the bank on every run.
+        # `live` holds only the pairs a *candidate* forms inside its own units
+        # (#3222 composed with #3367), normalised to (LEAST, GREATEST) to match
+        # entity_cooccurrences' entity_id_1 < entity_id_2 order. That is all the
+        # anti-join needs: every pair in `incident` has a candidate endpoint,
+        # and such a pair is live exactly when one of that candidate's units
+        # also holds the other endpoint. Emitting every pair of every candidate
+        # unit instead (the previous shape) gives the same victims, but around
+        # a hub it also expands all the non-candidate pairs of the hub's units,
+        # several times more rows for nothing. Duplicate pairs (both endpoints
+        # candidates, or several shared units) are harmless to the anti-join.
         result = await conn.execute(
             f"""
             WITH incident AS MATERIALIZED (
@@ -665,12 +968,12 @@ class PostgreSQLOps(DataAccessOps):
                 WHERE c.entity_id_2 = ANY($1::uuid[])
             ),
             live AS MATERIALIZED (
-                SELECT u1.entity_id AS e1, u2.entity_id AS e2
-                FROM {ue_table} seed
-                JOIN {ue_table} u1 ON u1.unit_id = seed.unit_id
-                JOIN {ue_table} u2 ON u2.unit_id = u1.unit_id
-                                  AND u2.entity_id > u1.entity_id
-                WHERE seed.entity_id = ANY($1::uuid[])
+                SELECT LEAST(s.entity_id, u.entity_id) AS e1,
+                       GREATEST(s.entity_id, u.entity_id) AS e2
+                FROM {ue_table} s
+                JOIN {ue_table} u ON u.unit_id = s.unit_id
+                                 AND u.entity_id <> s.entity_id
+                WHERE s.entity_id = ANY($1::uuid[])
             ),
             victims AS (
                 SELECT c.entity_id_1, c.entity_id_2
@@ -784,18 +1087,23 @@ class PostgreSQLOps(DataAccessOps):
         per_entity_limit: int,
         window: UpdatedWindow,
     ) -> str:
+        # Ranks on ids alone and fetches the wide columns for the top $3 only,
+        # so the GROUP BY sort never carries text/context/tags (issue #7314).
+        # Each *_expanded step re-sorts its <= $3 rows in the order the arm
+        # returned before that change: the timeout fallback in link expansion
+        # cuts the union with a bare LIMIT, so the order decides which rows stay.
+        # `id` breaks score ties: entity scores are small integer counts, so ties
+        # at the LIMIT are common, and without it the plan picked which tied
+        # rows made the cut. Causal is already deterministic (ORDER BY mu.id).
         return f"""
             seed_entities AS (
                 SELECT DISTINCT ue.entity_id
                 FROM {ue_table} ue
                 WHERE ue.unit_id = ANY($1::uuid[])
             ),
-            entity_expanded AS (
-                SELECT mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                       mu.occurred_end, mu.mentioned_at,
-                       mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
-                       COUNT(DISTINCT se.entity_id)::float AS score,
-                       'entity'::text AS source
+            entity_scored AS (
+                SELECT t.unit_id AS id,
+                       COUNT(DISTINCT se.entity_id)::float AS score
                 FROM seed_entities se
                 CROSS JOIN LATERAL (
                     SELECT ue_target.unit_id
@@ -815,10 +1123,15 @@ class PostgreSQLOps(DataAccessOps):
                     ORDER BY ue_target.unit_id DESC
                     LIMIT {per_entity_limit}
                 ) t
-                JOIN {mu_table} mu ON mu.id = t.unit_id
-                GROUP BY mu.id
-                ORDER BY score DESC
+                GROUP BY t.unit_id
+                ORDER BY score DESC, id
                 LIMIT $3
+            ),
+            entity_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       es.score, 'entity'::text AS source
+                FROM entity_scored es JOIN {mu_table} mu ON mu.id = es.id
+                ORDER BY es.score DESC, es.id
             )"""
 
     def build_semantic_causal_cte(
@@ -827,22 +1140,16 @@ class PostgreSQLOps(DataAccessOps):
         mu_table: str,
         window: UpdatedWindow,
     ) -> str:
-        # Exact v0.5.6 query shape: GROUP BY + MAX(weight) for semantic,
-        # DISTINCT ON for causal.
+        # GROUP BY + MAX(weight) for semantic, DISTINCT ON for causal — on ids
+        # only, then joined back to memory_units for the top $3 (issue #7314).
+        # Grouping or sorting the wide columns themselves spilled every call to
+        # temp files under PostgreSQL's default 4MB work_mem. Oracle's arms
+        # already take this shape, because it cannot GROUP BY its CLOBs.
         return f"""
-            semantic_expanded AS (
-                SELECT
-                    id, text, context, event_date, occurred_start,
-                    occurred_end, mentioned_at,
-                    fact_type, document_id, chunk_id, tags, proof_count,
-                    MAX(weight) AS score,
-                    'semantic'::text AS source
+            semantic_scored AS (
+                SELECT id, MAX(weight) AS score
                 FROM (
-                    SELECT
-                        mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                        mu.occurred_end, mu.mentioned_at,
-                        mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
-                        ml.weight
+                    SELECT mu.id, ml.weight
                     FROM {ml_table} ml
                     JOIN {mu_table} mu ON mu.id = ml.to_unit_id
                     WHERE ml.from_unit_id = ANY($1::uuid[])
@@ -851,11 +1158,7 @@ class PostgreSQLOps(DataAccessOps):
                       AND mu.id != ALL($1::uuid[])
                       {window.clause("mu")}
                     UNION ALL
-                    SELECT
-                        mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                        mu.occurred_end, mu.mentioned_at,
-                        mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
-                        ml.weight
+                    SELECT mu.id, ml.weight
                     FROM {ml_table} ml
                     JOIN {mu_table} mu ON mu.id = ml.from_unit_id
                     WHERE ml.to_unit_id = ANY($1::uuid[])
@@ -864,19 +1167,18 @@ class PostgreSQLOps(DataAccessOps):
                       AND mu.id != ALL($1::uuid[])
                       {window.clause("mu")}
                 ) sem_raw
-                GROUP BY id, text, context, event_date, occurred_start,
-                         occurred_end, mentioned_at,
-                         fact_type, document_id, chunk_id, tags, proof_count
-                ORDER BY score DESC
+                GROUP BY id
+                ORDER BY score DESC, id
                 LIMIT $3
             ),
-            causal_expanded AS (
-                SELECT DISTINCT ON (mu.id)
-                    mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                    mu.occurred_end, mu.mentioned_at,
-                    mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
-                    ml.weight AS score,
-                    'causal'::text AS source
+            semantic_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       ss.score, 'semantic'::text AS source
+                FROM semantic_scored ss JOIN {mu_table} mu ON mu.id = ss.id
+                ORDER BY ss.score DESC, ss.id
+            ),
+            causal_scored AS (
+                SELECT DISTINCT ON (mu.id) mu.id, ml.weight AS score
                 FROM {ml_table} ml
                 JOIN {mu_table} mu ON ml.to_unit_id = mu.id
                 WHERE ml.from_unit_id = ANY($1::uuid[])
@@ -885,6 +1187,12 @@ class PostgreSQLOps(DataAccessOps):
                   {window.clause("mu")}
                 ORDER BY mu.id, ml.weight DESC
                 LIMIT $3
+            ),
+            causal_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       cs.score, 'causal'::text AS source
+                FROM causal_scored cs JOIN {mu_table} mu ON mu.id = cs.id
+                ORDER BY mu.id
             )"""
 
     async def expand_observations(
@@ -898,7 +1206,7 @@ class PostgreSQLOps(DataAccessOps):
         per_entity_limit: int,
         window: UpdatedWindow,
     ) -> LinkExpansionRows:
-        # v0.5.6 array ops: unnest, &&, COUNT(DISTINCT) on source_memory_ids.
+        # Array ops on source_memory_ids: unnest, a per-source @> GIN probe, COUNT(DISTINCT).
         #
         # The window bounds the observations that come *back*, not the source facts
         # traversed to reach them: an observation is in the window when it was itself
@@ -934,9 +1242,47 @@ class PostgreSQLOps(DataAccessOps):
         # O(sum of degree) rather than O(entities x per_entity_limit). Measured at
         # parity up to ~12k-degree hubs and +50% traversal cost at 38k. If banks
         # grow hubs far past that, re-measure before assuming this is still the
-        # right shape.
-
-        entity_rows = await conn.fetch(
+        # right shape. Re-measured for #4715 at 138k-degree hubs with the
+        # `observation-hubs` perf suite: the whole call is ~0.2-0.4s, so the
+        # window still holds once the candidate probe below is per-source.
+        #
+        # `candidate_ids` probes the source_memory_ids GIN index once per connected
+        # source with a one-element `@>`, not once with `&& <all connected sources>`
+        # (issue #4715). On hub-heavy banks connected_sources reaches ~17k ids, and
+        # rechecking `&&` against a 17k-element array costs every matched row
+        # O(len x 17k): 5-21s per call, so 8 parallel consolidation recalls passed
+        # the 60s timeout. `x && ARRAY[a, b, ...]` holds exactly when some
+        # `x @> ARRAY[a]` does, so the candidate set is unchanged. Two traps, both
+        # measured on the reporter's bank: keep `fact_type` out of the probe and
+        # keep the OFFSET 0 fence. With the filter inside (or flattened in from
+        # `candidates`), the planner ANDs every probe with a full scan of
+        # idx_memory_units_observations and the query took 84-185s. A per-source
+        # `&&` instead of `@>` took 137s.
+        #
+        # Entity/source traversal and semantic/causal expansion run as ONE query
+        # (#3857): the observation entity arm is fused into the semantic/causal CTE
+        # query behind an 'entity' source discriminator, like the non-observation
+        # combined expansion, so a normal call performs one fetch instead of two.
+        # Every predicate, score expression, ordering, limit, and the window bind
+        # positions are exactly the two previous statements', now sharing one
+        # snapshot. The caller splits the unioned rows by `source`.
+        #
+        # Every arm ranks on ids and fetches the wide memory_units columns only
+        # for the rows that survive its LIMIT (issue #7314). `candidates` used to
+        # carry text/context/tags/source_memory_ids and was read twice, so
+        # PostgreSQL materialized it: thousands of wide rows that spilled to temp
+        # files under the default 4MB work_mem on most calls. Now it carries only
+        # id and source_memory_ids, and only the top $2 ids are joined back.
+        #
+        # Keep `candidates` MATERIALIZED (issue #7542). Read once, PostgreSQL
+        # inlines it into `scored`, plans the per-source probe and the scoring
+        # join as one tree, and underestimates the join's outer side ~40x; at the
+        # default random_page_cost = 4 it then picks the nested loop over
+        # connected_sources from #3510 again: 1.2-4s and tens of millions of
+        # rejected rows where the materialized CTE takes ~30-110ms with a hash
+        # join, same rows. The narrow CTE does not spill.
+        # Ranking ties break on id, so the same rows make the cut on every plan.
+        all_rows = await conn.fetch(
             f"""
             WITH seed_sources AS (
                 SELECT DISTINCT unnest(source_memory_ids) AS source_id
@@ -966,20 +1312,22 @@ class PostgreSQLOps(DataAccessOps):
                       SELECT 1 FROM seed_sources ss WHERE ss.source_id = t.unit_id
                   )
             ),
-            connected_array AS (
-                SELECT array_agg(source_id) AS source_ids FROM connected_sources
+            candidate_ids AS (
+                SELECT DISTINCT o.id
+                FROM connected_sources cs
+                CROSS JOIN LATERAL (
+                    SELECT m.id
+                    FROM {mu_table} m
+                    WHERE m.source_memory_ids @> ARRAY[cs.source_id]
+                    OFFSET 0
+                ) o
             ),
-            candidates AS (
-                SELECT
-                    mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                    mu.occurred_end, mu.mentioned_at,
-                    mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
-                    mu.source_memory_ids
-                FROM {mu_table} mu, connected_array ca
+            candidates AS MATERIALIZED (
+                SELECT mu.id, mu.source_memory_ids
+                FROM {mu_table} mu
+                JOIN candidate_ids ci ON ci.id = mu.id
                 WHERE mu.fact_type = 'observation'
                   AND mu.id != ALL($1::uuid[])
-                  AND ca.source_ids IS NOT NULL
-                  AND mu.source_memory_ids && ca.source_ids
                   {window.clause("mu")}
             ),
             scored AS (
@@ -988,68 +1336,63 @@ class PostgreSQLOps(DataAccessOps):
                 CROSS JOIN LATERAL unnest(c.source_memory_ids) AS s(source_id)
                 JOIN connected_sources cs ON cs.source_id = s.source_id
                 GROUP BY c.id
-            )
-            SELECT
-                c.id, c.text, c.context, c.event_date, c.occurred_start,
-                c.occurred_end, c.mentioned_at,
-                c.fact_type, c.document_id, c.chunk_id, c.tags, c.proof_count,
-                sc.score
-            FROM candidates c
-            JOIN scored sc ON sc.id = c.id
-            ORDER BY sc.score DESC
-            LIMIT $2
-            """,
-            seed_ids,
-            budget,
-            *window.params,
-        )
-
-        # Exact v0.5.6 query shape: GROUP BY + MAX(weight) for semantic,
-        # DISTINCT ON for causal, hardcoded to fact_type='observation'.
-        sem_causal_rows = await conn.fetch(
-            f"""
-            WITH semantic_expanded AS (
+                ORDER BY score DESC, c.id
+                LIMIT $2
+            ),
+            observation_entity_expanded AS (
                 SELECT
-                    id, text, context, event_date, occurred_start,
-                    occurred_end, mentioned_at,
-                    fact_type, document_id, chunk_id, tags, proof_count,
-                    MAX(weight) AS score,
-                    'semantic'::text AS source
+                    {memory_unit_columns("mu", indent=20)},
+                    sc.score,
+                    'entity'::text AS source
+                FROM scored sc
+                JOIN {mu_table} mu ON mu.id = sc.id
+                ORDER BY sc.score DESC, sc.id
+            ),
+            -- GROUP BY + MAX(weight) for semantic, DISTINCT ON for causal,
+            -- hardcoded to fact_type='observation', ids first and columns after.
+            semantic_scored AS (
+                SELECT id, MAX(weight) AS score
                 FROM (
-                    SELECT mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                           mu.occurred_end, mu.mentioned_at, mu.fact_type, mu.document_id,
-                           mu.chunk_id, mu.tags, mu.proof_count, ml.weight
+                    SELECT mu.id, ml.weight
                     FROM {ml_table} ml JOIN {mu_table} mu ON mu.id = ml.to_unit_id
                     WHERE ml.from_unit_id = ANY($1::uuid[])
                       AND ml.link_type = 'semantic' AND mu.fact_type = 'observation'
                       AND mu.id != ALL($1::uuid[])
                       {window.clause("mu")}
                     UNION ALL
-                    SELECT mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                           mu.occurred_end, mu.mentioned_at, mu.fact_type, mu.document_id,
-                           mu.chunk_id, mu.tags, mu.proof_count, ml.weight
+                    SELECT mu.id, ml.weight
                     FROM {ml_table} ml JOIN {mu_table} mu ON mu.id = ml.from_unit_id
                     WHERE ml.to_unit_id = ANY($1::uuid[])
                       AND ml.link_type = 'semantic' AND mu.fact_type = 'observation'
                       AND mu.id != ALL($1::uuid[])
                       {window.clause("mu")}
                 ) sem_raw
-                GROUP BY id, text, context, event_date, occurred_start, occurred_end,
-                         mentioned_at, fact_type, document_id, chunk_id, tags, proof_count
-                ORDER BY score DESC LIMIT $2
+                GROUP BY id
+                ORDER BY score DESC, id LIMIT $2
             ),
-            causal_expanded AS (
-                SELECT DISTINCT ON (mu.id)
-                    mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                    mu.occurred_end, mu.mentioned_at, mu.fact_type, mu.document_id,
-                    mu.chunk_id, mu.tags, mu.proof_count, ml.weight AS score, 'causal'::text AS source
+            semantic_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       ss.score, 'semantic'::text AS source
+                FROM semantic_scored ss JOIN {mu_table} mu ON mu.id = ss.id
+                ORDER BY ss.score DESC, ss.id
+            ),
+            causal_scored AS (
+                SELECT DISTINCT ON (mu.id) mu.id, ml.weight AS score
                 FROM {ml_table} ml JOIN {mu_table} mu ON ml.to_unit_id = mu.id
                 WHERE ml.from_unit_id = ANY($1::uuid[])
                   AND ml.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                   AND mu.fact_type = 'observation'
                   {window.clause("mu")}
                 ORDER BY mu.id, ml.weight DESC LIMIT $2
+            ),
+            causal_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       cs.score, 'causal'::text AS source
+                FROM causal_scored cs JOIN {mu_table} mu ON mu.id = cs.id
+                ORDER BY mu.id
             )
+            SELECT * FROM observation_entity_expanded
+            UNION ALL
             SELECT * FROM semantic_expanded
             UNION ALL
             SELECT * FROM causal_expanded
@@ -1059,9 +1402,11 @@ class PostgreSQLOps(DataAccessOps):
             *window.params,
         )
 
-        semantic_rows = [r for r in sem_causal_rows if r["source"] == "semantic"]
-        causal_rows = [r for r in sem_causal_rows if r["source"] == "causal"]
-        return LinkExpansionRows(entity=list(entity_rows), semantic=semantic_rows, causal=causal_rows)
+        return LinkExpansionRows(
+            entity=[r for r in all_rows if r["source"] == "entity"],
+            semantic=[r for r in all_rows if r["source"] == "semantic"],
+            causal=[r for r in all_rows if r["source"] == "causal"],
+        )
 
     def build_tag_listing_parts(self, mu_table: str) -> TagListingParts:
         return TagListingParts(
@@ -1090,10 +1435,11 @@ class PostgreSQLOps(DataAccessOps):
             for ft, suffix in fact_types.items():
                 uid = str(internal_id).replace("-", "")[:16]
                 idx = f"idx_mu_emb_{suffix}_{uid}"
-                await conn.execute(
+                await create_index_without_queueing(
+                    conn,
                     f"CREATE INDEX IF NOT EXISTS {idx} "
                     f"ON {table} {index_clause} "
-                    f"WHERE fact_type = '{ft}' AND bank_id = '{escaped}'"
+                    f"WHERE fact_type = '{ft}' AND bank_id = '{escaped}'",
                 )
 
     async def drop_bank_vector_indexes(
@@ -1159,17 +1505,24 @@ class PostgreSQLOps(DataAccessOps):
             http_config_json,
         )
 
-    async def list_webhooks_for_bank(self, conn, table, bank_id):
+    async def list_webhooks_for_bank(self, conn, table, bank_id, limit, offset):
         return await conn.fetch(
             f"""
             SELECT id, bank_id, url, secret, event_types, enabled,
                    http_config::text, created_at::text, updated_at::text
             FROM {table}
             WHERE bank_id = $1
-            ORDER BY created_at
+            ORDER BY created_at, id
+            LIMIT $2 OFFSET $3
             """,
             bank_id,
+            limit,
+            offset,
         )
+
+    async def count_webhooks_for_bank(self, conn, table, bank_id):
+        row = await conn.fetchrow(f"SELECT COUNT(*) AS total FROM {table} WHERE bank_id = $1", bank_id)
+        return int(row["total"]) if row else 0
 
     async def get_webhooks_for_dispatch(self, conn, webhook_table, bank_id):
         return await conn.fetch(
@@ -1344,24 +1697,25 @@ class PostgreSQLOps(DataAccessOps):
         self,
         conn,
         table: str,
-        busy_bank_ids: list[str],
         claimed_ids: list,
         limit: int,
         priority_map: dict[str, int] | None,
     ) -> list:
         """Claim consolidation tasks with optional priority-based tiered ordering.
 
-        When *priority_map* is ``None``, uses the default ``ORDER BY created_at``
-        with bank-serialization (exclude busy banks).  When set, claims in
-        priority tiers — highest-priority banks first.  Specific patterns always
-        take precedence over the catch-all ``*`` entry.
+        When *priority_map* is ``None``, uses the default ``ORDER BY created_at``.
+        When set, claims in priority tiers — highest-priority banks first.
+        Specific patterns always take precedence over the catch-all ``*`` entry.
+
+        Every query here carries :func:`bank_serialization_sql`, so whichever
+        tier a bank is claimed in, at most one of its consolidations is taken.
         """
         if limit <= 0:
             return []
 
         # --- Fast path: no priority map -> current behavior ---
         if not priority_map:
-            return await self._claim_consolidation_plain(conn, table, busy_bank_ids, claimed_ids, limit)
+            return await self._claim_consolidation_plain(conn, table, claimed_ids, limit)
 
         # --- Tiered claiming ---
         # Separate specific patterns from catch-all.
@@ -1396,7 +1750,6 @@ class PostgreSQLOps(DataAccessOps):
                 rows = await self._claim_consolidation_like(
                     conn,
                     table,
-                    busy_bank_ids,
                     claimed_ids,
                     remaining,
                     specific_by_priority[pri],
@@ -1411,7 +1764,6 @@ class PostgreSQLOps(DataAccessOps):
                 rows = await self._claim_consolidation_not_like(
                     conn,
                     table,
-                    busy_bank_ids,
                     claimed_ids,
                     remaining,
                     all_specific_sql,
@@ -1427,104 +1779,64 @@ class PostgreSQLOps(DataAccessOps):
         self,
         conn,
         table,
-        busy_bank_ids,
         claimed_ids,
         limit,
     ) -> list:
         """Claim consolidation tasks with default created_at ordering."""
-        exclude_ids = claimed_ids if claimed_ids else None
-        if busy_bank_ids:
-            if exclude_ids:
-                return await conn.fetch(
-                    f"""
-                    SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-                    FROM {table}
-                    WHERE status = 'pending'
-                      AND task_payload IS NOT NULL
-                      AND operation_type = 'consolidation'
-                      AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-                      AND bank_id != ALL($1::text[])
-                      AND operation_id != ALL($2::uuid[])
-                    ORDER BY created_at
-                    LIMIT $3
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    busy_bank_ids,
-                    exclude_ids,
-                    limit,
-                )
-            else:
-                return await conn.fetch(
-                    f"""
-                    SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-                    FROM {table}
-                    WHERE status = 'pending'
-                      AND task_payload IS NOT NULL
-                      AND operation_type = 'consolidation'
-                      AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-                      AND bank_id != ALL($1::text[])
-                    ORDER BY created_at
-                    LIMIT $2
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    busy_bank_ids,
-                    limit,
-                )
-        else:
-            if exclude_ids:
-                return await conn.fetch(
-                    f"""
-                    SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-                    FROM {table}
-                    WHERE status = 'pending'
-                      AND task_payload IS NOT NULL
-                      AND operation_type = 'consolidation'
-                      AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-                      AND operation_id != ALL($1::uuid[])
-                    ORDER BY created_at
-                    LIMIT $2
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    exclude_ids,
-                    limit,
-                )
-            else:
-                return await conn.fetch(
-                    f"""
-                    SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-                    FROM {table}
-                    WHERE status = 'pending'
-                      AND task_payload IS NOT NULL
-                      AND operation_type = 'consolidation'
-                      AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-                    ORDER BY created_at
-                    LIMIT $1
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    limit,
-                )
+        if claimed_ids:
+            return await conn.fetch(
+                f"""
+                SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+                FROM {table} o
+                WHERE o.status = 'pending'
+                  AND o.task_payload IS NOT NULL
+                  AND o.operation_type = 'consolidation'
+                  AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+                  AND o.operation_id != ALL($1::uuid[])
+                  AND {bank_serialization_sql(table, "o", "consolidation")}
+                ORDER BY o.created_at
+                LIMIT $2
+                FOR UPDATE SKIP LOCKED
+                """,
+                claimed_ids,
+                limit,
+            )
+        return await conn.fetch(
+            f"""
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+            FROM {table} o
+            WHERE o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type = 'consolidation'
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o", "consolidation")}
+            ORDER BY o.created_at
+            LIMIT $1
+            FOR UPDATE SKIP LOCKED
+            """,
+            limit,
+        )
 
     async def _claim_consolidation_like(
         self,
         conn,
         table,
-        busy_bank_ids,
         claimed_ids,
         limit,
         sql_patterns,
     ) -> list:
         """Claim consolidation tasks from banks matching LIKE patterns."""
+        # bank_id is deliberately unqualified in the LIKE ANY / NOT LIKE ALL
+        # conditions here and in _claim_consolidation_not_like: db/oracle.py
+        # rewrites those forms by regex on a bare column name, so an "o."
+        # prefix would survive the rewrite as "o.(bank_id LIKE :p0 OR ...)".
+        # One table is in scope, so unqualified resolves to o.bank_id anyway.
         params: list = [sql_patterns]
         conditions = ["bank_id LIKE ANY($1::text[])"]
         idx = 2
 
-        if busy_bank_ids:
-            conditions.append(f"bank_id != ALL(${idx}::text[])")
-            params.append(busy_bank_ids)
-            idx += 1
-
         if claimed_ids:
-            conditions.append(f"operation_id != ALL(${idx}::uuid[])")
+            conditions.append(f"o.operation_id != ALL(${idx}::uuid[])")
             params.append(claimed_ids)
             idx += 1
 
@@ -1532,14 +1844,15 @@ class PostgreSQLOps(DataAccessOps):
         extra = " AND ".join(conditions)
         return await conn.fetch(
             f"""
-            SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-            FROM {table}
-            WHERE status = 'pending'
-              AND task_payload IS NOT NULL
-              AND operation_type = 'consolidation'
-              AND (next_retry_at IS NULL OR next_retry_at <= NOW())
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+            FROM {table} o
+            WHERE o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type = 'consolidation'
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o", "consolidation")}
               AND {extra}
-            ORDER BY created_at
+            ORDER BY o.created_at
             LIMIT ${idx}
             FOR UPDATE SKIP LOCKED
             """,
@@ -1550,7 +1863,6 @@ class PostgreSQLOps(DataAccessOps):
         self,
         conn,
         table,
-        busy_bank_ids,
         claimed_ids,
         limit,
         exclude_patterns,
@@ -1565,13 +1877,8 @@ class PostgreSQLOps(DataAccessOps):
             params.append(exclude_patterns)
             idx += 1
 
-        if busy_bank_ids:
-            conditions.append(f"bank_id != ALL(${idx}::text[])")
-            params.append(busy_bank_ids)
-            idx += 1
-
         if claimed_ids:
-            conditions.append(f"operation_id != ALL(${idx}::uuid[])")
+            conditions.append(f"o.operation_id != ALL(${idx}::uuid[])")
             params.append(claimed_ids)
             idx += 1
 
@@ -1579,15 +1886,139 @@ class PostgreSQLOps(DataAccessOps):
         extra_clause = (" AND " + " AND ".join(conditions)) if conditions else ""
         return await conn.fetch(
             f"""
-            SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-            FROM {table}
-            WHERE status = 'pending'
-              AND task_payload IS NOT NULL
-              AND operation_type = 'consolidation'
-              AND (next_retry_at IS NULL OR next_retry_at <= NOW()){extra_clause}
-            ORDER BY created_at
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+            FROM {table} o
+            WHERE o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type = 'consolidation'
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o", "consolidation")}{extra_clause}
+            ORDER BY o.created_at
             LIMIT ${idx}
             FOR UPDATE SKIP LOCKED
+            """,
+            *params,
+        )
+
+    async def _claim_reserved_tasks(self, conn, table, limit, op_type, settle_seconds) -> list:
+        """Claim rows of one operation type against that type's reserved pool.
+
+        No bank rotation here: reservations are a floor for an operation *type*,
+        and every non-consolidation type defaults to 0 (``WORKER_SLOT_TYPE_DEFAULTS``),
+        so retains are claimed from the shared pool where the rotation lives. An
+        operator who reserves the whole of ``WORKER_MAX_SLOTS`` by type leaves no
+        shared pool for it to rotate in — deliberate, and the reason the defaults
+        keep a shared pool.
+        """
+        return await conn.fetch(
+            f"""
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+            FROM {table} o
+            WHERE o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type = $1
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o")}
+              AND {key_serialization_sql(table, "o", settle_seconds)}
+            ORDER BY o.created_at
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+            """,
+            op_type,
+            limit,
+        )
+
+    async def _claim_shared_tasks(self, conn, table, claimed_ids, limit, bank_cursor, settle_seconds) -> list:
+        """Claim the shared pool: one row for the bank whose turn it is, rest by age.
+
+        Deficit round robin (Shreedhar & Varghese) with a quantum of one slot.
+        Every operation costs exactly one slot, so the deficit counter the
+        algorithm carries for variable-size packets is always zero and drops out
+        — what is left is the round-robin walk. ``bank_id > $1`` *is* that walk:
+        a cursor over the bank id space, advanced by an index seek rather than by
+        maintaining a list of active queues. A list could not do it anyway — the
+        starved bank is the one this worker has never claimed for, so only a
+        range can discover it.
+
+        Both tiers are one statement on purpose. ``rot`` is a bounded seek and
+        ``fifo`` is the claim query that was always here, so the fairness costs
+        no extra round trip; measured at 50k pending rows, 0.10 ms against
+        0.02 ms for the bare FIFO claim. Splitting them cost a statement on every
+        claim, for every schema, on every poll.
+
+        ``fifo`` is also what makes the rotation safe at both ends:
+
+        * It is the wrap. Once the cursor passes the last bank with work, ``rot``
+          matches nothing and ``fifo`` claims the whole pool by itself — no
+          second query, no reset round-trip, and a single-bank deployment (where
+          the cursor is *always* past the only bank) pays nothing but the empty
+          seek.
+        * It is what keeps this work-conserving. The rotation can never hold a
+          slot open for an idle bank, because ``fifo`` always offers a full
+          pool's worth of candidates behind it. A bank alone with work still
+          takes every slot.
+
+        The predicates are repeated in the outer query, not just in the CTEs:
+        the CTEs read rows unlocked, and re-checking under ``FOR UPDATE`` is what
+        makes a row another worker claimed in between fall out instead of being
+        claimed twice.
+
+        Two ways that re-check costs a little precision, both self-correcting on
+        the next poll and both preferred to a second statement: a candidate lost
+        to ``SKIP LOCKED`` makes this return fewer rows than the pool has free
+        even though other rows are claimable, and losing the *rotation* row that
+        way reads as an empty tier, so the cursor restarts the round early.
+
+        ``tier`` comes back in the rows so the caller can read the rotation's new
+        cursor off the result. Within the rotated bank the row is index-ordered
+        rather than that bank's oldest — sorting by ``created_at`` there would
+        need an index on ``(bank_id, created_at)`` and cost 12 s without one, and
+        per-key order is held by ``key_serialization_sql`` regardless.
+        """
+        params: list = [bank_cursor]
+        exclusion = ""
+        idx = 2
+
+        if claimed_ids:
+            exclusion = f" AND o.operation_id != ALL(${idx}::uuid[])"
+            params.append(claimed_ids)
+            idx += 1
+
+        params.append(limit)
+        claimable = f"""o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type != 'consolidation'
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o")}
+              AND {key_serialization_sql(table, "o", settle_seconds)}{exclusion}"""
+
+        return await conn.fetch(
+            f"""
+            WITH rot AS (
+                SELECT o.operation_id, 0 AS tier, o.created_at
+                FROM {table} o
+                WHERE {claimable}
+                  AND o.bank_id > $1
+                ORDER BY o.bank_id
+                LIMIT 1
+            ), fifo AS (
+                SELECT o.operation_id, 1 AS tier, o.created_at
+                FROM {table} o
+                WHERE {claimable}
+                  AND NOT EXISTS (SELECT 1 FROM rot WHERE rot.operation_id = o.operation_id)
+                ORDER BY o.created_at
+                LIMIT ${idx}
+            ), cand AS (
+                SELECT * FROM rot UNION ALL SELECT * FROM fifo
+            )
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count,
+                   o.serialization_key, o.bank_id, o.created_at, c.tier
+            FROM cand c
+            JOIN {table} o ON o.operation_id = c.operation_id
+            WHERE {claimable}
+            ORDER BY c.tier, c.created_at
+            LIMIT ${idx}
+            FOR UPDATE OF o SKIP LOCKED
             """,
             *params,
         )
@@ -1600,12 +2031,20 @@ class PostgreSQLOps(DataAccessOps):
         reserved_limits,
         shared_limit,
         *,
+        bank_cursor="",
         consolidation_bank_priority=None,
         document_settle_seconds=0,
     ):
         all_rows = []
         claimed_ids = []
-        document_serialization = document_serialization_sql(table, "o", settle_seconds=document_settle_seconds)
+        next_bank_cursor = bank_cursor
+
+        def _collect(rows) -> int:
+            """Record a claim query's rows, and report how many it returned."""
+            for row in rows:
+                claimed_ids.append(row["operation_id"])
+                all_rows.append(row)
+            return len(rows)
 
         # --- Phase 1: claim from reserved pools ---
         for op_type, limit in reserved_limits.items():
@@ -1613,124 +2052,54 @@ class PostgreSQLOps(DataAccessOps):
                 continue
 
             if op_type == "consolidation":
-                busy_banks = await conn.fetch(
-                    f"""
-                    SELECT DISTINCT bank_id FROM {table}
-                    WHERE operation_type = 'consolidation' AND status = 'processing'
-                    """,
-                )
-                busy_bank_ids = [r["bank_id"] for r in busy_banks]
-
-                rows = await self._claim_consolidation_tasks(
-                    conn,
-                    table,
-                    busy_bank_ids,
-                    claimed_ids,
-                    limit,
-                    consolidation_bank_priority,
+                _collect(
+                    await self._claim_consolidation_tasks(
+                        conn,
+                        table,
+                        claimed_ids,
+                        limit,
+                        consolidation_bank_priority,
+                    )
                 )
             else:
-                rows = await conn.fetch(
-                    f"""
-                    SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id
-                    FROM {table} o
-                    WHERE o.status = 'pending'
-                      AND o.task_payload IS NOT NULL
-                      AND o.operation_type = $1
-                      AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
-                      AND {graph_maintenance_bank_serialization_sql(table, "o")}
-                      AND {document_serialization}
-                    ORDER BY o.created_at
-                    LIMIT $2
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    op_type,
-                    limit,
-                )
-
-            for row in rows:
-                claimed_ids.append(row["operation_id"])
-                all_rows.append(row)
+                _collect(await self._claim_reserved_tasks(conn, table, limit, op_type, document_settle_seconds))
 
         # --- Phase 2: claim from shared pool ---
         remaining_shared = shared_limit
         if remaining_shared > 0:
-            # 2a. Non-consolidation tasks. graph_maintenance stays in this
-            # created_at-ordered query — see graph_maintenance_bank_serialization_sql
-            # for why it is a predicate rather than a phase of its own.
-            if claimed_ids:
-                rows = await conn.fetch(
-                    f"""
-                    SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id
-                    FROM {table} o
-                    WHERE o.status = 'pending'
-                      AND o.task_payload IS NOT NULL
-                      AND o.operation_type != 'consolidation'
-                      AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
-                      AND o.operation_id != ALL($1::uuid[])
-                      AND {graph_maintenance_bank_serialization_sql(table, "o")}
-                      AND {document_serialization}
-                    ORDER BY o.created_at
-                    LIMIT $2
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    claimed_ids,
-                    remaining_shared,
-                )
-            else:
-                rows = await conn.fetch(
-                    f"""
-                    SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id
-                    FROM {table} o
-                    WHERE o.status = 'pending'
-                      AND o.task_payload IS NOT NULL
-                      AND o.operation_type != 'consolidation'
-                      AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
-                      AND {graph_maintenance_bank_serialization_sql(table, "o")}
-                      AND {document_serialization}
-                    ORDER BY o.created_at
-                    LIMIT $1
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    remaining_shared,
-                )
-
-            for row in rows:
-                claimed_ids.append(row["operation_id"])
-                all_rows.append(row)
-            remaining_shared -= len(rows)
+            # 2a. Non-consolidation tasks: one row for the bank the rotation is
+            # up to (#3861), the rest oldest-first, in one statement.
+            # graph_maintenance stays in this created_at-ordered query — see
+            # bank_serialization_sql for why it is a predicate rather than a
+            # phase of its own.
+            shared_rows = await self._claim_shared_tasks(
+                conn, table, claimed_ids, remaining_shared, bank_cursor, document_settle_seconds
+            )
+            # An empty rotation tier means no bank sorts after the cursor: the
+            # round is over, so the next claim starts from the beginning.
+            next_bank_cursor = next((row["bank_id"] for row in shared_rows if row["tier"] == 0), "")
+            remaining_shared -= _collect(shared_rows)
 
             # 2b. Consolidation tasks (with bank-serialization + optional priority)
             if remaining_shared > 0:
-                busy_banks_2 = await conn.fetch(
-                    f"""
-                    SELECT DISTINCT bank_id FROM {table}
-                    WHERE operation_type = 'consolidation' AND status = 'processing'
-                    """,
+                _collect(
+                    await self._claim_consolidation_tasks(
+                        conn,
+                        table,
+                        claimed_ids,
+                        remaining_shared,
+                        consolidation_bank_priority,
+                    )
                 )
-                busy_bank_ids_2 = [r["bank_id"] for r in busy_banks_2]
-
-                rows = await self._claim_consolidation_tasks(
-                    conn,
-                    table,
-                    busy_bank_ids_2,
-                    claimed_ids,
-                    remaining_shared,
-                    consolidation_bank_priority,
-                )
-
-                for row in rows:
-                    claimed_ids.append(row["operation_id"])
-                    all_rows.append(row)
 
         if not all_rows:
-            return []
+            return ClaimedOperations(rows=[], next_bank_cursor=next_bank_cursor)
 
         # Mark all claimed rows as processing
         operation_ids = [row["operation_id"] for row in all_rows]
         await self.mark_operations_processing(conn, table, worker_id, operation_ids)
 
-        return all_rows
+        return ClaimedOperations(rows=all_rows, next_bank_cursor=next_bank_cursor)
 
     async def mark_operations_processing(
         self,
@@ -1763,14 +2132,14 @@ class PostgreSQLOps(DataAccessOps):
             return []
         return await conn.fetch(
             f"""
-            SELECT operation_id, task_payload, retry_count
+            SELECT operation_id, task_payload, retry_count,
+                   CASE WHEN next_retry_at IS NULL OR next_retry_at <= NOW() THEN 1 ELSE 0 END AS ready
             FROM {table}
             WHERE status = 'pending'
               AND task_payload IS NOT NULL
               AND operation_type = 'retain'
               AND bank_id = $1
               AND serialization_key = $2
-              AND (next_retry_at IS NULL OR next_retry_at <= NOW())
             ORDER BY created_at, operation_id
             LIMIT $3
             FOR UPDATE SKIP LOCKED

@@ -43,6 +43,9 @@ _VALID_ACTIONS = {a.value for a in DefenseAction}
 class PolicyRule:
     on: str
     action: DefenseAction
+    # Pattern labels this rule skips (e.g. ``credit_card`` for banks that store
+    # Luhn-valid numeric IDs). Empty = every pattern runs.
+    exclude: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -122,7 +125,17 @@ def parse_policy(raw: dict | None) -> DefensePolicy:
         action_raw = item.get("action")
         if action_raw not in _VALID_ACTIONS:
             raise ValueError(f"invalid action {action_raw!r}; must be one of {sorted(_VALID_ACTIONS)}")
-        rules.append(PolicyRule(on=on_raw, action=DefenseAction(action_raw)))
+        exclude_raw = item.get("exclude") or []
+        if not isinstance(exclude_raw, list) or not all(isinstance(x, str) for x in exclude_raw):
+            raise ValueError(f"invalid exclude {exclude_raw!r}; must be a list of pattern labels")
+        # Labels are checked only for the detector this module owns; another
+        # detector's labels belong to the extension that dispatches it (see
+        # the ``on`` note above). A typo here would leave a pattern silently on.
+        if on_raw == "sensitive_data":
+            unknown = sorted(set(exclude_raw) - REDACTION_LABELS)
+            if unknown:
+                raise ValueError(f"unknown exclude pattern(s) {unknown}; must be one of {sorted(REDACTION_LABELS)}")
+        rules.append(PolicyRule(on=on_raw, action=DefenseAction(action_raw), exclude=frozenset(exclude_raw)))
 
     return DefensePolicy(
         enabled=bool(raw.get("enabled", False)),
@@ -174,6 +187,10 @@ _REDACTION_PATTERNS: list[tuple[str, str]] = [
     ("google_oauth_token", _ascii_token_pattern(r"ya29\.[0-9A-Za-z_-]{20,}")),
     ("xai_key", _ascii_token_pattern(r"xai-[A-Za-z0-9]{40,}")),
     ("groq_key", _ascii_token_pattern(r"gsk_[A-Za-z0-9]{20,}")),
+    # Hindsight's own API keys. hsk_<32 hex> from token_hex(16), optionally
+    # followed by _<hex signature>; hsk_sys_ marks a system key. Anchored on
+    # the 32 hex characters so prose containing "hsk_" is not redacted.
+    ("hindsight_key", _ascii_token_pattern(r"hsk_(?:sys_)?[0-9a-f]{32}(?:_[0-9a-f]{8,})?")),
     ("huggingface_token", _ascii_token_pattern(r"hf_[A-Za-z0-9]{30,}")),
     ("replicate_token", _ascii_token_pattern(r"r8_[A-Za-z0-9]{30,}")),
     ("perplexity_key", _ascii_token_pattern(r"pplx-[A-Za-z0-9]{40,}")),
@@ -220,19 +237,44 @@ _REDACTION_PATTERNS: list[tuple[str, str]] = [
     ("private_key_pem", r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY( BLOCK)?-----"),
     ("jwt", _ascii_token_pattern(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
     # --- PII (US-centric defaults; can be tuned per deployment) ---
-    # NOTE: credit_card regex is intentionally narrowed to 13-19 digits with
-    # exact separators to reduce false positives on long product IDs.
-    ("credit_card", _ascii_token_pattern(r"(?:\d{4}[ -]?){3}\d{1,4}")),
+    # Keep the existing 13-16 Unicode decimal-digit formats, but exclude parts
+    # of decimals and longer digit runs with the same Unicode digit semantics.
+    # Candidates also need a Luhn check below: digit count alone redacted
+    # timestamps and port lists as if they were cards.
+    (
+        "credit_card",
+        _ascii_token_pattern(r"(?<!\d)(?<!\d\.)(?:\d{4}[ -]?){3}\d{1,4}(?!\d)(?!\.\d)"),
+    ),
     ("ssn_us", _ascii_token_pattern(r"\d{3}-\d{2}-\d{4}")),
 ]
 
 
+REDACTION_LABELS: frozenset[str] = frozenset(label for label, _ in _REDACTION_PATTERNS)
+
 _COMPILED_REDACTIONS: list[tuple[str, re.Pattern]] = [
     (label, re.compile(pattern)) for label, pattern in _REDACTION_PATTERNS
 ]
+_UUID_PATTERN = re.compile(_ascii_token_pattern(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"))
 
 
-def apply_redaction(content: str) -> RedactionResult:
+def _is_luhn_card(value: str) -> bool:
+    """Validate a decimal-digit candidate already bounded by the card regex."""
+    # int() normalizes Unicode decimal digits, including mixed-script placeholders.
+    digits = [int(char) for char in value if char not in " -"]
+    # Repeated-digit placeholders (including all zeroes) can pass Luhn.
+    if len(set(digits)) == 1:
+        return False
+    checksum = 0
+    for index, digit in enumerate(reversed(digits)):
+        if index % 2:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        checksum += digit
+    return checksum % 10 == 0
+
+
+def apply_redaction(content: str, exclude: frozenset[str] = frozenset()) -> RedactionResult:
     """Scrub known secret/PII patterns from content with [REDACTED:type] markers.
 
     Returns the (possibly unchanged) content alongside:
@@ -244,13 +286,50 @@ def apply_redaction(content: str) -> RedactionResult:
         where ``preview`` is a length-aware redaction of the original value.
         The raw secret never appears in ``hits``.
 
-    The two-pass shape (find matches first, then substitute) lets us capture
-    raw values for fingerprinting before they're replaced by ``[REDACTED:type]``
-    markers. A single-pass approach would lose the originals.
+    Most detectors capture fingerprints before substitution. Credit-card
+    candidates are validated before substitution so rejected values
+    produce neither a replacement nor an audit hit.
+
+    ``exclude`` names pattern labels to skip (a rule's ``exclude`` list).
     """
     matched: list[str] = []
     hits: list[dict] = []
     for label, pattern in _COMPILED_REDACTIONS:
+        if label in exclude:
+            continue
+        if label == "credit_card":
+            # A rejected candidate must not consume a later valid start (e.g.
+            # "2026 4111 1111 1111 1111"). re.sub resumes at the rejected span's
+            # end; search again from its next character instead. Keep offsets in
+            # the original content so boundaries and UUID checks remain intact.
+            parts: list[str] = []
+            search_start = 0
+            copied_until = 0
+            while match := pattern.search(content, search_start):
+                search_start = match.start() + 1
+                value = match.group()
+                if not _is_luhn_card(value):
+                    continue
+                # A UUID's numeric segments may pass Luhn. Inspect only the
+                # bounded neighborhood of this candidate (UUIDs are 36 chars),
+                # without excluding cards next to ordinary prose punctuation.
+                if any(
+                    identifier.start() < match.end() and identifier.end() > match.start()
+                    for identifier in _UUID_PATTERN.finditer(
+                        content, max(0, match.start() - 35), min(len(content), match.end() + 36)
+                    )
+                ):
+                    continue
+                if "credit_card" not in matched:
+                    matched.append("credit_card")
+                hits.append({"detector": "credit_card", "preview": _fingerprint_value(value)})
+                parts.extend((content[copied_until : match.start()], "[REDACTED:credit_card]"))
+                copied_until = match.end()
+                search_start = match.end()
+
+            parts.append(content[copied_until:])
+            content = "".join(parts)
+            continue
         raw_hits = pattern.findall(content)
         if not raw_hits:
             continue

@@ -33,7 +33,13 @@ jobs:
     - name: Detect integration type
       id: type
       run: |
-        if [ -f "hindsight-integrations/${{ steps.info.outputs.integration }}/pyproject.toml" ]; then
+        # hermes has a pyproject.toml only for its tests: Hermes installs the plugin from the
+        # NousResearch/hermes-agent plugin catalog, which pins this repo at a commit. Nothing
+        # pip-installs it, and its setup.py is the `hermes memory setup` wizard, not a build
+        # script, so `uv build` crashed on every release since v1.1.0 and it never reached PyPI.
+        if [ "${{ steps.info.outputs.integration }}" = "hermes" ]; then
+          echo "type=plugin" >> $GITHUB_OUTPUT
+        elif [ -f "hindsight-integrations/${{ steps.info.outputs.integration }}/pyproject.toml" ]; then
           echo "type=python" >> $GITHUB_OUTPUT
         elif [ -f "hindsight-integrations/${{ steps.info.outputs.integration }}/package.json" ]; then
           echo "type=typescript" >> $GITHUB_OUTPUT
@@ -45,7 +51,7 @@ jobs:
 
     - name: Install uv
       if: steps.type.outputs.type == 'python'
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
 
@@ -62,20 +68,20 @@ jobs:
 
     - name: Publish Python package to PyPI
       if: steps.type.outputs.type == 'python'
-      uses: pypa/gh-action-pypi-publish@release/v1
+      uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
       with:
         packages-dir: ./hindsight-integrations/${{ steps.info.outputs.integration }}/dist
         skip-existing: true
 
     # ── TypeScript integrations (ai-sdk, chat, openclaw) ────────────────────
 
-    # ── Plugin integrations (claude-code) — no package to publish ───────────
+    # ── Plugin integrations (grok-bot, hermes, omo) — no package to publish ─
 
     - name: Plugin release
       if: steps.type.outputs.type == 'plugin'
       run: |
         echo "Plugin integration ${{ steps.info.outputs.integration }} v${{ steps.info.outputs.version }} — no package to publish."
-        echo "Users install via: claude plugin marketplace add vectorize-io/hindsight"
+        echo "Users install it from a pinned commit: its marketplace manifest, or for hermes the Hermes plugin catalog."
 
     # ── TypeScript integrations (ai-sdk, chat, openclaw) ────────────────────
 
@@ -93,18 +99,17 @@ jobs:
       run: ./scripts/check-integration-lockfiles.sh
 
     # Some integrations depend on workspace packages (hindsight-client,
-    # hindsight-all, hindsight-agent-sdk) via file: refs. Install from root
+    # hindsight-all) via file: refs. Install from root
     # so npm resolves them, then build the workspace deps before the integration.
     - name: Install root workspace dependencies
       if: steps.type.outputs.type == 'typescript'
       run: npm ci
 
-    - name: Build workspace deps (hindsight-client, hindsight-all, hindsight-agent-sdk)
+    - name: Build workspace deps (hindsight-client, hindsight-all)
       if: steps.type.outputs.type == 'typescript'
       run: |
         npm run build --workspace=hindsight-clients/typescript
         npm run build --workspace=hindsight-all-npm
-        npm run build --workspace=hindsight-tools/hindsight-agent-sdk
 
     - name: Install integration dependencies
       if: steps.type.outputs.type == 'typescript'
@@ -136,11 +141,11 @@ jobs:
     #
     # Instead this monorepo stays the source of truth, and on each obsidian
     # release we mirror hindsight-integrations/obsidian/ → the *root* of
-    # github.com/vectorize-io/hindsight-obsidian (git subtree, history
+    # github.com/hindsightai/hindsight-obsidian (git subtree, history
     # preserved) and cut the BRAT / community-store release *there*.
     #
     # Requires secret OBSIDIAN_DIST_TOKEN — a token with `contents: write` on
-    # vectorize-io/hindsight-obsidian (fine-grained PAT or app installation
+    # hindsightai/hindsight-obsidian (fine-grained PAT or app installation
     # token). The dedicated repo is generated; never edit it directly.
     - name: Mirror Obsidian plugin to its dedicated repo
       if: steps.type.outputs.type == 'typescript' && steps.info.outputs.integration == 'obsidian'
@@ -149,7 +154,7 @@ jobs:
       run: |
         set -euo pipefail
         VERSION="${{ steps.info.outputs.version }}"
-        DIST_REPO="vectorize-io/hindsight-obsidian"
+        DIST_REPO="hindsightai/hindsight-obsidian"
         OBS_DIR="hindsight-integrations/obsidian"
 
         # `git subtree split` needs full history; the default checkout is shallow.

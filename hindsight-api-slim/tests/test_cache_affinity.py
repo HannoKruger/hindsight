@@ -33,7 +33,9 @@ from hindsight_api.engine.cache_affinity import (
 from hindsight_api.engine.llm_trace import LLMTraceContext, reset_trace_context, set_trace_context
 from hindsight_api.engine.llm_wrapper import LLMProvider, create_llm_provider
 from hindsight_api.engine.providers.nous_auth import NousAuthManager
+from hindsight_api.engine.providers.openai_compatible_headers import OPENAI_COMPATIBLE_USER_AGENT
 from hindsight_api.engine.providers.openai_compatible_llm import OpenAICompatibleLLM
+from hindsight_api.engine.providers.openai_responses_llm import OpenAIResponsesLLM
 
 _HEX32 = re.compile(r"\A[0-9a-f]{32}\Z")
 
@@ -89,19 +91,6 @@ async def _call(llm: OpenAICompatibleLLM, create: AsyncMock, **kwargs):
     llm._client.chat.completions.create = create
     with patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"):
         await llm.call(messages=[{"role": "user", "content": "ping"}], max_retries=0, **kwargs)
-    return create
-
-
-async def _call_with_tools(llm: OpenAICompatibleLLM, create: AsyncMock, **kwargs):
-    """Drive `call_with_tools()` against a mocked client."""
-    llm._client.chat.completions.create = create
-    with patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"):
-        await llm.call_with_tools(
-            messages=[{"role": "user", "content": "ping"}],
-            tools=[{"type": "function", "function": {"name": "noop", "parameters": {}}}],
-            max_retries=0,
-            **kwargs,
-        )
     return create
 
 
@@ -215,6 +204,10 @@ def test_invalid_mode_raises():
         ("fireworks", "https://api.fireworks.ai/inference/v1", CacheAffinityMode.NONE),
         ("fireworks", "", CacheAffinityMode.NONE),
         ("openai", "https://llm.internal.example/v1", CacheAffinityMode.NONE),
+        ("openai-responses", "", CacheAffinityMode.OPENAI_PROMPT_CACHE_KEY),
+        ("openai-responses", "https://api.openai.com/v1", CacheAffinityMode.OPENAI_PROMPT_CACHE_KEY),
+        ("openai-responses", "https://codex-router.internal.example/v1", CacheAffinityMode.NONE),
+        ("chatgpt", "https://api.openai.com/v1", CacheAffinityMode.OPENAI_PROMPT_CACHE_KEY),
     ],
 )
 def test_auto_resolution_table(provider, base_url, expected):
@@ -280,51 +273,6 @@ async def test_call_uses_the_fallback_hash_without_a_trace_context():
     assert sent == cache_affinity_id(create.call_args.kwargs["messages"])
 
 
-# ── AC6: call_with_tools parity ───────────────────────────────────────────────
-
-
-async def test_tools_path_sends_xai_header():
-    llm = _llm("xai_conv_id")
-    create = await _call_with_tools(llm, AsyncMock(return_value=_chat_response("done")))
-    assert _HEX32.match(create.call_args.kwargs["extra_headers"][XAI_CONV_ID_HEADER])
-
-
-async def test_tools_path_sends_prompt_cache_key():
-    llm = _llm("openai_prompt_cache_key")
-    create = await _call_with_tools(llm, AsyncMock(return_value=_chat_response("done")))
-    assert _HEX32.match(create.call_args.kwargs[OPENAI_PROMPT_CACHE_KEY_PARAM])
-
-
-async def test_tools_path_sends_nothing_by_default():
-    llm = _llm()
-    create = await _call_with_tools(llm, AsyncMock(return_value=_chat_response("done")))
-    kwargs = create.call_args.kwargs
-    assert "extra_headers" not in kwargs
-    assert OPENAI_PROMPT_CACHE_KEY_PARAM not in kwargs
-
-
-# ── AC13: fallback hash on the tools path ─────────────────────────────────────
-
-
-async def test_tools_path_fallback_hash_is_stable():
-    """`call_with_tools` builds its message list differently; its fallback id must
-    still derive from the first message and survive a growing conversation."""
-    llm = _llm("xai_conv_id")
-    create = AsyncMock(return_value=_chat_response("done"))
-    llm._client.chat.completions.create = create
-    tools = [{"type": "function", "function": {"name": "noop", "parameters": {}}}]
-    system = {"role": "system", "content": "you are helpful"}
-    with patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"):
-        await llm.call_with_tools(messages=[system], tools=tools, max_retries=0)
-        first = create.call_args.kwargs["extra_headers"][XAI_CONV_ID_HEADER]
-        await llm.call_with_tools(
-            messages=[system, {"role": "user", "content": "and now?"}], tools=tools, max_retries=0
-        )
-        second = create.call_args.kwargs["extra_headers"][XAI_CONV_ID_HEADER]
-    assert _HEX32.match(first)
-    assert first == second
-
-
 # ── AC7: adjacent fix — default_headers reaches the SDK client ────────────────
 
 
@@ -340,6 +288,17 @@ def test_default_headers_reach_the_openai_compatible_client():
         default_headers={"x-test": "1"},
     )
     assert llm._client.default_headers["x-test"] == "1"
+
+
+def test_openai_compatible_client_identifies_hindsight():
+    llm = _llm()
+    assert llm._client.default_headers["User-Agent"] == OPENAI_COMPATIBLE_USER_AGENT
+
+
+def test_configured_user_agent_wins_case_insensitively():
+    llm = _llm(default_headers={"user-agent": "operator-client/1.0"})
+    assert llm._client.default_headers["user-agent"] == "operator-client/1.0"
+    assert OPENAI_COMPATIBLE_USER_AGENT not in llm._client.default_headers.values()
 
 
 def test_default_headers_reach_the_fireworks_client():
@@ -501,7 +460,7 @@ def test_llm_provider_from_env_carries_affinity(clean_llm_env):
 
 async def test_bank_attribution_and_affinity_coexist(clean_llm_env):
     from hindsight_api.config import clear_config_cache
-    from hindsight_api.engine.memory_engine import _current_bank_id
+    from hindsight_api.schema_context import _current_bank_id
 
     clean_llm_env.setenv("HINDSIGHT_API_LLM_SEND_BANK_AS_USER", "true")
     clear_config_cache()
@@ -628,3 +587,89 @@ async def test_end_to_end_failover_member_sends_the_affinity_header(clean_llm_en
         await member.call(messages=[{"role": "user", "content": "ping"}], max_retries=0)
 
     assert _HEX32.match(create.call_args.kwargs["extra_headers"][XAI_CONV_ID_HEADER])
+
+
+# ── Responses providers: openai-responses and chatgpt (#7459) ────────────────
+
+
+def _responses_llm(cache_affinity: str | None, **kwargs) -> OpenAIResponsesLLM:
+    kwargs.setdefault("base_url", "")
+    llm = create_llm_provider(
+        provider="openai-responses",
+        api_key="sk-test",
+        model="gpt-5.6",
+        reasoning_effort="low",
+        cache_affinity=cache_affinity,
+        **kwargs,
+    )
+    assert isinstance(llm, OpenAIResponsesLLM)
+    reply = SimpleNamespace(
+        output_text="ok",
+        output=[],
+        status="completed",
+        usage=SimpleNamespace(
+            input_tokens=1,
+            output_tokens=1,
+            input_tokens_details=SimpleNamespace(cached_tokens=0),
+            output_tokens_details=SimpleNamespace(reasoning_tokens=0),
+        ),
+    )
+    llm._client.responses.create = AsyncMock(return_value=reply)
+    return llm
+
+
+async def _responses_key(llm: OpenAIResponsesLLM) -> str | None:
+    await llm.call(messages=[{"role": "user", "content": "ping"}], max_retries=0)
+    return llm._client.responses.create.call_args.kwargs.get(OPENAI_PROMPT_CACHE_KEY_PARAM)
+
+
+async def test_responses_sends_one_key_per_operation():
+    """The factory forwards the setting, and the key follows the operation's
+    trace id: the same within a run, different across runs."""
+    llm = _responses_llm("openai_prompt_cache_key", base_url="https://codex-router.internal.example/v1")
+    with _bound_trace("trace-a"):
+        first = await _responses_key(llm)
+        again = await _responses_key(llm)
+    with _bound_trace("trace-b"):
+        other = await _responses_key(llm)
+    assert first is not None and _HEX32.match(first)
+    assert first == again
+    assert first != other
+
+
+async def test_responses_auto_sends_key_on_native_openai():
+    assert _HEX32.match(await _responses_key(_responses_llm("auto")) or "")
+
+
+async def test_responses_without_trace_hashes_the_input():
+    """Responses carries the conversation under `input`, not `messages`."""
+    llm = _responses_llm("openai_prompt_cache_key")
+    sent = await _responses_key(llm)
+    assert sent == cache_affinity_id(llm._client.responses.create.call_args.kwargs["input"])
+
+
+@pytest.mark.parametrize("mode", [None, "none", "auto"])
+async def test_responses_sends_no_key_to_an_unknown_host_by_default(mode):
+    llm = _responses_llm(mode, base_url="https://codex-router.internal.example/v1")
+    assert await _responses_key(llm) is None
+
+
+async def test_responses_operator_extra_body_key_wins():
+    llm = _responses_llm("openai_prompt_cache_key", extra_body={"prompt_cache_key": "static"})
+    assert await _responses_key(llm) is None
+    assert llm._client.responses.create.call_args.kwargs["extra_body"]["prompt_cache_key"] == "static"
+
+
+def test_chatgpt_branch_forwards_cache_affinity():
+    from hindsight_api.engine.providers import chatgpt_llm
+
+    with patch.object(chatgpt_llm.ChatGPTAuth, "shared"):
+        llm = create_llm_provider(
+            provider="chatgpt",
+            api_key="",
+            base_url="",
+            model="gpt-6-luna",
+            reasoning_effort=None,
+            cache_affinity="auto",
+        )
+    assert llm._cache_affinity is CacheAffinityMode.OPENAI_PROMPT_CACHE_KEY

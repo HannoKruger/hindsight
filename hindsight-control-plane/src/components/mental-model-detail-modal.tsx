@@ -4,6 +4,7 @@ import { useState, useEffect, useMemo } from "react";
 import { useTranslations } from "next-intl";
 import { client, MentalModel, MentalModelDryRunRefreshResult } from "@/lib/api";
 import { useBank } from "@/lib/bank-context";
+import { useRefreshAttempts } from "@/lib/use-refresh-attempts";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
@@ -16,21 +17,35 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   Zap,
-  FileText,
-  History as HistoryIcon,
-  Settings,
   FlaskConical,
   ChevronLeft,
   ChevronRight,
   MoreVertical,
   Eraser,
   Pencil,
+  Download,
   RefreshCw,
+  RotateCcw,
   Trash2,
+  AlertTriangle,
+  AlignLeft,
+  FileJson,
+  IdCard,
 } from "lucide-react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "sonner";
 import { CompactMarkdown } from "./compact-markdown";
+import { downloadMarkdown, mentalModelDownload, printPage } from "@/lib/page-download";
 import { StalenessBadge } from "./staleness-badge";
 import { CronSchedulePreview } from "./cron-schedule-preview";
 import { NextRefresh } from "./next-refresh";
@@ -39,12 +54,14 @@ import {
   MentalModelDryRunDialog,
   TraceSummary,
 } from "./mental-model-diagnostics-view";
-import type { MentalModelRefreshTrace } from "@/lib/api";
+import type { MentalModelRefreshTrace, RefreshFailureReason } from "@/lib/api";
 import { MemoryDetailModal } from "./memory-detail-modal";
 import { DirectiveDetailModal } from "./directive-detail-modal";
 import { formatAbsoluteDateTime as formatDateTime, formatRelativeTime } from "@/lib/relative-time";
 import { useTheme } from "@/lib/theme-context";
 import { TagChip } from "@/components/ui/facet-chip";
+import { AttachmentStrip, type RetainedAttachment } from "@/components/ui/inline-attachment-text";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 const DIFF_PALETTE = {
   light: {
@@ -72,6 +89,8 @@ type BasedOnFact = {
   text: string;
   type?: string;
   context?: string | null;
+  /** Images behind this fact, resolved by the API on read (not stored with the model). */
+  attachments?: RetainedAttachment[];
 };
 
 type ReflectResponseSnapshot = {
@@ -82,11 +101,141 @@ type ReflectResponseSnapshot = {
   trace?: MentalModelRefreshTrace;
 } | null;
 
-type HistoryEntry = {
+export type HistoryEntry = {
   previous_content: string | null;
   previous_reflect_response?: ReflectResponseSnapshot;
   changed_at: string;
+  /** Failure records carry these; version snapshots do not. A refresh that
+   *  refused to write produced no version, so it is an event on the timeline
+   *  rather than a diff — and without it the model looked as though it had
+   *  simply never been refreshed (#2894). */
+  kind?: "refresh_failed";
+  failure_reason?: RefreshFailureReason;
+  error_message?: string;
 };
+
+const isFailureEntry = (e: HistoryEntry) => e.kind === "refresh_failed";
+
+/** How often the modal re-reads the bank's in-flight refreshes; a retry gap is 60s. */
+const MODAL_ATTEMPT_POLL_MS = 12000;
+
+/** Consecutive attempts that failed the same way, as one entry on the timeline. */
+export type FailureGroup = { entry: HistoryEntry; attempts: number; oldest: string };
+
+/** The failures in a model's history, as episodes.
+ *
+ * A failed refresh is retried by the worker and each attempt records its own
+ * row, so one broken retriever produces a run of identical entries. They are
+ * collapsed into a single event with an attempt count.
+ *
+ * Takes the WHOLE history, not just the failures: a successful refresh between
+ * two identical failures means the thing broke, recovered, and broke again —
+ * two episodes, not one. Filtering the versions out first would silently merge
+ * them and under-report how often the model has been failing. */
+export function groupFailures(history: HistoryEntry[]): FailureGroup[] {
+  const groups: FailureGroup[] = [];
+  let previousWasFailure = false;
+  for (const entry of history) {
+    if (!isFailureEntry(entry)) {
+      previousWasFailure = false;
+      continue;
+    }
+    const last = groups[groups.length - 1];
+    if (
+      previousWasFailure &&
+      last &&
+      last.entry.failure_reason === entry.failure_reason &&
+      last.entry.error_message === entry.error_message
+    ) {
+      last.attempts += 1;
+      last.oldest = entry.changed_at;
+    } else {
+      groups.push({ entry, attempts: 1, oldest: entry.changed_at });
+    }
+    previousWasFailure = true;
+  }
+  return groups;
+}
+
+/** The model's failed refreshes, newest first, as a timeline of events.
+
+ * Kept out of the History tab on purpose: that tab is a version browser, and a
+ * refusal to write produces no version — interleaving the two made the failures
+ * read as versions and buried the diffs under repetitions of one outage. */
+function RefreshErrorTimeline({
+  groups,
+  paused,
+}: {
+  groups: FailureGroup[];
+  /** True while the model's last refresh is a failed one, so nothing re-runs it by itself. */
+  paused: boolean;
+}) {
+  const t = useTranslations("mentalModelDetailModal");
+  const reasonLabels: Record<RefreshFailureReason, string> = {
+    retrieval_failed: t("failureReasonRetrievalFailed"),
+    no_answer: t("failureReasonNoAnswer"),
+    empty_candidate: t("failureReasonEmptyCandidate"),
+    structured_doc_unreadable: t("failureReasonDocUnreadable"),
+    delta_ops_failed: t("failureReasonDeltaOpsFailed"),
+    delta_ops_all_skipped: t("failureReasonDeltaOpsAllSkipped"),
+    delta_not_applied: t("failureReasonDeltaNotApplied"),
+    structured_output_failed: t("failureReasonStructuredOutput"),
+    candidate_rejected: t("failureReasonCandidateRejected"),
+    unexpected_error: t("failureReasonUnexpected"),
+  };
+
+  if (groups.length === 0) {
+    return <p className="text-sm text-muted-foreground italic">{t("noErrors")}</p>;
+  }
+
+  return (
+    <div className="space-y-1">
+      <p className="text-sm text-muted-foreground pb-2">{t("errorsIntro")}</p>
+      {/* The state, not just the log: after the retries a model stops being picked up
+          by its own trigger, and the tab that shows the failures is where someone
+          finds out why nothing has refreshed since (#4532). */}
+      {paused && (
+        <p className="text-sm font-medium text-red-700 dark:text-red-400 pb-2">
+          {t("errorsPausedNotice")}
+        </p>
+      )}
+      <ol className="relative border-l border-border ml-2">
+        {groups.map((g, i) => (
+          <li key={`${g.entry.changed_at}-${i}`} className="relative pl-6 pb-5 last:pb-0">
+            <span className="absolute -left-[5px] top-1.5 h-2.5 w-2.5 rounded-full bg-red-500 ring-4 ring-background" />
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <span className="text-sm font-semibold text-red-700 dark:text-red-400">
+                {g.entry.failure_reason
+                  ? reasonLabels[g.entry.failure_reason]
+                  : t("failureReasonUnknown")}
+              </span>
+              {g.attempts > 1 && (
+                <span className="text-xs text-muted-foreground">
+                  {t("failureAttempts", { count: g.attempts })}
+                </span>
+              )}
+              <span
+                className="text-xs text-muted-foreground"
+                title={
+                  g.attempts > 1
+                    ? `${formatDateTime(g.oldest)} — ${formatDateTime(g.entry.changed_at)}`
+                    : formatDateTime(g.entry.changed_at)
+                }
+              >
+                &middot; {formatRelativeTime(g.entry.changed_at)}
+              </span>
+            </div>
+            {g.entry.error_message && (
+              <pre className="mt-1.5 rounded-md border border-border bg-muted/40 p-2 text-xs font-mono whitespace-pre-wrap break-words text-muted-foreground">
+                {g.entry.error_message}
+              </pre>
+            )}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
 
 function getFactTypeDisplay(factType: string, t?: (key: string) => string) {
   if (factType === "directives") {
@@ -126,10 +275,12 @@ const FACT_TYPE_ORDER = ["observation", "experience", "world", "directives", "me
 
 function BasedOnList({
   based_on,
+  bankId,
   onViewMemory,
   onViewDirective,
 }: {
   based_on: Record<string, BasedOnFact[]> | undefined;
+  bankId?: string | null;
   onViewMemory?: (id: string) => void;
   onViewDirective?: (id: string) => void;
 }) {
@@ -177,14 +328,21 @@ function BasedOnList({
                     key={fact.id || i}
                     className="group flex items-start gap-3 px-3 py-2 hover:bg-muted/30"
                   >
-                    <p className="text-sm text-foreground leading-relaxed flex-1 min-w-0">
+                    <div className="text-sm text-foreground leading-relaxed flex-1 min-w-0">
                       {fact.text}
                       {fact.context && (
                         <span className="block text-xs text-muted-foreground italic mt-0.5">
                           {fact.context}
                         </span>
                       )}
-                    </p>
+                      {bankId && (
+                        <AttachmentStrip
+                          bankId={bankId}
+                          attachments={fact.attachments}
+                          className="mt-2"
+                        />
+                      )}
+                    </div>
                     {canView && (
                       <button
                         className="text-xs text-muted-foreground hover:text-foreground opacity-0 group-hover:opacity-100 transition-opacity shrink-0 mt-0.5"
@@ -561,6 +719,8 @@ function MentalModelHistoryView({
 }) {
   const t = useTranslations("mentalModelDetailModal");
   const [idx, setIdx] = useState(0);
+  // Failures are not versions — they have no before/after to diff — so they live
+  // on their own Errors tab rather than in this pager.
   const entry = history[idx];
   const afterContent = idx === 0 ? currentContent : (history[idx - 1].previous_content ?? "");
   const beforeBasedOn = entry.previous_reflect_response?.based_on;
@@ -673,16 +833,33 @@ export function MentalModelDetailModal({
 }: MentalModelDetailModalProps) {
   const t = useTranslations("mentalModelDetailModal");
   const { currentBank } = useBank();
+  // Same source the list uses: while the worker still has attempts left the model
+  // is not paused yet, and the two surfaces must not disagree about that (#4532).
+  const refreshAttempts = useRefreshAttempts(currentBank, MODAL_ATTEMPT_POLL_MS);
   const [mentalModel, setMentalModel] = useState<MentalModel | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"content" | "configuration" | "history">(initialTab);
   const [refreshing, setRefreshing] = useState(false);
+  const [confirmFullRefresh, setConfirmFullRefresh] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [viewMemoryId, setViewMemoryId] = useState<string | null>(null);
   const [viewDirectiveId, setViewDirectiveId] = useState<string | null>(null);
 
   const [history, setHistory] = useState<HistoryEntry[] | null>(null);
+  // Failures are events, not versions: they drive the Errors tab and its dot,
+  // and never appear in the version pager.
+  const failureEntries = useMemo(() => (history ?? []).filter(isFailureEntry), [history]);
+  const versionEntries = useMemo(
+    () => (history ?? []).filter((e) => !isFailureEntry(e)),
+    [history]
+  );
+  const failureGroups = useMemo(() => groupFailures(history ?? []), [history]);
+  // Paused is the end state, not the first failed attempt: while an attempt is
+  // still queued or running the worker has not given up on this model yet.
+  const refreshPaused = Boolean(
+    mentalModel?.last_refresh_failed_at && !refreshAttempts.has(mentalModel.id)
+  );
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [dryRunning, setDryRunning] = useState(false);
   const [dryRunResult, setDryRunResult] = useState<MentalModelDryRunRefreshResult | null>(null);
@@ -711,8 +888,12 @@ export function MentalModelDetailModal({
     load();
   }, [mentalModelId, currentBank, initialTab]);
 
+  // Loaded as soon as the model is, not only when the Errors or History tab is
+  // opened: the history is where a failed refresh is recorded, and the red dot on
+  // the Errors tab has to be right from the moment the modal opens (#2894). An
+  // earlier revision showed a banner on every tab instead; the dot replaced it.
   useEffect(() => {
-    if (activeTab !== "history" || !mentalModel || !currentBank || history !== null) return;
+    if (!mentalModel || !currentBank || history !== null) return;
 
     const loadHistory = async () => {
       setLoadingHistory(true);
@@ -728,7 +909,7 @@ export function MentalModelDetailModal({
     };
 
     loadHistory();
-  }, [activeTab, mentalModel, currentBank, history]);
+  }, [mentalModel, currentBank, history]);
 
   // A dry run changes nothing, so it is an action with a transient result rather
   // than a tab: run it, show the preview, throw it away.
@@ -758,13 +939,13 @@ export function MentalModelDetailModal({
     }
   };
 
-  const handleRefresh = async () => {
+  const handleRefresh = async (mode?: "full") => {
     if (!currentBank || !mentalModel) return;
     setRefreshing(true);
     const originalRefreshedAt = mentalModel.last_refreshed_at;
 
     try {
-      await client.refreshMentalModel(currentBank, mentalModel.id);
+      await client.refreshMentalModel(currentBank, mentalModel.id, mode ? { mode } : undefined);
 
       const pollInterval = 1000;
       const maxAttempts = 120;
@@ -828,11 +1009,21 @@ export function MentalModelDetailModal({
                   <RefreshCw className={`h-3.5 w-3.5 ${reloading ? "animate-spin" : ""}`} />
                 </Button>
               )}
-              {mentalModel?.trigger?.refresh_after_consolidation && (
-                <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-green-500/10 text-green-600 dark:text-green-400 text-xs font-medium">
-                  <Zap className="w-3 h-3" />
-                  {t("autoRefresh")}
+              {/* The auto-refresh promise is only true while refreshes work: a model
+                  whose last one failed is skipped by its trigger until one succeeds,
+                  so it says so here instead of showing a green badge (#4532). */}
+              {refreshPaused ? (
+                <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/10 text-red-600 dark:text-red-400 text-xs font-medium">
+                  <AlertTriangle className="w-3 h-3" />
+                  {t("refreshPaused")}
                 </span>
+              ) : (
+                mentalModel?.trigger?.refresh_after_consolidation && (
+                  <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-green-500/10 text-green-600 dark:text-green-400 text-xs font-medium">
+                    <Zap className="w-3 h-3" />
+                    {t("autoRefresh")}
+                  </span>
+                )
               )}
             </DialogTitle>
           </DialogHeader>
@@ -854,18 +1045,31 @@ export function MentalModelDetailModal({
               className="flex-1 flex flex-col overflow-hidden"
             >
               <div className="flex items-center justify-between gap-2">
-                <TabsList className="grid grid-cols-3 w-full max-w-md">
+                <TabsList className="grid grid-cols-4 w-full max-w-2xl">
                   <TabsTrigger value="content" className="flex items-center gap-1.5">
-                    <FileText className="w-3.5 h-3.5" />
+                    <AlignLeft className="w-3.5 h-3.5" />
                     {t("tabContent")}
                   </TabsTrigger>
                   <TabsTrigger value="configuration" className="flex items-center gap-1.5">
-                    <Settings className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.configuration className="w-3.5 h-3.5" />
                     {t("tabConfiguration")}
                   </TabsTrigger>
                   <TabsTrigger value="history" className="flex items-center gap-1.5">
-                    <HistoryIcon className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.history className="w-3.5 h-3.5" />
                     {t("tabHistory")}
+                  </TabsTrigger>
+                  <TabsTrigger value="errors" className="flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    {t("tabErrors")}
+                    {/* The whole signal that something is wrong: a full alert on
+                        every tab shouted at people reading a document that was
+                        never damaged. */}
+                    {failureEntries.length > 0 && (
+                      <span
+                        className="h-2 w-2 rounded-full bg-red-500"
+                        aria-label={t("errorsPresent")}
+                      />
+                    )}
                   </TabsTrigger>
                 </TabsList>
                 <DropdownMenu>
@@ -887,9 +1091,34 @@ export function MentalModelDetailModal({
                         {t("actionEdit")}
                       </DropdownMenuItem>
                     )}
-                    <DropdownMenuItem onClick={handleRefresh} disabled={refreshing}>
+                    <DropdownMenuItem onClick={() => handleRefresh()} disabled={refreshing}>
                       <RefreshCw className="h-4 w-4 mr-2" />
                       {t("actionRefreshManually")}
+                    </DropdownMenuItem>
+                    {/* Only a delta model has anything to gain: a full-mode one already
+                        rewrites from scratch on every refresh. */}
+                    {mentalModel.trigger?.mode === "delta" && (
+                      <DropdownMenuItem
+                        onClick={() => setConfirmFullRefresh(true)}
+                        disabled={refreshing}
+                      >
+                        <RotateCcw className="h-4 w-4 mr-2" />
+                        {t("actionFullRefresh")}
+                      </DropdownMenuItem>
+                    )}
+                    <DropdownMenuItem
+                      onClick={() => printPage(mentalModelDownload(mentalModel))}
+                      disabled={!mentalModel.content}
+                    >
+                      <Download className="h-4 w-4 mr-2" />
+                      {t("actionDownloadPdf")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onClick={() => downloadMarkdown(mentalModelDownload(mentalModel))}
+                      disabled={!mentalModel.content}
+                    >
+                      <Download className="h-4 w-4 mr-2" />
+                      {t("actionDownloadMarkdown")}
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={handleDryRun} disabled={dryRunning}>
                       <FlaskConical
@@ -917,6 +1146,22 @@ export function MentalModelDetailModal({
                     )}
                   </DropdownMenuContent>
                 </DropdownMenu>
+                <AlertDialog open={confirmFullRefresh} onOpenChange={setConfirmFullRefresh}>
+                  <AlertDialogContent>
+                    <AlertDialogHeader>
+                      <AlertDialogTitle>{t("fullRefreshDialogTitle")}</AlertDialogTitle>
+                      <AlertDialogDescription>
+                        {t("fullRefreshDialogDescription")}
+                      </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter>
+                      <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+                      <AlertDialogAction onClick={() => handleRefresh("full")}>
+                        {t("fullRefreshDialogConfirm")}
+                      </AlertDialogAction>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
               </div>
 
               <div className="flex-1 overflow-y-auto mt-4">
@@ -924,7 +1169,7 @@ export function MentalModelDetailModal({
                   <div className="rounded-lg border border-border bg-muted/30 overflow-hidden">
                     <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-border bg-muted/50 text-xs text-muted-foreground">
                       <div className="flex items-center gap-1.5">
-                        <FileText className="w-3.5 h-3.5" />
+                        <AlignLeft className="w-3.5 h-3.5" />
                         <span className="font-semibold uppercase tracking-wide">
                           {t("storedContent")}
                         </span>
@@ -967,6 +1212,7 @@ export function MentalModelDetailModal({
                     {mentalModel.reflect_response ? (
                       <BasedOnList
                         based_on={basedOn}
+                        bankId={currentBank}
                         onViewMemory={(id) => setViewMemoryId(id)}
                         onViewDirective={(id) => setViewDirectiveId(id)}
                       />
@@ -980,14 +1226,26 @@ export function MentalModelDetailModal({
                   <ConfigurationTab mentalModel={mentalModel} />
                 </TabsContent>
 
+                <TabsContent value="errors" className="mt-0">
+                  {/* Until the history is in, "no failed refreshes" would be a claim
+                      the UI cannot yet make. */}
+                  {loadingHistory ? (
+                    <div className="flex items-center justify-center py-12">
+                      <Spinner size="md" variant="jump" />
+                    </div>
+                  ) : (
+                    <RefreshErrorTimeline groups={failureGroups} paused={refreshPaused} />
+                  )}
+                </TabsContent>
+
                 <TabsContent value="history" className="mt-0">
                   {loadingHistory ? (
                     <div className="flex items-center justify-center py-12">
                       <Spinner size="md" variant="jump" />
                     </div>
-                  ) : history && history.length > 0 ? (
+                  ) : versionEntries.length > 0 ? (
                     <MentalModelHistoryView
-                      history={history}
+                      history={versionEntries}
                       currentContent={mentalModel.content}
                       currentBasedOn={basedOn}
                       currentTrace={
@@ -997,7 +1255,11 @@ export function MentalModelDetailModal({
                       onViewDirective={(id) => setViewDirectiveId(id)}
                     />
                   ) : (
-                    <p className="text-sm text-muted-foreground italic">{t("noHistory")}</p>
+                    <p className="text-sm text-muted-foreground italic">
+                      {/* A model that has only ever failed has no versions, and "no history"
+                          read as "nothing ever happened" — point at the tab that has it. */}
+                      {failureGroups.length > 0 ? t("noHistoryOnlyFailures") : t("noHistory")}
+                    </p>
                   )}
                 </TabsContent>
               </div>
@@ -1092,7 +1354,7 @@ function ConfigurationTab({ mentalModel }: { mentalModel: MentalModel }) {
   const excludeIds = trigger.exclude_mental_model_ids ?? [];
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-      <InfoCard title={t("identityTitle")} icon={<FileText className="w-3.5 h-3.5" />}>
+      <InfoCard title={t("identityTitle")} icon={<IdCard className="w-3.5 h-3.5" />}>
         <Metadata
           label={t("labelId")}
           value={
@@ -1149,6 +1411,20 @@ function ConfigurationTab({ mentalModel }: { mentalModel: MentalModel }) {
           label={t("labelNextRefresh")}
           value={<NextRefresh trigger={mentalModel.trigger} />}
         />
+        {(mentalModel.last_full_refreshed_at || mentalModel.trigger?.full_refresh_cron) && (
+          <Metadata
+            label={t("labelLastFullRefresh")}
+            value={
+              mentalModel.last_full_refreshed_at ? (
+                <span title={formatDateTime(mentalModel.last_full_refreshed_at)}>
+                  {formatRelativeTime(mentalModel.last_full_refreshed_at)}
+                </span>
+              ) : (
+                <span className="text-muted-foreground italic text-sm">{t("valueNever")}</span>
+              )
+            }
+          />
+        )}
         <Metadata label={t("labelMaxTokens")} value={mentalModel.max_tokens.toLocaleString()} />
       </InfoCard>
 
@@ -1193,6 +1469,36 @@ function ConfigurationTab({ mentalModel }: { mentalModel: MentalModel }) {
           }
         />
         {trigger.refresh_cron && <CronSchedulePreview cron={trigger.refresh_cron} />}
+        {trigger.mode === "delta" && (
+          <Metadata
+            label={t("labelFullRefreshCron")}
+            value={
+              trigger.full_refresh_cron ? (
+                <Pill
+                  label={trigger.full_refresh_cron}
+                  color="bg-blue-500/10 text-blue-600 dark:text-blue-400"
+                />
+              ) : (
+                <Pill label={t("pillDisabled")} />
+              )
+            }
+          />
+        )}
+        {trigger.mode === "delta" && trigger.full_refresh_cron && (
+          <CronSchedulePreview cron={trigger.full_refresh_cron} />
+        )}
+        <Metadata
+          label={t("labelMinRefreshInterval")}
+          value={
+            trigger.min_refresh_interval_seconds != null
+              ? `${trigger.min_refresh_interval_seconds.toLocaleString()}${t("secondsSuffix")}`
+              : t("minRefreshIntervalDefault")
+          }
+        />
+        <Metadata
+          label={t("labelKeepTrace")}
+          value={trigger.keep_trace ? t("valueYes") : t("valueNo")}
+        />
         <Metadata
           label={t("labelFactTypes")}
           value={
@@ -1231,7 +1537,10 @@ function ConfigurationTab({ mentalModel }: { mentalModel: MentalModel }) {
         )}
       </InfoCard>
 
-      <InfoCard title={t("recallParamsTitle")} icon={<Settings className="w-3.5 h-3.5" />}>
+      <InfoCard
+        title={t("reflectParamsTitle")}
+        icon={<FEATURE_ICONS.reflect className="w-3.5 h-3.5" />}
+      >
         <Metadata
           label={t("labelIncludeChunks")}
           value={
@@ -1262,11 +1571,36 @@ function ConfigurationTab({ mentalModel }: { mentalModel: MentalModel }) {
           label={t("labelTagsMatch")}
           value={trigger.tags_match ? <Pill label={trigger.tags_match} /> : t("tagsMatchDefault")}
         />
+        <Metadata
+          label={t("labelBudget")}
+          value={trigger.budget ? <Pill label={trigger.budget} /> : t("budgetDefault")}
+        />
+        <Metadata
+          label={t("labelObservationsMaxTokens")}
+          value={
+            trigger.reflect_search_observations_max_tokens != null
+              ? trigger.reflect_search_observations_max_tokens.toLocaleString()
+              : t("observationsMaxTokensDefault")
+          }
+        />
+        <Metadata
+          label={t("labelObservationEntities")}
+          value={
+            trigger.reflect_search_observations_include_entities == null
+              ? t("observationEntitiesDefault")
+              : trigger.reflect_search_observations_include_entities
+                ? t("valueYes")
+                : t("valueNo")
+          }
+        />
       </InfoCard>
 
       {tagGroups.length > 0 && (
         <div className="md:col-span-2">
-          <InfoCard title={t("tagGroupsTitle")} icon={<Settings className="w-3.5 h-3.5" />}>
+          <InfoCard
+            title={t("tagGroupsTitle")}
+            icon={<FEATURE_ICONS.tags className="w-3.5 h-3.5" />}
+          >
             <pre className="text-xs font-mono bg-muted/40 rounded p-3 overflow-x-auto border border-border/60">
               {JSON.stringify(tagGroups, null, 2)}
             </pre>
@@ -1276,7 +1610,7 @@ function ConfigurationTab({ mentalModel }: { mentalModel: MentalModel }) {
 
       {trigger.response_schema && (
         <div className="md:col-span-2">
-          <InfoCard title={t("responseSchemaTitle")} icon={<Settings className="w-3.5 h-3.5" />}>
+          <InfoCard title={t("responseSchemaTitle")} icon={<FileJson className="w-3.5 h-3.5" />}>
             <pre className="text-xs font-mono bg-muted/40 rounded p-3 overflow-x-auto border border-border/60">
               {JSON.stringify(trigger.response_schema, null, 2)}
             </pre>

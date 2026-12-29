@@ -41,33 +41,28 @@ ANSWERED_OR_SLOW = {
 }
 
 
-async def _call(error: Exception, method: str) -> None:
+async def _call(error: Exception) -> None:
     llm = OpenAICompatibleLLM(provider="openai", model="qwen", api_key="test", base_url="https://example.com/v1")
     create = AsyncMock(side_effect=error)
     llm._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    arguments = {"messages": [{"role": "user", "content": "x"}], "scope": "consolidation", "max_retries": 2}
-    if method == "call_with_tools":
-        arguments["tools"] = [{"type": "function", "function": {"name": "done", "parameters": {"type": "object"}}}]
     with patch("hindsight_api.engine.providers.openai_compatible_llm.asyncio.sleep", new_callable=AsyncMock):
         try:
-            await getattr(llm, method)(**arguments)
+            await llm.call(messages=[{"role": "user", "content": "x"}], scope="consolidation", max_retries=2)
         finally:
             assert create.await_count == 3
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["call", "call_with_tools"])
 @pytest.mark.parametrize("error", UNREACHABLE.values(), ids=UNREACHABLE.keys())
-async def test_unreachable_host_defers_after_the_retries(error, method):
+async def test_unreachable_host_defers_after_the_retries(error):
     before = datetime.now(UTC)
     with pytest.raises(ProviderRateLimitResetError, match="Provider unreachable") as raised:
-        await _call(error, method)
+        await _call(error)
     assert timedelta(0) <= raised.value.retry_at - before - UNREACHABLE_RETRY_DELAY < timedelta(seconds=30)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["call", "call_with_tools"])
 @pytest.mark.parametrize("error", ANSWERED_OR_SLOW.values(), ids=ANSWERED_OR_SLOW.keys())
-async def test_errors_the_request_may_have_caused_still_fail(error, method):
+async def test_errors_the_request_may_have_caused_still_fail(error):
     with pytest.raises(type(error)):
-        await _call(error, method)
+        await _call(error)

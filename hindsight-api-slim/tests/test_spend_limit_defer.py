@@ -15,9 +15,8 @@ import pytest
 from openai import APIStatusError
 
 from hindsight_api.engine.llm_interface import ProviderRateLimitResetError, is_spend_limit_error
-from hindsight_api.engine.memory_engine import _is_non_retryable_task_error
 from hindsight_api.engine.providers.openai_compatible_llm import OpenAICompatibleLLM
-from hindsight_api.worker.exceptions import DeferOperation, RetryTaskAt
+from hindsight_api.worker.exceptions import DeferOperation
 
 LITELLM_BUDGET_BODY = {
     "error": {
@@ -36,11 +35,6 @@ DEEPINFRA_LIMIT_BODY = {
         "code": "402",
     }
 }
-EMBEDDING_TOO_LONG_MESSAGE = (
-    "Failed to generate batch embeddings: Error code: 400 - {'error': {'message': "
-    "'litellm.ContextWindowExceededError: litellm.BadRequestError: ContextWindowExceededError: "
-    "OpenAIException - Invalid input[0]: maximum input length is 8192 tokens.'}}"
-)
 
 
 def _status_error(status_code: int, body: dict) -> APIStatusError:
@@ -130,27 +124,5 @@ async def test_worker_defers_a_task_that_hit_a_spend_limit(memory):
     with patch.object(memory, "_handle_refresh_mental_model", side_effect=spent):
         with pytest.raises(DeferOperation):
             await memory.execute_task(task_dict)
-
-    await pool.execute("DELETE FROM banks WHERE bank_id = $1", task_dict["bank_id"])
-
-
-@pytest.mark.asyncio
-async def test_worker_does_not_retry_an_input_that_is_too_long(memory):
-    pool = await memory._get_pool()
-    task_dict = await _pending_refresh(pool)
-    too_long = Exception(EMBEDDING_TOO_LONG_MESSAGE)
-
-    assert _is_non_retryable_task_error(too_long)
-    with patch.object(memory, "_handle_refresh_mental_model", side_effect=too_long):
-        try:
-            await memory.execute_task(task_dict)
-        except RetryTaskAt:
-            pytest.fail("an input that is too long was scheduled for retry")
-        except Exception:
-            pass
-    status = await pool.fetchval(
-        "SELECT status FROM async_operations WHERE operation_id = $1", uuid.UUID(task_dict["operation_id"])
-    )
-    assert status == "failed"
 
     await pool.execute("DELETE FROM banks WHERE bank_id = $1", task_dict["bank_id"])

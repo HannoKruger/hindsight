@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { localizeApiErrorPayload } from "@/lib/i18n/api-errors";
-import { DATAPLANE_URL, dataplaneBankUrl, getDataplaneHeaders } from "@/lib/hindsight-client";
+import {
+  dataplaneBankUrl,
+  dataplaneFileDownloadUrl,
+  getDataplaneHeaders,
+} from "@/lib/hindsight-client";
 
 // The dataplane export is asynchronous (a large whole-bank export can pin the API,
 // so the synchronous endpoint was removed). We hide that from the browser: submit
@@ -35,9 +39,19 @@ export async function GET(request: NextRequest) {
     if (searchParams.get("include_observations") === "true") {
       qs.set("include_observations", "true");
     }
+    if (searchParams.get("include_knowledge_base") === "true") {
+      qs.set("include_knowledge_base", "true");
+    }
 
     // 1. Submit the async export operation.
-    const submitSuffix = `/document-transfer/export${qs.toString() ? `?${qs.toString()}` : ""}`;
+    // The unified transfer endpoint. A document subset carries no bank-level
+    // sections, so include_bank_config is left at its default only for a
+    // whole-bank export.
+    if (searchParams.getAll("document_id").length > 0) {
+      qs.set("include_bank_config", "false");
+      qs.set("include_history", "false");
+    }
+    const submitSuffix = `/transfer/export${qs.toString() ? `?${qs.toString()}` : ""}`;
     const submitResponse = await fetch(dataplaneBankUrl(bankId, submitSuffix), {
       method: "POST",
       headers: getDataplaneHeaders(),
@@ -52,7 +66,7 @@ export async function GET(request: NextRequest) {
 
     // 2. Poll the operation until it completes.
     const deadline = Date.now() + EXPORT_TIMEOUT_MS;
-    let downloadUrl: string | undefined;
+    let downloadUrl: string | null = null;
     for (;;) {
       const statusResponse = await fetch(dataplaneBankUrl(bankId, `/operations/${operationId}`), {
         headers: getDataplaneHeaders(),
@@ -65,7 +79,7 @@ export async function GET(request: NextRequest) {
       }
       const status = await statusResponse.json();
       if (status.status === "completed") {
-        downloadUrl = status.result_metadata?.download_url;
+        downloadUrl = dataplaneFileDownloadUrl(status.result_metadata?.storage_key ?? "");
         break;
       }
       if (status.status === "failed" || status.status === "cancelled") {
@@ -100,7 +114,7 @@ export async function GET(request: NextRequest) {
     }
 
     // 3. Download the finished archive and stream it back to the browser.
-    const response = await fetch(`${DATAPLANE_URL}${downloadUrl}`, {
+    const response = await fetch(downloadUrl, {
       headers: getDataplaneHeaders(),
     });
     if (!response.ok) {
@@ -108,14 +122,15 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(error, { status: response.status });
     }
 
-    const body = await response.arrayBuffer();
-    return new NextResponse(body, {
+    // Same shape as the dataplane's header: an ASCII stand-in plus the exact name (RFC 5987).
+    const name = `${bankId}-documents.zip`;
+    return new NextResponse(response.body, {
       status: 200,
       headers: {
         "Content-Type": "application/zip",
         "Content-Disposition":
           response.headers.get("content-disposition") ||
-          `attachment; filename="${bankId}-documents.zip"`,
+          `attachment; filename="${name.replace(/[^A-Za-z0-9._-]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`,
       },
     });
   } catch (error) {
@@ -132,7 +147,7 @@ export async function GET(request: NextRequest) {
 
 /**
  * Import a transfer ZIP archive into a bank.
- * Proxies the multipart upload to POST /v1/default/banks/{bank_id}/document-transfer.
+ * Proxies the multipart upload to POST /v1/default/banks/{bank_id}/transfer/import (mode=merge).
  */
 export async function POST(request: NextRequest) {
   try {
@@ -165,7 +180,9 @@ export async function POST(request: NextRequest) {
     const filename = file instanceof File ? file.name : "transfer.zip";
     outForm.append("file", file, filename);
 
-    const suffix = `/document-transfer?on_conflict=${encodeURIComponent(onConflict)}`;
+    // mode=merge is what this dialog has always done: fold the archive's
+    // documents into the bank the user is looking at.
+    const suffix = `/transfer/import?mode=merge&document_conflict=${encodeURIComponent(onConflict)}`;
     const response = await fetch(dataplaneBankUrl(bankId, suffix), {
       method: "POST",
       headers: getDataplaneHeaders(),

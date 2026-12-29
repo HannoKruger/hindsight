@@ -2,8 +2,9 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { useTranslations } from "next-intl";
+import { resolveDateRangePreset } from "@/lib/date-range-preset";
 import { useBank } from "@/lib/bank-context";
-import { client, AuditLogEntry, AuditStatsBucket } from "@/lib/api";
+import { client, AuditLogEntry, AuditLogSummary, AuditStatsBucket } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -29,26 +30,73 @@ import { LineChart, Line, XAxis, Tooltip, ResponsiveContainer } from "recharts";
 
 type TranslateFn = (key: string) => string;
 
+// Every action the server writes to the audit log: HTTP routes (`@audited(...)` in
+// api/http.py), worker task types (MemoryEngine's task dispatch, transport "system")
+// and memory_defense. MCP calls are logged under their tool name and are not listed.
 function getActionOptions(t: TranslateFn) {
   return [
     { value: "all", label: t("actionAll") },
     { value: "retain", label: t("actionRetain") },
+    { value: "batch_retain", label: t("actionBatchRetain") },
+    { value: "file_retain", label: t("actionFileRetain") },
+    { value: "file_convert_retain", label: t("actionFileConvertRetain") },
     { value: "recall", label: t("actionRecall") },
     { value: "reflect", label: t("actionReflect") },
+    { value: "update_memory", label: t("actionUpdateMemory") },
+    { value: "invalidate_memories", label: t("actionInvalidateMemories") },
+    { value: "clear_memories", label: t("actionClearMemories") },
+    { value: "update_document", label: t("actionUpdateDocument") },
+    { value: "delete_document", label: t("actionDeleteDocument") },
+    { value: "delete_documents", label: t("actionDeleteDocuments") },
+    { value: "reprocess_document", label: t("actionReprocessDocument") },
+    { value: "import_documents", label: t("actionImportDocuments") },
+    { value: "export_documents", label: t("actionExportDocuments") },
+    { value: "consolidation", label: t("actionConsolidation") },
+    { value: "recover_consolidation", label: t("actionRecoverConsolidation") },
+    { value: "clear_observations", label: t("actionClearObservations") },
+    { value: "clear_memory_observations", label: t("actionClearMemoryObservations") },
+    { value: "create_mental_model", label: t("actionCreateMentalModel") },
+    { value: "update_mental_model", label: t("actionUpdateMentalModel") },
+    { value: "refresh_mental_model", label: t("actionRefreshMentalModel") },
+    { value: "dry_run_refresh_mental_model", label: t("actionDryRunRefreshMentalModel") },
+    { value: "clear_mental_model", label: t("actionClearMentalModel") },
+    { value: "delete_mental_model", label: t("actionDeleteMentalModel") },
+    { value: "create_directive", label: t("actionCreateDirective") },
+    { value: "update_directive", label: t("actionUpdateDirective") },
+    { value: "delete_directive", label: t("actionDeleteDirective") },
     { value: "create_bank", label: t("actionCreateBank") },
     { value: "update_bank", label: t("actionUpdateBank") },
     { value: "delete_bank", label: t("actionDeleteBank") },
-    { value: "clear_memories", label: t("actionClearMemories") },
-    { value: "consolidation", label: t("actionConsolidation") },
-    { value: "batch_retain", label: t("actionBatchRetain") },
-    { value: "create_mental_model", label: t("actionCreateMentalModel") },
-    { value: "refresh_mental_model", label: t("actionRefreshMentalModel") },
-    { value: "delete_mental_model", label: t("actionDeleteMentalModel") },
-    { value: "create_directive", label: t("actionCreateDirective") },
-    { value: "delete_directive", label: t("actionDeleteDirective") },
-    { value: "file_convert_retain", label: t("actionFileConvertRetain") },
+    { value: "update_bank_config", label: t("actionUpdateBankConfig") },
+    { value: "reset_bank_config", label: t("actionResetBankConfig") },
+    { value: "clone_bank", label: t("actionCloneBank") },
+    { value: "export_bank", label: t("actionExportBank") },
+    { value: "import_bank", label: t("actionImportBank") },
+    { value: "import_bank_template", label: t("actionImportBankTemplate") },
+    { value: "import_bank_transfer", label: t("actionImportBankTransfer") },
+    { value: "create_bank_alias", label: t("actionCreateBankAlias") },
+    { value: "set_bank_alias_primary", label: t("actionSetBankAliasPrimary") },
+    { value: "delete_bank_alias", label: t("actionDeleteBankAlias") },
+    { value: "create_webhook", label: t("actionCreateWebhook") },
+    { value: "update_webhook", label: t("actionUpdateWebhook") },
+    { value: "delete_webhook", label: t("actionDeleteWebhook") },
     { value: "webhook_delivery", label: t("actionWebhookDelivery") },
+    { value: "cancel_operation", label: t("actionCancelOperation") },
+    { value: "retry_operation", label: t("actionRetryOperation") },
+    { value: "delete_operation", label: t("actionDeleteOperation") },
+    { value: "graph_maintenance", label: t("actionGraphMaintenance") },
+    { value: "vector_index_maintenance", label: t("actionVectorIndexMaintenance") },
     { value: "memory_defense", label: t("actionMemoryDefense") },
+    { value: "sync_retain", label: t("actionSyncRetain") },
+    { value: "invalidate_memory", label: t("actionInvalidateMemory") },
+    { value: "create_page_folder", label: t("actionCreatePageFolder") },
+    { value: "create_page", label: t("actionCreatePage") },
+    { value: "update_page_node", label: t("actionUpdatePageNode") },
+    { value: "delete_page_node", label: t("actionDeletePageNode") },
+    { value: "create_knowledge_bank", label: t("actionCreateKnowledgeBank") },
+    { value: "delete_knowledge_bank", label: t("actionDeleteKnowledgeBank") },
+    { value: "ingest_knowledge_text", label: t("actionIngestKnowledgeText") },
+    { value: "delete_knowledge_document", label: t("actionDeleteKnowledgeDocument") },
   ];
 }
 
@@ -249,7 +297,7 @@ export function AuditLogsView() {
   const actionOptions = getActionOptions(t);
   const transportOptions = getTransportOptions(t);
   const { currentBank } = useBank();
-  const [logs, setLogs] = useState<AuditLogEntry[]>([]);
+  const [logs, setLogs] = useState<AuditLogSummary[]>([]);
   const [total, setTotal] = useState(0);
   const [actionFilter, setActionFilter] = useState<string | null>(null);
   const [transportFilter, setTransportFilter] = useState<string | null>(null);
@@ -259,17 +307,6 @@ export function AuditLogsView() {
   const [loading, setLoading] = useState(false);
   const [selectedLog, setSelectedLog] = useState<AuditLogEntry | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
-
-  const getDateRange = useCallback((range: string): { start_date?: string; end_date?: string } => {
-    if (range === "all") return {};
-    const now = new Date();
-    const start = new Date();
-    if (range === "1h") start.setHours(now.getHours() - 1);
-    else if (range === "1d") start.setDate(now.getDate() - 1);
-    else if (range === "7d") start.setDate(now.getDate() - 7);
-    else if (range === "30d") start.setDate(now.getDate() - 30);
-    return { start_date: start.toISOString() };
-  }, []);
 
   const loadLogs = useCallback(
     async (
@@ -282,7 +319,7 @@ export function AuditLogsView() {
 
       setLoading(true);
       try {
-        const dates = getDateRange(newDateRange);
+        const dates = resolveDateRangePreset(newDateRange);
         const data = await client.listAuditLogs(currentBank, {
           action: newActionFilter || undefined,
           transport: newTransportFilter || undefined,
@@ -299,7 +336,7 @@ export function AuditLogsView() {
         setLoading(false);
       }
     },
-    [currentBank, actionFilter, transportFilter, dateRange, offset, limit, getDateRange]
+    [currentBank, actionFilter, transportFilter, dateRange, offset, limit]
   );
 
   const handleActionFilterChange = (value: string) => {
@@ -327,9 +364,17 @@ export function AuditLogsView() {
     loadLogs(actionFilter, transportFilter, dateRange, newOffset);
   };
 
-  const handleLogClick = (log: AuditLogEntry) => {
-    setSelectedLog(log);
+  const handleLogClick = async (log: AuditLogSummary) => {
+    // The list carries no bodies: show the row now, then load its request/response.
+    setSelectedLog({ ...log, request: null, response: null });
     setDialogOpen(true);
+    if (!currentBank) return;
+    try {
+      const full = await client.getAuditLog(currentBank, log.id);
+      setSelectedLog((current) => (current?.id === full.id ? full : current));
+    } catch (error) {
+      console.error("Error loading audit log entry:", error);
+    }
   };
 
   useEffect(() => {

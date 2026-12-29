@@ -9,9 +9,11 @@ fallbacks. See https://docs.litellm.ai/docs/routing.
 """
 
 import json
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import litellm
 import pytest
 from pydantic import BaseModel
 
@@ -56,6 +58,22 @@ def two_step_config() -> dict[str, Any]:
     }
 
 
+def _usage(prompt_tokens: int, completion_tokens: int) -> SimpleNamespace:
+    """A real OpenAI-shaped usage block, not a MagicMock.
+
+    ``visible_token_usage`` derives visible output from ``total_tokens`` and
+    ``completion_tokens_details.reasoning_tokens``; on a MagicMock those come
+    back as auto-created mocks and the arithmetic raises.
+    """
+    return SimpleNamespace(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        prompt_tokens_details=None,
+        completion_tokens_details=None,
+    )
+
+
 @pytest.fixture
 def mock_router_response() -> MagicMock:
     response = MagicMock()
@@ -64,9 +82,8 @@ def mock_router_response() -> MagicMock:
     choice.message.tool_calls = None
     choice.finish_reason = "stop"
     response.choices = [choice]
-    response.usage.prompt_tokens = 12
-    response.usage.completion_tokens = 3
-    response._hidden_params = {"model": "openai/gpt-4o-mini"}
+    response.usage = _usage(12, 3)
+    response._hidden_params = {"litellm_model_name": "openai/gpt-4o-mini"}
     return response
 
 
@@ -195,12 +212,27 @@ def _make_router_provider(config: dict[str, Any], mock_router: Any) -> LiteLLMRo
         provider.reasoning_effort = "low"
         provider.timeout = 300.0
         provider._default_headers = {}
-        provider.structured_output_forced_tool = False
+        provider.structured_output_in_prompt = False
         provider.config = config
         provider._litellm = fake_litellm
         provider._router = mock_router
         provider._router_output_cap = None  # tests that exercise the cap override this directly
         return provider
+
+
+@pytest.mark.parametrize(
+    "hidden, expected",
+    [
+        ({"provider_response_model": "glm-5.3-flash", "litellm_model_name": "openai/glm-5.3-flash"}, "glm-5.3-flash"),
+        ({"litellm_model_name": "anthropic/qwen3.5-27b", "model_id": "abc"}, "anthropic/qwen3.5-27b"),
+        ({}, "default"),
+        (None, "default"),
+    ],
+)
+def test_completion_model_names_the_deployment_that_answered(two_step_config, hidden, expected):
+    # #6690: Router responses have no "model" hidden param, so every row used to say "default".
+    provider = _make_router_provider(two_step_config, MagicMock())
+    assert provider._resolve_completion_model(SimpleNamespace(_hidden_params=hidden)) == expected
 
 
 class TestRouterCall:
@@ -210,11 +242,13 @@ class TestRouterCall:
         mock_router.acompletion = AsyncMock(return_value=mock_router_response)
         provider = _make_router_provider(two_step_config, mock_router)
 
-        result = await provider.call(
-            messages=[{"role": "user", "content": "hi"}],
-            max_completion_tokens=50,
-            max_retries=0,
-        )
+        result = (
+            await provider.call(
+                messages=[{"role": "user", "content": "hi"}],
+                max_completion_tokens=50,
+                max_retries=0,
+            )
+        ).content
         assert result == "ok"
         # Hindsight always issues against model_name="default"; Router handles fallback,
         # load-balancing, and routing strategy from there.
@@ -232,42 +266,51 @@ class TestRouterCall:
         choice.message.tool_calls = None
         choice.finish_reason = "stop"
         response.choices = [choice]
-        response.usage.prompt_tokens = 5
-        response.usage.completion_tokens = 5
+        response.usage = _usage(5, 5)
         response._hidden_params = {"model": "openai/gpt-4o-mini"}
 
         mock_router = MagicMock()
         mock_router.acompletion = AsyncMock(return_value=response)
         provider = _make_router_provider(two_step_config, mock_router)
 
-        result = await provider.call(
-            messages=[{"role": "user", "content": "q"}],
-            response_format=MySchema,
-            max_retries=0,
-        )
+        result = (
+            await provider.call(
+                messages=[{"role": "user", "content": "q"}],
+                response_format=MySchema,
+                max_retries=0,
+            )
+        ).content
         assert isinstance(result, MySchema)
         assert result.answer == "42"
 
     @pytest.mark.asyncio
     async def test_retry_on_transient_then_success(self, two_step_config, mock_router_response):
         mock_router = MagicMock()
-        # First call raises a 503-style error, second call returns ok.
-        mock_router.acompletion = AsyncMock(side_effect=[Exception("503 Service Unavailable"), mock_router_response])
+        # First call raises a 503, second call returns ok. Retry follows the status
+        # LiteLLM maps onto the exception, not its message (#5009).
+        unavailable = litellm.ServiceUnavailableError(message="Service Unavailable", llm_provider="openai", model="m")
+        mock_router.acompletion = AsyncMock(side_effect=[unavailable, mock_router_response])
         provider = _make_router_provider(two_step_config, mock_router)
 
-        result = await provider.call(
-            messages=[{"role": "user", "content": "hi"}],
-            max_retries=2,
-            initial_backoff=0.0,
-            max_backoff=0.0,
-        )
+        result = (
+            await provider.call(
+                messages=[{"role": "user", "content": "hi"}],
+                max_retries=2,
+                initial_backoff=0.0,
+                max_backoff=0.0,
+            )
+        ).content
         assert result == "ok"
         assert mock_router.acompletion.await_count == 2
 
     @pytest.mark.asyncio
     async def test_auth_error_does_not_retry(self, two_step_config):
         mock_router = MagicMock()
-        mock_router.acompletion = AsyncMock(side_effect=Exception("401 Unauthorized: bad key"))
+        mock_router.acompletion = AsyncMock(
+            side_effect=litellm.AuthenticationError(
+                message="401 Unauthorized: bad key", llm_provider="openai", model="m"
+            )
+        )
         provider = _make_router_provider(two_step_config, mock_router)
 
         with pytest.raises(Exception, match="401"):
@@ -315,33 +358,3 @@ class TestRouterCall:
         )
         kwargs = mock_router.acompletion.await_args.kwargs
         assert kwargs["max_completion_tokens"] == 64000
-
-    @pytest.mark.asyncio
-    async def test_call_with_tools(self, two_step_config):
-        response = MagicMock()
-        choice = MagicMock()
-        choice.message.content = None
-        tool_call = MagicMock()
-        tool_call.id = "call_1"
-        tool_call.function.name = "lookup"
-        tool_call.function.arguments = '{"q": "x"}'
-        choice.message.tool_calls = [tool_call]
-        choice.finish_reason = "tool_calls"
-        response.choices = [choice]
-        response.usage.prompt_tokens = 5
-        response.usage.completion_tokens = 2
-        response._hidden_params = {"model": "openai/gpt-4o-mini"}
-
-        mock_router = MagicMock()
-        mock_router.acompletion = AsyncMock(return_value=response)
-        provider = _make_router_provider(two_step_config, mock_router)
-
-        result = await provider.call_with_tools(
-            messages=[{"role": "user", "content": "use tool"}],
-            tools=[{"type": "function", "function": {"name": "lookup", "parameters": {}}}],
-            max_retries=0,
-        )
-        assert result.content is None
-        assert len(result.tool_calls) == 1
-        assert result.tool_calls[0].name == "lookup"
-        assert result.tool_calls[0].arguments == {"q": "x"}

@@ -50,13 +50,7 @@ from typing import TYPE_CHECKING
 
 from ..models import RequestContext
 from .db.base import DatabaseConnection
-
-# Re-exported for callers and tests that import the link caps from here; the caps
-# themselves live with the link builders the relink pass mirrors — the temporal one
-# with the retain-time builders, the semantic one with the store's relink pass — so
-# there is a single definition of each and the two cannot drift.
-from .memories.pg.graph import MAX_SEMANTIC_LINKS_PER_UNIT  # noqa: F401
-from .retain.link_utils import MAX_TEMPORAL_LINKS_PER_UNIT  # noqa: F401
+from .db_utils import acquire_with_retry
 from .schema import fq_table
 
 if TYPE_CHECKING:
@@ -171,6 +165,11 @@ async def enqueue_entity_prune_candidates(
     Over-enqueueing costs nothing: the drain re-checks each candidate and keeps
     the ones still referenced.
 
+    This is also where the entities get their ``mention_count`` back: the
+    counter is incremented once per mention at retain time and would otherwise
+    never come down, so an entity's prominence would track how often its
+    documents were rewritten rather than how many facts mention it (#4291).
+
     Delegated to the memories store: a store that never wrote ``unit_entities``
     has no postings to lose and returns 0.
 
@@ -216,16 +215,17 @@ async def run_graph_maintenance_job(
     config = get_config()
 
     result = JobResult()
-    job_start = time.time()
+    job_start = time.perf_counter()
     deadline = time.monotonic() + _JOB_TIME_BUDGET_SECONDS
 
     # --- Pass 1: relink ---
     # The store owns the whole drain loop: it is a claim → top-up → commit over
     # its own link table, so how it batches and re-probes is its business — including
-    # the #3034 serialisation (the claim takes queue rows FOR UPDATE in (bank_id,
-    # unit_id) order against a concurrent re-enqueue), which lives in the store's
-    # claim (`ops.claim_graph_maintenance_batch`). A store with no links returns an
-    # empty dict and this is a no-op.
+    # the queue protocol that keeps a concurrent re-enqueue from being lost (#3034):
+    # a short claim stamps the rows, the relink deletes only rows still carrying its
+    # stamp, and a re-enqueue clears the stamp (#6417, see
+    # `ops.claim_graph_maintenance_batch`). A store with no links returns an empty
+    # dict and this is a no-op.
     relink = await store.relink_pass(
         backend=backend, fq_table=fq_table, bank_id=bank_id, config=config, deadline=deadline
     )
@@ -246,7 +246,7 @@ async def run_graph_maintenance_job(
     result.stale_cooccurrences_pruned = prune.stale_cooccurrences_pruned
     result.queues_drained = relink.queue_exhausted and prune.queue_exhausted
 
-    elapsed = time.time() - job_start
+    elapsed = time.perf_counter() - job_start
 
     # --- Hand-off: schedule a successor for any work this run leaves behind ---
     #
@@ -260,7 +260,6 @@ async def run_graph_maintenance_job(
     # after this body returns, so the row is still 'processing' now and the
     # widened predicate would otherwise dedup the hand-off against its own row and
     # silently do nothing.
-    from .memory_engine import acquire_with_retry
     from .task_backend import SyncTaskBackend
 
     if not result.queues_drained:

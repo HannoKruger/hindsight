@@ -10,23 +10,50 @@ structurally different places that live on different score scales, so a single
 number could not mean the same thing in both. The level maps to a tuned
 :class:`BoostWeights` pair:
 
-1. **Before the reranker cap** — :func:`boosted_rrf_score` uses ``BoostWeights.rrf``
-   as a weighted-RRF multiplier on the boosted arm's rank contribution, so its
+1. **Before the reranker cap** — :func:`boosted_rrf_score` promotes the boosted
+   arm in *rank space*: the arm's RRF contribution is recomputed as if the
+   candidate had placed ``rank / rank_divisor`` instead of ``rank``, so its
    candidates survive the global reranker candidate budget instead of being
    trimmed by raw RRF score. Rank-aware: a candidate ranked #1 in the boosted
    arm is protected more than one ranked #200.
 
-2. **After the reranker** — :func:`additive_strategy_boost` uses
-   ``BoostWeights.additive`` as a flat bump to the final ranking weight (which
-   sits in ~[0, 1] after cross-encoder + recency/temporal scoring), nudging the
-   boosted arm's candidates up the final ordering.
+2. **After a cross-encoder rerank** — :func:`additive_strategy_boost` adds a
+   bump that is the level's full ``additive`` at rank 1 and shrinks as the
+   candidate's rank in that arm gets worse. The temporal arm is the exception
+   and keeps the full ``additive`` at every rank (see
+   :data:`_FLAT_STAGE2_STRATEGIES`). A passthrough reranker skips this bump
+   (:func:`apply_post_rerank_boost`). The bump is still an absolute add, so it
+   does not fix cross-encoder score calibration and does not guarantee that a
+   strong direct match stays ahead.
 
 Both functions are no-ops when ``boosts`` is empty, preserving current behaviour.
+
+Why stage 1 boosts the rank and not the score
+---------------------------------------------
+The original implementation multiplied the arm's ``1/(k+rank)`` contribution by
+a weight ``w``. That is standard weighted RRF, but it interacts badly with the
+hard ``RERANKER_MAX_CANDIDATES`` cut that immediately follows it (issue #3956).
+
+RRF with ``k=60`` is deliberately flat: across the whole 300-candidate cap window
+the score only spans ``1/61 -> 1/360``, a factor of 5.9. Any ``w`` above that
+spread exceeds the entire dynamic range of the rank term, so the sort degenerates
+into a *lexicographic* one — boosted arm first, rank merely a tiebreaker. ``high``
+was ``w=7``, over the line, and on a bank whose merged pool is far larger than the
+cap the boosted arm then filled all 300 slots and no semantic-only candidate ever
+reached the cross-encoder (measured: recall@20 0.97 -> 0.40).
+
+The culprit is the ``k`` term. In score space the displacement reach is
+``r_max = w*(k+s) - k``, so at the head of the ranking the constant ``w*k``
+dominates and the boosted arm's ~360th hit outranks the other arm's *first*.
+Boosting the rank instead — ``1/(k + rank/w)`` — cancels ``k``: the boosted arm's
+rank ``r`` beats another arm's rank ``s`` iff ``r < w*s``. That comparison is one
+arm's contribution against another's. It is not a property of the fused list once
+several arms have been summed. Displacement no longer depends on the pool size.
 """
 
 from dataclasses import dataclass
 
-from .types import MergedCandidate
+from .types import MergedCandidate, ScoredResult
 
 
 @dataclass(frozen=True)
@@ -34,50 +61,75 @@ class BoostWeights:
     """Per-stage boost magnitudes for one priority level.
 
     The two fields live on different scales on purpose (see module docstring):
-    ``rrf`` multiplies an arm's ``1/(k+rank)`` RRF contribution; ``additive`` is
-    added directly to the post-rerank weight in ~[0, 1].
+    ``rank_divisor`` divides an arm's rank before the ``1/(k+rank)`` RRF
+    contribution is computed; ``additive`` is added directly to the post-rerank
+    weight in ~[0, 1].
     """
 
-    rrf: float
+    rank_divisor: float
     additive: float
 
 
-# Priority level -> per-stage boost magnitudes. Tuned against real recall traces
-# (LoCoMo bank, 336 merged candidates → 300-cap, local ms-marco cross-encoder):
+# Priority level -> per-stage boost magnitudes.
 #
-# Stage 1 (rrf, weighted-RRF multiplier on the arm's 1/(k+rank) contribution).
-# The observed 300-cap boundary RRF score was ~0.0055; a graph-only candidate
-# falls below it past graph-rank ~120. The multipliers map to that boundary:
-#   low=1.0   doubles the arm's vote — rescues at-risk candidates from the cut
-#             (graph-rank 150: 0.0048 → 0.0095) without reshuffling much.
-#   medium=3.0 promotes them into the middle of the pool (~rank 60).
-#   high=6.0   makes the boosted arm dominate the top of the candidate pool.
+# Stage 1 (rank_divisor, applied in rank space: the arm's contribution becomes
+# 1/(k + rank/divisor)). A boosted candidate at arm-rank r outranks an unboosted
+# candidate at arm-rank s exactly when r < divisor * s, independent of k, of the
+# cap, and of the merged pool size. Simulated against 1000-deep arms and the
+# default 300-cap: the share of the reranker budget left to unboosted-only
+# candidates, and how deep into the boosted arm the cut still reaches:
+#   (unboosted baseline: 150 slots each, boosted arm protected to rank 150)
+#   low=2.0    100 slots left to other arms; boosted arm protected to rank 200.
+#   medium=4.0  60 slots left;               protected to rank 240.
+#   high=8.0    33 slots left;               protected to rank 267.
+# Every level keeps the *head* of every other arm — the top-ranked semantic hit
+# is only ever displaced by boosted hits from the arm's own top `divisor` ranks —
+# which is the property the score-space form could not offer at `high`.
 #
-# Stage 2 (additive, flat bump to the post-rerank weight in [0, 1]). The local
-# cross-encoder is sharply bimodal: strong direct matches score 0.5–0.999, while
-# everything else — including graph hits the CE undervalues, which is exactly
-# what we boost — collapses near 0. So the additive lifts a ~0 candidate up the
-# weight scale. Levels are calibrated as relevance thresholds it can outrank:
-#   low=0.05  nudges above the near-0 tail; loses to any real CE match.
-#   medium=0.2 competes with weak/moderate matches.
-#   high=0.5  wins over most semantic matches (honouring "prioritise graph over
-#             semantic"); only a strong direct match (>0.5 normalized) still wins.
+# Stage 2 (additive ceiling for rank 1 of a boosted arm, then decay). The local
+# cross-encoder is sharply bimodal: strong direct matches score 0.5-0.999, while
+# everything else — including graph hits the CE undervalues — collapses near 0.
+# ``additive`` is what rank 1 receives. A worse rank gets
+# ``additive * rank_divisor / (rank_divisor + rank - 1)``, so ``high`` is half
+# by rank 9 (except for the temporal arm, which does not decay: see
+# ``_FLAT_STAGE2_STRATEGIES``). Reusing ``rank_divisor`` here is an initial
+# parameter choice: in stage 1 that number is a rank divisor
+# (``r < divisor * s``), and here it is only the decay scale. The two do not
+# have to stay equal; a later change can split them with an internal field and
+# no new user setting.
+#
+# This is still an absolute add. It does not fix cross-encoder calibration
+# (a clearly relevant match can score ~0.001), it does not cap how far the
+# final order can move, and summed nudges from two arms have no shared cap.
+# Rank 1 ceilings, as a description of the full amount and not a guarantee
+# about who finishes first:
+#   low=0.05  nudges above the near-0 tail.
+#   medium=0.2 competes with weak matches when the arm rank is near 1.
+#   high=0.5  can pass a moderate match from rank 1; a deep rank should not.
 #
 # The keys are the user-facing contract; config.py validates env input against
 # them (kept in sync by a guard test).
 BOOST_LEVELS: dict[str, BoostWeights] = {
-    "low": BoostWeights(rrf=1.0, additive=0.05),
-    "medium": BoostWeights(rrf=3.0, additive=0.2),
-    "high": BoostWeights(rrf=6.0, additive=0.5),
+    "low": BoostWeights(rank_divisor=2.0, additive=0.05),
+    "medium": BoostWeights(rank_divisor=4.0, additive=0.2),
+    "high": BoostWeights(rank_divisor=8.0, additive=0.5),
 }
+
+# Arms whose stage-2 bump does NOT decay with the candidate's rank in the arm.
+# The decay is right for ``graph`` (#4008), where rank tracks relevance. The
+# temporal arm is ranked by date proximity to the query window (#4494), not
+# relevance, so decaying by it handed the bump to the memories nearest the
+# window midpoint instead of the ones the cross-encoder ranked best (#4939).
+# Before #4653 every arm got this flat bump; temporal keeps it.
+_FLAT_STAGE2_STRATEGIES = frozenset({"temporal"})
 
 
 def boosted_rrf_score(candidate: MergedCandidate, boosts: dict[str, str], k: int = 60) -> float:
-    """Return ``candidate``'s RRF score plus a weighted-RRF boost delta.
+    """Return ``candidate``'s RRF score with boosted arms promoted in rank space.
 
-    For each boosted arm the candidate appeared in, adds ``level.rrf * 1/(k+rank)``
-    — i.e. scales that arm's RRF contribution by the level's multiplier. Staying
-    in RRF units keeps the boost comparable to the base score and rank-aware.
+    For each boosted arm the candidate appeared in, replaces that arm's
+    ``1/(k+rank)`` contribution with ``1/(k + rank/divisor)`` — expressed as a
+    delta so ``rrf_score`` stays authoritative and unboosted arms are untouched.
 
     Args:
         candidate: Merged candidate carrying ``rrf_score`` and ``source_ranks``.
@@ -94,24 +146,100 @@ def boosted_rrf_score(candidate: MergedCandidate, boosts: dict[str, str], k: int
     for strategy, level in boosts.items():
         rank = candidate.source_ranks.get(f"{strategy}_rank")
         if rank is not None:
-            delta += BOOST_LEVELS[level].rrf * (1.0 / (k + rank))
+            divisor = BOOST_LEVELS[level].rank_divisor
+            delta += 1.0 / (k + rank / divisor) - 1.0 / (k + rank)
     return candidate.rrf_score + delta
 
 
 def additive_strategy_boost(source_ranks: dict[str, int], boosts: dict[str, str]) -> float:
-    """Return the flat additive boost for a candidate given its source ranks.
+    """Return the post-rerank bump for a candidate given its source ranks.
 
-    Sums the ``additive`` magnitude of every boosted arm that surfaced the
-    candidate. Flat by design: the bump does not depend on the candidate's rank
-    within the arm, matching the post-rerank "additive boost" semantics.
+    Each boosted arm that surfaced the candidate contributes
+    ``additive * rank_divisor / (rank_divisor + rank - 1)``: rank 1 keeps the
+    level's full ``additive``, and deeper ranks decay toward zero. The arms in
+    :data:`_FLAT_STAGE2_STRATEGIES` (the temporal arm) contribute the full
+    ``additive`` at every rank. Arms the candidate did not appear in contribute
+    nothing. Matched arms are summed, so two rank-1 ``high`` hits add to ``1.0``
+    — there is no combined cap.
 
     Args:
         source_ranks: ``{"graph_rank": 3, "semantic_rank": 50, ...}`` from RRF.
         boosts: Map of strategy name -> priority level. Empty means no boost.
 
     Returns:
-        The additive boost (0.0 when no boosted arm surfaced this candidate).
+        The bump (0.0 when no boosted arm surfaced this candidate).
     """
     if not boosts:
         return 0.0
-    return sum(BOOST_LEVELS[level].additive for strategy, level in boosts.items() if f"{strategy}_rank" in source_ranks)
+    total = 0.0
+    for strategy, level in boosts.items():
+        rank = source_ranks.get(f"{strategy}_rank")
+        if rank is None:
+            continue
+        weights = BOOST_LEVELS[level]
+        if strategy in _FLAT_STAGE2_STRATEGIES:
+            total += weights.additive
+        else:
+            total += weights.additive * weights.rank_divisor / (weights.rank_divisor + rank - 1)
+    return total
+
+
+@dataclass(frozen=True)
+class TrimmedCandidates:
+    """Who survived the pre-rerank cap, and how many were dropped."""
+
+    kept: list[MergedCandidate]
+    dropped: int
+
+
+def trim_merged_candidates(
+    candidates: list[MergedCandidate],
+    max_candidates: int,
+    boosts: dict[str, str],
+) -> TrimmedCandidates:
+    """Keep the pre-rerank budget, promoting boosted arms in rank space.
+
+    When the pool does not exceed ``max_candidates`` the same list is returned
+    and nothing is sorted: the boost does not run and does not rewrite
+    ``rrf_score``. When it does exceed the cap, candidates are ordered by
+    :func:`boosted_rrf_score` and the tail is dropped. ``rrf_score`` itself is
+    left as fusion wrote it.
+    """
+    if len(candidates) <= max_candidates:
+        return TrimmedCandidates(kept=candidates, dropped=0)
+    candidates.sort(key=lambda mc: boosted_rrf_score(mc, boosts), reverse=True)
+    dropped = len(candidates) - max_candidates
+    return TrimmedCandidates(kept=candidates[:max_candidates], dropped=dropped)
+
+
+def stage2_passthrough(reranking: str, provider_name: str | None) -> bool:
+    """Whether stage 2 must not add to the post-rerank weight.
+
+    Explicit ``reranking="rrf"`` keeps fusion order. A cross-encoder whose
+    ``provider_name`` is ``"rrf"`` is the same path, including a failover chain
+    whose ``rrf`` member served this request. ``provider_name`` must be the one
+    captured on the rerank result, not a later read of the chain's shared cursor.
+    """
+    return reranking == "rrf" or provider_name == "rrf"
+
+
+def apply_post_rerank_boost(
+    scored_results: list[ScoredResult],
+    boosts: dict[str, str],
+    *,
+    passthrough: bool,
+) -> str | None:
+    """Add the stage-2 bump in place, unless this recall is a passthrough.
+
+    Does not sort. Returns the ``stage2=...`` token for the ``[4.7]`` log, or
+    ``None`` when ``boosts`` is empty so the caller skips that log. The token
+    says ``rank_decay`` whenever the bump ran, including when only the temporal
+    arm is boosted and nothing actually decays.
+    """
+    if not boosts:
+        return None
+    if passthrough:
+        return "stage2=skipped_passthrough"
+    for sr in scored_results:
+        sr.weight += additive_strategy_boost(sr.candidate.source_ranks, boosts)
+    return "stage2=rank_decay"

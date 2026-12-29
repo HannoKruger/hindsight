@@ -1,18 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
+// The git LAYOUT probe is the seam, not `child_process`: resolution reads the repository layout
+// off disk (see git-layout.ts), so these unit tests state what the layout says and assert the bank
+// id derived from it. Real repositories are covered by bank-bare-hub / bank-missing-dir.
+vi.mock("./git-layout", () => ({ probeGitLayout: vi.fn() }));
 
-import { execFileSync } from "node:child_process";
-import { deriveBankId } from "./bank";
+import { bankProjectName, deriveBankId, isOptedIn, isWithin, pathSection } from "./bank";
+import { probeGitLayout } from "./git-layout";
 
-const mockExec = vi.mocked(execFileSync);
-const NOT_A_REPO = () => {
-  throw new Error("fatal: not a git repository");
-};
+const mockProbe = vi.mocked(probeGitLayout);
+const inRepo = (commonDir: string, bare = false) =>
+  ({ status: "resolved", commonDir, bare }) as const;
 
 describe("deriveBankId", () => {
   beforeEach(() => {
-    mockExec.mockImplementation(NOT_A_REPO); // default: not in a git repo
+    mockProbe.mockReturnValue({ status: "absent" }); // default: not in a git repo
   });
   afterEach(() => {
     vi.clearAllMocks();
@@ -25,21 +27,31 @@ describe("deriveBankId", () => {
   });
 
   it("resolves the MAIN worktree root inside git (worktrees share one bank)", () => {
-    mockExec.mockReturnValue("/home/me/dev/myrepo/.git\n");
+    mockProbe.mockReturnValue(inRepo("/home/me/dev/myrepo/.git"));
     expect(deriveBankId({}, "/home/me/dev/myrepo-feature-wt")).toBe("coding-agent::myrepo");
   });
 
   it("uses the bare-repo directory name when common-dir is not .git", () => {
-    mockExec.mockReturnValue("/srv/git/myrepo.git\n");
+    mockProbe.mockReturnValue(inRepo("/srv/git/myrepo.git", true));
     expect(deriveBankId({}, "/srv/git/myrepo.git")).toBe("coding-agent::myrepo.git");
   });
 
+  it("uses the hub name for a hidden bare repository shared by worktrees", () => {
+    mockProbe.mockReturnValue(inRepo("/home/me/myrepo/.bare", true));
+    expect(deriveBankId({}, "/home/me/myrepo/main")).toBe("coding-agent::myrepo");
+  });
+
+  it("keeps a hidden non-bare common directory unchanged", () => {
+    mockProbe.mockReturnValue(inRepo("/home/me/project/.git-bare", false));
+    expect(deriveBankId({}, "/home/me/project")).toBe("coding-agent::.git-bare");
+  });
+
   it("resolveWorktrees=false skips git and uses the directory basename", () => {
-    mockExec.mockReturnValue("/home/me/dev/myrepo/.git\n");
+    mockProbe.mockReturnValue(inRepo("/home/me/dev/myrepo/.git"));
     expect(deriveBankId({ resolveWorktrees: false }, "/home/me/dev/myrepo-wt")).toBe(
       "coding-agent::myrepo-wt"
     );
-    expect(mockExec).not.toHaveBeenCalled();
+    expect(mockProbe).not.toHaveBeenCalled();
   });
 
   it("the default bank is harness-neutral — same id regardless of the harness arg", () => {
@@ -75,7 +87,7 @@ describe("deriveBankId", () => {
     });
 
     it("{project} is the plain directory basename even inside git", () => {
-      mockExec.mockReturnValue("/home/me/dev/myrepo/.git\n");
+      mockProbe.mockReturnValue(inRepo("/home/me/dev/myrepo/.git"));
       expect(deriveBankId({ bankIdTemplate: "{project}" }, "/home/me/dev/myrepo-wt")).toBe(
         "myrepo-wt"
       );
@@ -132,5 +144,59 @@ describe("mapPathToBank ~ expansion", () => {
     const cfg = { mapPathToBank: { "~/scratch-zone": "scratch" } } as never;
     expect(deriveBankId(cfg, `${process.env.HOME}/scratch-zone/some/repo`)).toBe("scratch");
     expect(deriveBankId(cfg, "/elsewhere/scratch-zone")).not.toBe("scratch");
+  });
+});
+
+describe("isWithin", () => {
+  it("ignores letter case on Windows only (#6356)", () => {
+    expect(isWithin("/Work/App/src", "/work/app", "win32")).toBe(true);
+    expect(isWithin("/Work/App", "/work/app", "win32")).toBe(true);
+    expect(isWithin("/Work/App-other", "/work/app", "win32")).toBe(false);
+    expect(isWithin("/Work/App/src", "/work/app", "linux")).toBe(false);
+  });
+});
+
+// #7268: macOS hands one folder over in two byte forms. Claude Code sends NFC, Codex the on-disk
+// NFD; both must land on the one bank, match the same configured paths, and keep the NFC name.
+describe("Unicode normalization (#7268)", () => {
+  const NAME_NFC = "\u00c7al\u0131\u015fma"; // Çalışma, precomposed
+  const NAME_NFD = NAME_NFC.normalize("NFD"); // C + U+0327, s + U+0327, ...
+  const nfcDir = `/Users/me/${NAME_NFC}`;
+  const nfdDir = `/Users/me/${NAME_NFD}`;
+  beforeEach(() => {
+    mockProbe.mockReturnValue({ status: "absent" });
+  });
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("is a real difference in bytes", () => {
+    expect(NAME_NFD).not.toBe(NAME_NFC);
+  });
+
+  it("derives the NFC bank id from either spelling, outside and inside git", () => {
+    expect(deriveBankId({}, nfcDir)).toBe(`coding-agent::${NAME_NFC}`);
+    expect(deriveBankId({}, nfdDir)).toBe(`coding-agent::${NAME_NFC}`);
+    expect(deriveBankId({ bankIdTemplate: "{project}" }, nfdDir)).toBe(NAME_NFC);
+    mockProbe.mockReturnValue(inRepo(`${nfdDir}/.git`));
+    expect(deriveBankId({}, nfdDir)).toBe(`coding-agent::${NAME_NFC}`);
+    expect(bankProjectName({}, nfdDir)).toBe(NAME_NFC);
+  });
+
+  it("leaves an ASCII and an already-NFC name byte for byte as before", () => {
+    expect(deriveBankId({}, "/Users/me/plain-repo")).toBe("coding-agent::plain-repo");
+    expect(Buffer.from(deriveBankId({}, nfcDir))).toEqual(Buffer.from(`coding-agent::${NAME_NFC}`));
+  });
+
+  it("matches mapPathToBank, optInPaths and paths entries written in the other form", () => {
+    for (const [configured, live] of [
+      [nfcDir, nfdDir],
+      [nfdDir, nfcDir],
+    ]) {
+      expect(deriveBankId({ mapPathToBank: { [configured]: "work" } }, `${live}/src`)).toBe("work");
+      expect(isOptedIn({ optInOnly: true, optInPaths: [configured] }, live)).toBe(true);
+      expect(pathSection({}, { [configured]: "section" }, live)).toBe("section");
+      expect(isWithin(live, configured, "linux")).toBe(true);
+    }
   });
 });

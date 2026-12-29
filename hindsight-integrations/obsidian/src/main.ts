@@ -291,6 +291,10 @@ export default class HindsightPlugin extends Plugin {
       excludeFolders: this.settings.excludeFolders,
       vaultName: this.app.vault.getName(),
       prefixDocId: this.settings.prefixDocId,
+      observationScopes: this.settings.observationScopes,
+      timestampFrom: this.settings.timestampFrom,
+      excludeTags: this.settings.excludeTags,
+      retainStrategy: this.settings.retainStrategy,
     };
   }
 

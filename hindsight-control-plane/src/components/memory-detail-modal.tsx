@@ -6,18 +6,13 @@ import { client } from "@/lib/api";
 import { useBank } from "@/lib/bank-context";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  Calendar,
-  Users,
-  FileText,
-  Layers,
-  Tag,
-  History,
-  RotateCcw,
-  Pencil,
-  Braces,
-} from "lucide-react";
+import { Calendar, RotateCcw, Pencil } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
+import {
+  AttachmentStrip,
+  InlineAttachmentText,
+  type RetainedAttachment,
+} from "@/components/ui/inline-attachment-text";
 import { TagList } from "@/components/ui/tag-list";
 import { Button } from "@/components/ui/button";
 import { ObservationHistoryView, type HistoryEntry } from "@/components/observation-history-view";
@@ -26,6 +21,7 @@ import { EditMemoryForm, type EditMemoryFields } from "@/components/edit-memory-
 import { EntityChip, MetadataChip } from "@/components/ui/facet-chip";
 import { HarnessLogo } from "@/components/ui/harness-logo";
 import { documentHarness, resolveHarnessLogo } from "@/lib/harness-logo";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 interface SourceMemory {
   id: string;
@@ -49,6 +45,8 @@ interface MemoryDetail {
   document_id: string | null;
   chunk_id: string | null;
   tags: string[];
+  /** Attachments behind this fact, resolved from the chunk it came from. */
+  attachments?: RetainedAttachment[];
   // Copied from the source document at retain time — carries `harness`, so the
   // coding agent behind a fact is known without loading the document.
   metadata: Record<string, unknown> | null;
@@ -158,6 +156,7 @@ export function MemoryDetailModal({
         context: fields.context,
         occurredStart: fields.occurredStart,
         occurredEnd: fields.occurredEnd,
+        mentionedAt: fields.mentionedAt,
         factType: fields.factType,
         entities: fields.entities,
         // A person editing the entity list here is naming the entity they mean, so the
@@ -282,11 +281,11 @@ export function MemoryDetailModal({
               >
                 <TabsList className="grid w-full grid-cols-2">
                   <TabsTrigger value="memory" className="flex items-center gap-1.5">
-                    <FileText className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.observations className="w-3.5 h-3.5" />
                     {t("tabObservation")}
                   </TabsTrigger>
                   <TabsTrigger value="history" className="flex items-center gap-1.5">
-                    <History className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.history className="w-3.5 h-3.5" />
                     {history && history.length > 0
                       ? t("tabHistoryWithCount", { count: history.length })
                       : t("tabHistory")}
@@ -301,6 +300,14 @@ export function MemoryDetailModal({
                         {t("sectionText")}
                       </div>
                       <p className="text-sm text-foreground leading-relaxed">{memory.text}</p>
+                      {/* The fact's text says "[image: image/png]" where an
+                          attachment was — a content hash is not knowledge — so
+                          what the model actually looked at is shown here. */}
+                      <AttachmentStrip
+                        bankId={currentBank ?? ""}
+                        attachments={memory.attachments}
+                        className="mt-3"
+                      />
                     </div>
 
                     {/* Dates */}
@@ -341,7 +348,7 @@ export function MemoryDetailModal({
                     {memory.entities && memory.entities.length > 0 && (
                       <div>
                         <div className="text-xs font-bold text-muted-foreground uppercase mb-2 flex items-center gap-1">
-                          <Users className="w-3 h-3" />
+                          <FEATURE_ICONS.entities className="w-3 h-3" />
                           {t("sectionEntities")}
                         </div>
                         <div className="flex flex-wrap gap-1.5">
@@ -359,7 +366,7 @@ export function MemoryDetailModal({
                     {memory.observation_scopes && (
                       <div>
                         <div className="text-xs font-bold text-muted-foreground uppercase mb-2 flex items-center gap-1">
-                          <Tag className="w-3 h-3" />
+                          <FEATURE_ICONS.observationScopes className="w-3 h-3" />
                           {t("sectionObservationScopes")}
                         </div>
                         {typeof memory.observation_scopes === "string" ? (
@@ -483,7 +490,11 @@ export function MemoryDetailModal({
               >
                 <TabsList className="grid w-full grid-cols-3">
                   <TabsTrigger value="memory" className="flex items-center gap-1.5">
-                    <FileText className="w-3.5 h-3.5" />
+                    {memory.type === "world" ? (
+                      <FEATURE_ICONS.worldFacts className="w-3.5 h-3.5" />
+                    ) : (
+                      <FEATURE_ICONS.experience className="w-3.5 h-3.5" />
+                    )}
                     {memory.type === "world" ? t("tabWorldFact") : t("tabExperience")}
                   </TabsTrigger>
                   <TabsTrigger
@@ -491,7 +502,7 @@ export function MemoryDetailModal({
                     disabled={!memory.chunk_id}
                     className="flex items-center gap-1.5"
                   >
-                    <Layers className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.chunks className="w-3.5 h-3.5" />
                     {t("tabChunk")}
                   </TabsTrigger>
                   <TabsTrigger
@@ -499,7 +510,7 @@ export function MemoryDetailModal({
                     disabled={!memory.document_id}
                     className="flex items-center gap-1.5"
                   >
-                    <FileText className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.documents className="w-3.5 h-3.5" />
                     {t("tabDocument")}
                   </TabsTrigger>
                 </TabsList>
@@ -544,6 +555,14 @@ export function MemoryDetailModal({
                             )}
                           </div>
                           <p className="text-sm text-foreground leading-relaxed">{memory.text}</p>
+                          {/* The fact's text says "[image: image/png]" where an
+                              attachment was — a content hash is not knowledge —
+                              so what the model actually looked at is shown here. */}
+                          <AttachmentStrip
+                            bankId={currentBank ?? ""}
+                            attachments={memory.attachments}
+                            className="mt-3"
+                          />
                         </div>
 
                         {/* Curation: invalidate / restore (raw facts only) */}
@@ -644,7 +663,7 @@ export function MemoryDetailModal({
                         {memory.entities && memory.entities.length > 0 && (
                           <div>
                             <div className="text-xs font-bold text-muted-foreground uppercase mb-2 flex items-center gap-1">
-                              <Users className="w-3 h-3" />
+                              <FEATURE_ICONS.entities className="w-3 h-3" />
                               {t("sectionEntities")}
                             </div>
                             <div className="flex flex-wrap gap-1.5">
@@ -662,7 +681,7 @@ export function MemoryDetailModal({
                         {memory.observation_scopes && (
                           <div>
                             <div className="text-xs font-bold text-muted-foreground uppercase mb-2 flex items-center gap-1">
-                              <Tag className="w-3 h-3" />
+                              <FEATURE_ICONS.observationScopes className="w-3 h-3" />
                               {t("sectionObservationScopes")}
                             </div>
                             {typeof memory.observation_scopes === "string" ? (
@@ -724,9 +743,12 @@ export function MemoryDetailModal({
                               {t("sectionChunkText")}
                             </div>
                             <div className="p-4 bg-muted rounded-lg border border-border max-h-[300px] overflow-y-auto">
-                              <pre className="text-sm whitespace-pre-wrap font-mono text-foreground">
-                                {chunk.chunk_text}
-                              </pre>
+                              <InlineAttachmentText
+                                text={chunk.chunk_text}
+                                bankId={currentBank ?? ""}
+                                attachments={chunk.attachments}
+                                className="text-sm whitespace-pre-wrap font-mono text-foreground"
+                              />
                             </div>
                           </div>
                         )}
@@ -791,9 +813,12 @@ export function MemoryDetailModal({
                                 {t("sectionOriginalText")}
                               </div>
                               <div className="p-4 bg-muted rounded-lg border border-border max-h-[300px] overflow-y-auto">
-                                <pre className="text-sm whitespace-pre-wrap font-mono text-foreground">
-                                  {document.original_text}
-                                </pre>
+                                <InlineAttachmentText
+                                  text={document.original_text}
+                                  bankId={currentBank ?? ""}
+                                  attachments={document.attachments}
+                                  className="text-sm whitespace-pre-wrap font-mono text-foreground"
+                                />
                               </div>
                             </div>
                           </>
@@ -813,7 +838,7 @@ export function MemoryDetailModal({
                         {documentMetadata.length > 0 && (
                           <div className="p-3 bg-muted rounded-lg">
                             <div className="text-xs font-bold text-muted-foreground uppercase mb-2 flex items-center gap-1">
-                              <Braces className="w-3 h-3" />
+                              <FEATURE_ICONS.metadata className="w-3 h-3" />
                               {t("sectionMetadata")}
                             </div>
                             <div className="flex flex-wrap gap-1.5">

@@ -242,7 +242,7 @@ impl App {
             Some(self.memories_offset),
             false,
         )?;
-        self.memories = response.items;
+        self.memories = rows_as_maps(&response.items)?;
 
         normalize_headered_selection(&mut self.memories_state, self.memories.len());
 
@@ -284,10 +284,16 @@ impl App {
     }
 
     fn load_documents(&mut self, bank_id: &str) -> Result<()> {
-        let response = self
-            .client
-            .list_documents(bank_id, None, Some(100), Some(0), false)?;
-        self.documents = response.items;
+        let response = self.client.list_documents(
+            bank_id,
+            None,
+            Some(100),
+            Some(0),
+            None,
+            &Default::default(),
+            false,
+        )?;
+        self.documents = rows_as_maps(&response.items)?;
 
         normalize_headered_selection(&mut self.documents_state, self.documents.len());
 
@@ -328,7 +334,8 @@ impl App {
                         max_tokens: query_max_tokens,
                         trace: false,
                         query_timestamp: None,
-                        prefer_observations: false,
+                        prefer_observations: None,
+                        rerank: None,
                         include: None,
                         tags: None,
                         tags_match: TagsMatch::Any,
@@ -359,6 +366,11 @@ impl App {
                         fact_types: None,
                         exclude_mental_models: false,
                         exclude_mental_model_ids: None,
+                        // See memory.rs: set per bank, not per CLI call.
+                        reflect_search_observations_max_tokens: None,
+                        reflect_search_observations_include_entities: None,
+                        abstain: false,
+                        reflect_search_mental_models_max_tokens: None,
                     };
 
                     let result = client
@@ -431,7 +443,8 @@ impl App {
         self.query_budget = match self.query_budget {
             Budget::Low => Budget::Mid,
             Budget::Mid => Budget::High,
-            Budget::High => Budget::Low,
+            // Unknown only comes from a server newer than this CLI; start the cycle over.
+            Budget::High | Budget::Unknown(_) => Budget::Low,
         };
         self.status_message = format!("Budget: {:?}", self.query_budget);
     }
@@ -656,6 +669,16 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// Render typed API rows back into the loose maps the TUI's table/detail views read.
+///
+/// The list endpoints return typed rows (#4218); the views index them by column name and
+/// dump the whole row in the detail pane, which stays simplest over a map.
+fn rows_as_maps<T: serde::Serialize>(rows: &[T]) -> Result<Vec<Map<String, Value>>> {
+    rows.iter()
+        .map(|row| Ok(serde_json::from_value(serde_json::to_value(row)?)?))
+        .collect()
 }
 
 fn normalize_headered_selection(state: &mut ListState, data_len: usize) {

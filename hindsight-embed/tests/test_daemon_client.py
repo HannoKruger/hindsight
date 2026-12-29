@@ -1,12 +1,22 @@
 """Tests for daemon_client module."""
 
+import os
+import sys
+import time
 from unittest.mock import MagicMock, Mock, patch
 
-import httpx
 import pytest
 
 from hindsight_embed import daemon_client
 from hindsight_embed.daemon_embed_manager import DaemonEmbedManager, _parse_non_negative_int
+
+from .http_stub import by_path, closed_port, replies, reply, serve
+
+_HEALTHY = {"status": "healthy", "database": "connected"}
+_VERSION = {"api_version": "1.3.2", "features": {}}
+# What a hindsight-worker answers on its own port: the same /health fields as
+# the API, but no /version (issue #7466).
+_WORKER_HEALTH = {**_HEALTHY, "worker_id": "hermes", "is_shutdown": False}
 
 # What /proc/<pid>/cmdline reports for a daemon this manager would have started.
 # Ownership is decided on the listener's command line, so tests that expect a
@@ -204,21 +214,31 @@ class TestClearPort:
         """
         manager = DaemonEmbedManager()
         with (
+            serve(by_path({"/version": reply(200, _VERSION)}, reply(200, _HEALTHY))) as stub,
             patch.object(DaemonEmbedManager, "_is_port_in_use", return_value=True),
-            patch("httpx.Client") as mock_httpx_cls,
             patch.object(DaemonEmbedManager, "_listening_pids") as mock_find_pid,
             patch.object(DaemonEmbedManager, "_kill_process") as mock_kill,
         ):
-            mock_client = MagicMock()
-            mock_client.__enter__ = Mock(return_value=mock_client)
-            mock_client.__exit__ = Mock(return_value=False)
-            mock_client.get.return_value = Mock(
-                status_code=200,
-                json=Mock(return_value={"status": "healthy", "database": "connected"}),
-            )
-            mock_httpx_cls.return_value = mock_client
+            assert manager._clear_port(stub.port) is True
+            mock_find_pid.assert_not_called()
+            mock_kill.assert_not_called()
 
-            assert manager._clear_port(9555) is True
+    def test_port_occupied_by_healthy_worker_is_neither_reused_nor_killed(self):
+        """Regression for #7466: a worker answers /health like the API but is not it.
+
+        Reusing it sent every retain to a server with no memory routes. Its
+        command line can carry the hindsight markers, so it must not be
+        reclaimed either.
+        """
+        manager = DaemonEmbedManager()
+        with (
+            serve(by_path({"/version": reply(404, {"detail": "Not Found"})}, reply(200, _WORKER_HEALTH))) as stub,
+            patch.object(DaemonEmbedManager, "_is_port_in_use", return_value=True),
+            patch.object(DaemonEmbedManager, "_listening_pids") as mock_find_pid,
+            patch.object(DaemonEmbedManager, "_kill_process") as mock_kill,
+        ):
+            assert manager._clear_port(stub.port) is False
+            assert stub.paths == ["/health", "/version"]
             mock_find_pid.assert_not_called()
             mock_kill.assert_not_called()
 
@@ -227,114 +247,76 @@ class TestClearPort:
         manager = DaemonEmbedManager()
         with (
             patch.object(DaemonEmbedManager, "_is_port_in_use", return_value=True),
-            patch("httpx.Client") as mock_httpx_cls,
             patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_GRACE_TIMEOUT", 0.0),
         ):
-            mock_client = MagicMock()
-            mock_client.__enter__ = Mock(return_value=mock_client)
-            mock_client.__exit__ = Mock(return_value=False)
-            mock_client.get.side_effect = httpx.ConnectError("Connection refused")
-            mock_httpx_cls.return_value = mock_client
-
-            assert manager._clear_port(9555) is False
+            # /health refuses the connection.
+            assert manager._clear_port(closed_port()) is False
 
     def test_port_occupied_health_non_200_returns_false(self):
         """Port responds but not with 200 — treated as non-hindsight."""
         manager = DaemonEmbedManager()
         with (
+            serve(reply(404)) as stub,
             patch.object(DaemonEmbedManager, "_is_port_in_use", return_value=True),
-            patch("httpx.Client") as mock_httpx_cls,
             patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_GRACE_TIMEOUT", 0.0),
         ):
-            mock_client = MagicMock()
-            mock_client.__enter__ = Mock(return_value=mock_client)
-            mock_client.__exit__ = Mock(return_value=False)
-            mock_client.get.return_value = Mock(status_code=404)
-            mock_httpx_cls.return_value = mock_client
-
-            assert manager._clear_port(9555) is False
+            assert manager._clear_port(stub.port) is False
 
     def test_unhealthy_daemon_pid_not_found_returns_false(self):
         """Unhealthy process on port, no PID — cannot reclaim, returns False."""
         manager = DaemonEmbedManager()
         with (
+            serve(reply(500)) as stub,
             patch.object(DaemonEmbedManager, "_is_port_in_use", return_value=True),
-            patch("httpx.Client") as mock_httpx_cls,
             patch.object(DaemonEmbedManager, "_listening_pids", return_value=[]),
             patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_GRACE_TIMEOUT", 0.0),
         ):
-            mock_client = MagicMock()
-            mock_client.__enter__ = Mock(return_value=mock_client)
-            mock_client.__exit__ = Mock(return_value=False)
-            mock_client.get.return_value = Mock(status_code=500)
-            mock_httpx_cls.return_value = mock_client
-
-            assert manager._clear_port(9555) is False
+            assert manager._clear_port(stub.port) is False
 
     def test_unhealthy_daemon_kill_fails_returns_false(self):
         """Unhealthy process on port, kill failed — returns False."""
         manager = DaemonEmbedManager()
         with (
             patch.object(DaemonEmbedManager, "_is_port_in_use", return_value=True),
-            patch("httpx.Client") as mock_httpx_cls,
             patch.object(DaemonEmbedManager, "_listening_pids", return_value=[12345]),
             patch.object(DaemonEmbedManager, "_process_command_line", return_value=_DAEMON_CMDLINE),
             patch.object(DaemonEmbedManager, "_kill_process", return_value=False),
             patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_GRACE_TIMEOUT", 0.0),
         ):
-            mock_client = MagicMock()
-            mock_client.__enter__ = Mock(return_value=mock_client)
-            mock_client.__exit__ = Mock(return_value=False)
-            mock_client.get.side_effect = httpx.ConnectError("refused")
-            mock_httpx_cls.return_value = mock_client
-
-            assert manager._clear_port(9555) is False
+            # /health refuses the connection.
+            assert manager._clear_port(closed_port()) is False
 
     def test_unhealthy_daemon_kill_succeeds_returns_true(self):
         """Unhealthy hindsight daemon (stale from version upgrade) reclaimed via kill."""
         manager = DaemonEmbedManager()
         with (
+            serve(reply(503)) as stub,
             patch.object(DaemonEmbedManager, "_is_port_in_use", return_value=True),
-            patch("httpx.Client") as mock_httpx_cls,
             patch.object(DaemonEmbedManager, "_listening_pids", return_value=[12345]),
             patch.object(DaemonEmbedManager, "_process_command_line", return_value=_DAEMON_CMDLINE),
             patch.object(DaemonEmbedManager, "_kill_process", return_value=True),
             patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_GRACE_TIMEOUT", 0.0),
         ):
-            mock_client = MagicMock()
-            mock_client.__enter__ = Mock(return_value=mock_client)
-            mock_client.__exit__ = Mock(return_value=False)
-            mock_client.get.return_value = Mock(status_code=503)
-            mock_httpx_cls.return_value = mock_client
-
-            assert manager._clear_port(9555) is True
+            assert manager._clear_port(stub.port) is True
 
     def test_port_occupied_by_warming_hindsight_is_reused(self):
         """Port bound before /health is ready — wait briefly and reuse when healthy."""
         manager = DaemonEmbedManager()
         with (
+            serve(
+                by_path(
+                    {"/version": reply(200, _VERSION)},
+                    replies(reply(503), reply(503), reply(200, _HEALTHY)),
+                )
+            ) as stub,
             patch.object(DaemonEmbedManager, "_is_port_in_use", return_value=True),
-            patch("httpx.Client") as mock_httpx_cls,
             patch.object(DaemonEmbedManager, "_listening_pids") as mock_find_pid,
             patch.object(DaemonEmbedManager, "_kill_process") as mock_kill,
-            patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_GRACE_TIMEOUT", 1.0),
+            patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_GRACE_TIMEOUT", 5.0),
             patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_CHECK_INTERVAL", 0.01),
         ):
-            mock_client = MagicMock()
-            mock_client.__enter__ = Mock(return_value=mock_client)
-            mock_client.__exit__ = Mock(return_value=False)
-            mock_client.get.side_effect = [
-                Mock(status_code=503),
-                Mock(status_code=503),
-                Mock(
-                    status_code=200,
-                    json=Mock(return_value={"status": "healthy", "database": "connected"}),
-                ),
-            ]
-            mock_httpx_cls.return_value = mock_client
-
-            assert manager._clear_port(9555) is True
-            assert mock_client.get.call_count == 3
+            assert manager._clear_port(stub.port) is True
+            assert stub.paths == ["/health"] * 3 + ["/version"]
             mock_find_pid.assert_not_called()
             mock_kill.assert_not_called()
 
@@ -342,40 +324,25 @@ class TestClearPort:
         """HTTP 200 alone is not enough to identify the listener as Hindsight."""
         manager = DaemonEmbedManager()
         with (
+            serve(reply(200, {"status": "ok"})) as stub,
             patch.object(DaemonEmbedManager, "_is_port_in_use", return_value=True),
-            patch("httpx.Client") as mock_httpx_cls,
             patch.object(DaemonEmbedManager, "_listening_pids", return_value=[]) as mock_find_pid,
             patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_GRACE_TIMEOUT", 0.0),
         ):
-            mock_client = MagicMock()
-            mock_client.__enter__ = Mock(return_value=mock_client)
-            mock_client.__exit__ = Mock(return_value=False)
-            mock_client.get.return_value = Mock(
-                status_code=200,
-                json=Mock(return_value={"status": "ok"}),
-            )
-            mock_httpx_cls.return_value = mock_client
-
-            assert manager._clear_port(9555) is False
-            mock_find_pid.assert_called_once_with(9555)
+            assert manager._clear_port(stub.port) is False
+            mock_find_pid.assert_called_once_with(stub.port)
 
     def test_port_cleared_during_grace_returns_true(self):
         """If a stale listener exits during the grace wait, the port is already clear."""
         manager = DaemonEmbedManager()
         with (
+            serve(reply(503)) as stub,
             patch.object(DaemonEmbedManager, "_is_port_in_use", side_effect=[True, False, False]),
-            patch("httpx.Client") as mock_httpx_cls,
             patch.object(DaemonEmbedManager, "_listening_pids") as mock_find_pid,
             patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_GRACE_TIMEOUT", 1.0),
             patch("hindsight_embed.daemon_embed_manager.PORT_HEALTH_CHECK_INTERVAL", 0.01),
         ):
-            mock_client = MagicMock()
-            mock_client.__enter__ = Mock(return_value=mock_client)
-            mock_client.__exit__ = Mock(return_value=False)
-            mock_client.get.return_value = Mock(status_code=503)
-            mock_httpx_cls.return_value = mock_client
-
-            assert manager._clear_port(9555) is True
+            assert manager._clear_port(stub.port) is True
             mock_find_pid.assert_not_called()
 
     def test_invalid_port_health_timeout_is_bounded(self):
@@ -464,6 +431,9 @@ class TestStartDaemonSerialization:
 
         with (
             patch.object(DaemonEmbedManager, "_clear_port", side_effect=lambda _: calls.append("clear") or True),
+            patch.object(
+                DaemonEmbedManager, "_wait_for_previous_daemon_exit", side_effect=lambda _: calls.append("wait")
+            ),
             patch.object(DaemonEmbedManager, "is_running", side_effect=[False, True, True]),
             patch.object(
                 DaemonEmbedManager, "_rotate_daemon_log", side_effect=lambda *_args, **_kwargs: calls.append("rotate")
@@ -471,12 +441,114 @@ class TestStartDaemonSerialization:
             patch.object(DaemonEmbedManager, "_find_api_command", return_value=["hindsight-api"]),
             patch.object(DaemonEmbedManager, "_component_version", return_value=None),
             patch.object(DaemonEmbedManager, "_register_profile"),
-            patch("subprocess.Popen", side_effect=lambda *_args, **_kwargs: calls.append("spawn")),
+            patch(
+                "subprocess.Popen",
+                side_effect=lambda *_args, **_kwargs: calls.append("spawn") or MagicMock(**{"poll.return_value": None}),
+            ),
             patch("hindsight_embed.daemon_embed_manager.Live"),
         ):
             assert manager._start_daemon_locked({}, "codex", paths) is True
 
-        assert calls == ["clear", "rotate", "spawn"]
+        assert calls == ["clear", "wait", "rotate", "spawn"]
+
+    def test_start_waits_for_the_previous_daemon_to_exit(self, tmp_path):
+        """A free port is not a stopped daemon (#6540).
+
+        A stopping daemon frees its port first and stops the profile's embedded
+        Postgres last. A replacement spawned in between ran its migrations against
+        a Postgres that then went away. The stand-in below is "still shutting down"
+        for a moment after the port is free; the wait must outlast it.
+        """
+        import subprocess
+
+        from hindsight_embed.profile_manager import ProfilePaths
+
+        paths = ProfilePaths(
+            config=tmp_path / "embed", lock=tmp_path / "daemon.lock", log=tmp_path / "daemon.log", port=9600
+        )
+        exiting = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(1.5)", "hindsight-api", "--port", "9600"]
+        )
+        try:
+            DaemonEmbedManager._daemon_pid_file(paths).write_text(str(exiting.pid))
+            DaemonEmbedManager()._wait_for_previous_daemon_exit(paths)
+            # The process is our child, so it lingered as a zombie until this
+            # poll() reaped it; the wait must have read that zombie as gone.
+            assert exiting.poll() is not None, "the wait returned while the previous daemon was alive"
+            assert not DaemonEmbedManager._daemon_pid_file(paths).exists()
+        finally:
+            exiting.kill()
+            exiting.wait()
+
+    def test_previous_daemon_pid_reused_by_another_process_is_ignored(self, tmp_path, monkeypatch):
+        """The recorded PID only counts while it is still a daemon on this profile's port."""
+        from hindsight_embed.profile_manager import ProfilePaths
+
+        paths = ProfilePaths(
+            config=tmp_path / "embed", lock=tmp_path / "daemon.lock", log=tmp_path / "daemon.log", port=9600
+        )
+        DaemonEmbedManager._daemon_pid_file(paths).write_text("4321")
+        monkeypatch.setattr(
+            DaemonEmbedManager,
+            "_process_command_line",
+            # 96000 starts with 9600: a prefix match would take it for ours.
+            staticmethod(lambda _pid: "python -m hindsight_api.main --idle-timeout 0 --port 96000"),
+        )
+        killed: list[int] = []
+        monkeypatch.setattr("hindsight_embed.daemon_embed_manager._kill_process_tree", killed.append)
+
+        DaemonEmbedManager()._wait_for_previous_daemon_exit(paths)
+
+        assert killed == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+    def test_a_hung_previous_daemon_is_killed_with_what_it_started(self, tmp_path, monkeypatch):
+        """Past the wait, the kill reaches the whole group: the recorded PID may be
+        the uvx launcher, and the real API under it holds the embedded Postgres."""
+        import subprocess
+
+        from hindsight_embed.profile_manager import ProfilePaths
+
+        monkeypatch.setattr("hindsight_embed.daemon_embed_manager.PREVIOUS_DAEMON_EXIT_TIMEOUT", 0.2)
+        paths = ProfilePaths(
+            config=tmp_path / "embed", lock=tmp_path / "daemon.lock", log=tmp_path / "daemon.log", port=9600
+        )
+        grandchild_pid_file = tmp_path / "grandchild.pid"
+        launcher = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess, sys, time; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                f"open({str(grandchild_pid_file)!r}, 'w').write(str(p.pid)); time.sleep(60)",
+                "hindsight-api",
+                "--port",
+                "9600",
+            ],
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not grandchild_pid_file.exists() or not grandchild_pid_file.read_text():
+                assert time.monotonic() < deadline, "launcher never started its child"
+                time.sleep(0.05)
+            grandchild = int(grandchild_pid_file.read_text())
+            DaemonEmbedManager._daemon_pid_file(paths).write_text(str(launcher.pid))
+
+            DaemonEmbedManager()._wait_for_previous_daemon_exit(paths)
+
+            assert launcher.wait(timeout=5) is not None
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    os.kill(grandchild, 0)
+                except OSError:
+                    break
+                assert time.monotonic() < deadline, "the process the launcher started survived the kill"
+                time.sleep(0.05)
+        finally:
+            launcher.kill()
+            launcher.wait()
 
 
 class TestDaemonLogRotation:
@@ -716,12 +788,58 @@ class TestListeningPidDiscovery:
             "  TCP    127.0.0.1:29177        0.0.0.0:0              LISTENING       9999\n"
         )
         monkeypatch.setattr("hindsight_embed.daemon_embed_manager.platform.system", lambda: "Windows")
+        _force_netstat(monkeypatch)
         monkeypatch.setattr(
             "hindsight_embed.daemon_embed_manager.subprocess.run",
             lambda cmd, **kwargs: Mock(returncode=0, stdout=netstat),
         )
 
         assert DaemonEmbedManager._listening_pids(19177) == [4321, 4322]
+
+    def test_windows_netstat_in_another_language_still_finds_the_listener(self, monkeypatch):
+        """A German netstat says ABHÖREN, not LISTENING; the listener must still be found (#6602)."""
+        netstat = (
+            "  TCP    127.0.0.1:9177         0.0.0.0:0              ABHÖREN         4321\n"
+            "  TCP    127.0.0.1:9177         127.0.0.1:50000        HERGESTELLT     7777\n"
+        )
+        monkeypatch.setattr("hindsight_embed.daemon_embed_manager.platform.system", lambda: "Windows")
+        _force_netstat(monkeypatch)
+        monkeypatch.setattr(
+            "hindsight_embed.daemon_embed_manager.subprocess.run",
+            lambda cmd, **kwargs: Mock(returncode=0, stdout=netstat),
+        )
+
+        assert DaemonEmbedManager._listening_pids(9177) == [4321]
+
+    def test_reads_listener_pids_from_a_kernel_tcp_table(self):
+        """The GetExtendedTcpTable rows are decoded at the right offsets, for both families."""
+        import socket
+        import struct
+
+        from hindsight_embed.daemon_embed_manager import _AF_INET, _AF_INET6, _listener_pids_from_tcp_table
+
+        def v4_row(port: int, pid: int) -> bytes:
+            return struct.pack("<6I", 2, 0x0100007F, socket.htons(port), 0, 0, pid)
+
+        def v6_row(port: int, pid: int) -> bytes:
+            return bytes(16) + struct.pack("<2I", 0, socket.htons(port)) + bytes(16) + struct.pack("<4I", 0, 0, 2, pid)
+
+        v4 = struct.pack("<I", 2) + v4_row(9177, 4321) + v4_row(8888, 9999)
+        v6 = struct.pack("<I", 2) + v6_row(8888, 9999) + v6_row(9177, 4322)
+
+        assert _listener_pids_from_tcp_table(v4, _AF_INET, 9177) == [4321]
+        assert _listener_pids_from_tcp_table(v6, _AF_INET6, 9177) == [4322]
+        assert _listener_pids_from_tcp_table(struct.pack("<I", 0), _AF_INET, 9177) == []
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="reads the Windows kernel")
+    def test_windows_native_lookup_finds_a_live_listener(self):
+        import socket
+
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            port = server.getsockname()[1]
+            assert DaemonEmbedManager._windows_native_listening_pids(port) == [os.getpid()]
 
 
 class TestProcessOwnership:
@@ -802,6 +920,11 @@ class TestProcessOwnership:
                 assert DaemonEmbedManager._process_matches(1, DAEMON_PROCESS_MARKERS) is True
 
 
+def _force_netstat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send the Windows lookup to its netstat fallback. A real Windows runner would ask the kernel."""
+    monkeypatch.setattr(DaemonEmbedManager, "_windows_native_listening_pids", staticmethod(lambda _port: None))
+
+
 class TestStartDaemonLockTimeout:
     """A start that cannot get the profile lock reports failure, not an OSError."""
 
@@ -859,12 +982,48 @@ class TestProcessCommandLine:
 
         monkeypatch.setattr(dem.platform, "system", lambda: "Windows")
         monkeypatch.setattr(DaemonEmbedManager, "_run_probe", staticmethod(_record))
+        # Force the probe fallback: on a real Windows runner the native read would
+        # otherwise answer for whatever process holds this PID (#6396).
+        monkeypatch.setattr(DaemonEmbedManager, "_windows_native_command_line", staticmethod(lambda _pid: None))
 
         assert DaemonEmbedManager._process_command_line(1234) is None
         assert timeouts, "expected the Windows branch to run at least one probe"
         assert all(t > dem._PROBE_TIMEOUT_S for t in timeouts), (
             f"every Windows probe needs its own longer deadline, got {timeouts}"
         )
+
+    def test_windows_lookup_does_not_wait_on_powershell(self, monkeypatch):
+        """A slow PowerShell must not decide the answer when the kernel can.
+
+        The probe stands in for a cold PowerShell that outlasts its deadline: it
+        returns None, which used to reach the caller as "not one of our
+        processes" and stopped the manager from stopping its own daemon (#6017).
+        """
+        from hindsight_embed import daemon_embed_manager as dem
+
+        probes: list[list[str]] = []
+
+        def _slow_probe(cmd, timeout=dem._PROBE_TIMEOUT_S):
+            probes.append(cmd)
+            return None  # what _run_probe returns on TimeoutExpired
+
+        monkeypatch.setattr(dem.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(DaemonEmbedManager, "_run_probe", staticmethod(_slow_probe))
+        monkeypatch.setattr(
+            DaemonEmbedManager, "_windows_native_command_line", staticmethod(lambda _pid: _DAEMON_CMDLINE)
+        )
+
+        assert DaemonEmbedManager._process_command_line(1234) == _DAEMON_CMDLINE
+        assert DaemonEmbedManager._process_matches(1234, dem.DAEMON_PROCESS_MARKERS) is True
+        assert probes == []
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="reads the Windows kernel")
+    def test_windows_native_lookup_reads_a_live_process(self):
+        import os
+
+        cmdline = DaemonEmbedManager._windows_native_command_line(os.getpid())
+        assert cmdline is not None
+        assert os.path.basename(sys.executable).split(".")[0] in cmdline.lower()
 
     def test_returns_none_for_a_pid_that_does_not_exist(self):
         # Above the default pid_max on Linux and unused elsewhere, so no live

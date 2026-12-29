@@ -2,19 +2,17 @@
 sidebar_position: 2
 ---
 
+import Figure from '@site/src/components/Figure';
+import retainFigure from '@site/figures/retain.json';
+import scanFigure from '@site/figures/retain-scan-chunking.json';
+
 # Retain: How Hindsight Stores Memories
 
 When you call `retain()`, Hindsight transforms conversations and documents into structured, searchable memories that preserve meaning and context.
 
 ## What Retain Does
 
-```mermaid
-graph LR
-    A[Your Content] --> B[Extract Facts]
-    B --> C[Identify Entities]
-    C --> D[Build Connections]
-    D --> E[Memory Bank]
-```
+<Figure doc={retainFigure} />
 
 ---
 
@@ -69,7 +67,7 @@ The split is decided by **who is speaking**, not by grammar. A first-person stat
 
 **Describe the speaker in each item's `context`** to steer this correctly. When retaining transcripts or third-party content, a context like *"Customer Maria is speaking"* ensures her first-person statements are stored as `world` facts about Maria rather than mistaken for the agent's own experiences. For the agent's own logs, a context like *"The assistant is speaking"* attributes its first-person statements to the agent as `experience` facts.
 
-**Note:** Observations are consolidated automatically in the background after `retain()` operations complete. This consolidation process synthesizes patterns from new facts into the bank's knowledge base.
+**Note:** Observations are consolidated automatically in the background after `retain()` operations complete. This consolidation process synthesizes patterns from new facts into observations.
 
 ---
 
@@ -92,6 +90,8 @@ The same entity mentioned different ways gets unified through **fuzzy name match
 Because resolution keys off name similarity, close variants merge automatically. Names that do not resemble each other (a nickname and an unrelated formal name, for example) are not unified on the name alone, though shared co-occurring entities can still link them.
 
 **Why it matters:** You can ask "What do I know about Alice?" and get everything, even if she was mentioned as "Alice Chen" in some conversations.
+
+Resolution is a judgement call, so it can go the other way too: on a bank with a lot of history, a short new name that resembles an existing entity — and that turns up alongside entities the existing one is already associated with — can be absorbed into it instead of becoming its own entity. If you see facts about a new person attached to an unrelated entity, [How entity resolution decides](/developer/configuration#how-entity-resolution-decides) explains what is being compared and which setting makes matching stricter.
 
 ### Context-Aware Disambiguation
 
@@ -177,6 +177,94 @@ See [Retain API](./api/retain) for code examples and [Recall API](./api/recall) 
 
 ---
 
+## Images and Files in Your Content
+
+A lot of what a document actually says lives in its pictures: the screenshot of
+the button an instruction refers to, the diagram holding an escalation path, the
+chart that *is* the data. `content` accepts an ordered list of blocks so those sit
+where they belong, instead of being summarised into a caption beforehand:
+
+```json
+{
+  "content": [
+    {"type": "text",  "text": "To reset the VPN, click the button shown:"},
+    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}},
+    {"type": "text",  "text": "...then reconnect."}
+  ]
+}
+```
+
+A plain string still works exactly as before — nothing about text-only retain
+changes.
+
+The point is **position**. Extraction sends the text and the pictures together,
+in order, so the model reads the screenshot beside the sentence that introduces
+it. "Click the button shown below" is meaningless on its own; next to the
+picture it becomes a fact that names the button.
+
+### What comes back
+
+Facts read naturally — `[image: image/png]` marks where an attachment was, never
+a content hash — and each memory carries the attachments **it was drawn from**,
+with a URL you can fetch:
+
+```json
+{
+  "text": "The escalation path for a stuck sync begins by contacting Tier 3 Platform.",
+  "attachments": [
+    {"id": "c414cd0e204d", "kind": "image", "media_type": "image/png",
+     "url": "/v1/default/banks/my-bank/attachments/c414cd0e204d"}
+  ]
+}
+```
+
+Facts that came from the prose have no `attachments`, even when the same document
+is full of pictures. So an attachment shown next to a memory means the model
+looked at it to produce that memory — it is evidence, not decoration.
+
+An observation carries the attachments of the facts it was consolidated from, so
+a screenshot still reaches you when recall or reflect answers from the
+observation rather than the raw fact. Reflect's `based_on` (with
+`include.facts`) returns each cited memory with its `attachments`, plus the
+`document_id`, `chunk_id`, `tags` and `metadata` it was stored with.
+
+### What to expect from charts and tables
+
+An attachment carrying structured data is transcribed rather than summarised:
+each row, bar or labelled value becomes its own fact, carrying its label, its
+figure, and how it is drawn. A chart therefore produces many more memories than a
+screenshot does — that is deliberate, since a summary of a twenty-bar chart keeps
+three values and silently drops seventeen, and later questions ask about the ones
+it dropped.
+
+Very dense pages are still sampled rather than exhausted: a single extraction pass
+over an infographic listing a hundred entries will capture a large share of them,
+not all of them.
+
+### Requirements
+
+- A model that can read images. By default that is the bank's retain model, but
+  it does not have to be: `HINDSIGHT_API_VLM_MODEL` names a **vision slot** used
+  only for the chunks that actually carry an attachment, leaving every text-only
+  chunk on the retain LLM. So a bank whose documents are mostly prose can keep a
+  cheap text model and pay for vision only where there is something to look at.
+- If that model cannot read images — or if Hindsight cannot tell, which is the
+  case for gateway backends serving mixed catalogues — the retain is refused
+  with `422` rather than dropping the attachment silently. See
+  [`HINDSIGHT_API_VLM_VISION`](/developer/configuration#llm-provider).
+- Batch retain (`HINDSIGHT_API_RETAIN_BATCH_ENABLED`) cannot carry attachments,
+  and also refuses with `422`.
+
+This is different from [`POST /files/retain`](/developer/configuration#file-processing),
+which converts a whole file to markdown as its **own** document. That is still the
+right tool for a scanned report you want parsed — but it separates the file from
+the prose that referred to it, which is exactly what inline attachments avoid.
+
+For storage, size limits and accepted media types, see
+[Inline attachments in retain](/developer/configuration#inline-attachments-in-retain).
+
+---
+
 ## What You Get
 
 After `retain()` completes:
@@ -191,6 +279,16 @@ All stored in your isolated **memory bank**, ready for `recall()` and `reflect()
 
 ---
 
+## Cutting Conversations by Task
+
+Before extraction, retain cuts a document into chunks of about 3,000 characters. On a conversation that cut can fall in the middle of a task: what was tried lands in one chunk and the verdict on it in the next, so no single memory holds the whole thread.
+
+Set [`retain_chunking`](/developer/api/memory-banks#retain-chunking) to `scan` *(experimental)* and Hindsight reads the conversation first, then cuts it where one task ends and the next begins:
+
+<Figure doc={scanFigure} />
+
+Text that isn't a conversation is still cut by size. See [`retain_chunking`](/developer/api/memory-banks#retain-chunking) for how pieces are chosen and how to turn it on.
+
 ## Steering Extraction with a Mission
 
 By default, `retain()` extracts all significant facts from the content. You can narrow this focus with a **retain mission** (`retain_mission`) — a plain-language description of what this bank should pay attention to.
@@ -200,7 +298,7 @@ e.g. Always include technical decisions, API design choices, and architectural t
      Ignore meeting logistics, greetings, and social exchanges.
 ```
 
-The mission is injected into the extraction prompt alongside the built-in rules — it steers the LLM without replacing the extraction logic. It works with any extraction mode (`concise`, `verbose`, `custom`).
+The mission is injected into the extraction prompt alongside the built-in rules — it steers the LLM without replacing the extraction logic. It works with the LLM-based extraction modes (`concise`, `verbose`, `verbatim`, `custom`) and is ignored in `chunks` mode.
 
 For finer control, you can also change the **extraction mode**:
 
@@ -209,8 +307,10 @@ For finer control, you can also change the **extraction mode**:
 | `concise` *(default)* | General-purpose — selective, fast |
 | `verbose` | When you need richer facts with full context and relationships |
 | `custom` | When you want to write your own extraction rules entirely |
+| `verbatim` | When you need the original chunk text preserved, with LLM-extracted metadata such as entities and dates |
+| `chunks` | When you want to store chunks as-is with no LLM call or extracted metadata |
 
-Set `retain_mission` and `retain_extraction_mode` via the [bank config API](/developer/api/memory-banks#retain-configuration) or the [`HINDSIGHT_API_RETAIN_MISSION`](/developer/configuration#retain) environment variable.
+Set `retain_mission` and `retain_extraction_mode` via the [bank config API](/developer/api/memory-banks#retain-configuration), or with the [`HINDSIGHT_API_RETAIN_MISSION`](/developer/configuration#retain) and [`HINDSIGHT_API_RETAIN_EXTRACTION_MODE`](/developer/configuration#retain) environment variables.
 
 ### When a mission excludes everything in a document
 

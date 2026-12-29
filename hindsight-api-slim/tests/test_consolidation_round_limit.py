@@ -34,7 +34,7 @@ async def test_round_limit_caps_processed_memories(memory: MemoryEngine, request
     """When max_memories_per_round is set, consolidation processes at most that many memories
     and re-submits itself for the remaining backlog."""
     bank_id = f"test-round-limit-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     # Disable consolidation during retain so we build up a backlog
     fake_config_no_obs = _make_config(enable_observations=False)
@@ -82,6 +82,7 @@ async def test_round_limit_caps_processed_memories(memory: MemoryEngine, request
         request_context=request_context,
         observation_scopes=None,
         pending_refresh_tags=None,
+        caller_requested=False,
     )
 
     # This bank has no mental models, so nothing is refreshed on any round.
@@ -103,7 +104,7 @@ async def test_round_limit_caps_processed_memories(memory: MemoryEngine, request
 async def test_unlimited_round_processes_all(memory: MemoryEngine, request_context):
     """When max_memories_per_round is 0 (unlimited), all memories are processed without re-queue."""
     bank_id = f"test-unlimited-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     # Disable consolidation during retain
     fake_config_no_obs = _make_config(enable_observations=False)
@@ -141,4 +142,37 @@ async def test_unlimited_round_processes_all(memory: MemoryEngine, request_conte
     )["total"]
     assert still_unconsolidated == 0
 
+    await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_capped_pending_count_is_logged_as_a_floor(memory: MemoryEngine, request_context, caplog):
+    """A backlog past the count cap must not be logged as an exact total (#7582): '100000'
+    unchanged for hours reads as a stuck queue, while the real backlog can be any size above it."""
+    bank_id = f"test-count-cap-{uuid.uuid4().hex[:8]}"
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+    with patch.object(
+        memory._config_resolver, "resolve_full_config", return_value=_make_config(enable_observations=False)
+    ):
+        for i in range(6):
+            await memory.retain_async(
+                bank_id=bank_id,
+                content=f"Fact number {i}: The user enjoys activity {i} on weekends.",
+                request_context=request_context,
+            )
+
+    with (
+        patch("hindsight_api.engine.consolidation.consolidator._COUNT_LIMIT", 3),
+        patch.object(
+            memory._config_resolver,
+            "resolve_full_config",
+            return_value=_make_config(consolidation_max_memories_per_round=1),
+        ),
+        patch.object(memory, "submit_async_consolidation"),
+        caplog.at_level("INFO", logger="hindsight_api.engine.consolidation.consolidator"),
+    ):
+        await run_consolidation_job(memory_engine=memory, bank_id=bank_id, request_context=request_context)
+
+    assert f"bank={bank_id} total_unconsolidated=3+" in caplog.text
+    assert "at least 2 remaining" in caplog.text
     await memory.delete_bank(bank_id, request_context=request_context)

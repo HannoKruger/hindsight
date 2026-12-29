@@ -1,7 +1,8 @@
 """Tests for per-operation LLM concurrency caps.
 
 These tests exercise the dispatch logic in `llm_wrapper` that gates calls on
-per-operation semaphores when `HINDSIGHT_API_{RETAIN,REFLECT,CONSOLIDATION}_LLM_MAX_CONCURRENT`
+per-operation semaphores when
+`HINDSIGHT_API_{RETAIN,REFLECT,CONSOLIDATION,MENTAL_MODEL_REFRESH}_LLM_MAX_CONCURRENT`
 is set. They patch the module-level semaphore registry so they can run without
 needing to re-import the module with custom env vars.
 """
@@ -15,12 +16,15 @@ import httpx
 import pytest
 from openai import APIConnectionError
 
+from hindsight_api._cross_loop import CrossLoopSemaphore
 from hindsight_api.engine import llm_wrapper
+from hindsight_api.engine.llm_trace import LLMTraceContext, reset_trace_context, set_trace_context
 from hindsight_api.engine.llm_wrapper import (
     LLMProvider,
     _scope_to_operation,
     _semaphores_for_scope,
 )
+from hindsight_api.worker.background import mark_background_task
 from hindsight_api.worker.stage import StageHolder, bind_holder
 
 
@@ -36,10 +40,13 @@ class TestScopeToOperation:
             ("reflect_structured", "reflect"),
             ("reflect_tool_call", "reflect"),
             ("consolidation", "consolidation"),
+            # The background mental-model refresh is its own bucket, not reflect's.
+            ("refresh_mental_model", "mental_model_refresh"),
+            ("dry_run_refresh_mental_model", "mental_model_refresh"),
+            ("mental_model_delta_ops", "mental_model_refresh"),
             # Out-of-bucket scopes — only the global cap applies.
             ("memory_think", None),
             ("bank_mission", None),
-            ("mental_model_delta_ops", None),
             ("verification", None),
             ("", None),
         ],
@@ -58,23 +65,23 @@ class TestSemaphoresForScope:
             assert sems == [llm_wrapper._global_llm_semaphore]
 
     def test_per_op_configured_for_matching_scope(self):
-        retain_sem = asyncio.Semaphore(2)
+        retain_sem = CrossLoopSemaphore(2)
         with patch.object(llm_wrapper, "_per_op_llm_semaphores", {"retain": retain_sem}):
             sems = _semaphores_for_scope("retain_extract_facts")
             # Per-op acquired first so contention queues on the narrower cap.
             assert sems == [retain_sem, llm_wrapper._global_llm_semaphore]
 
     def test_per_op_configured_for_other_scope(self):
-        retain_sem = asyncio.Semaphore(2)
+        retain_sem = CrossLoopSemaphore(2)
         with patch.object(llm_wrapper, "_per_op_llm_semaphores", {"retain": retain_sem}):
             sems = _semaphores_for_scope("reflect")
             # Reflect call does not see retain's per-op semaphore.
             assert sems == [llm_wrapper._global_llm_semaphore]
 
     def test_unbucketed_scope_only_global(self):
-        retain_sem = asyncio.Semaphore(2)
-        reflect_sem = asyncio.Semaphore(2)
-        consolidation_sem = asyncio.Semaphore(2)
+        retain_sem = CrossLoopSemaphore(2)
+        reflect_sem = CrossLoopSemaphore(2)
+        consolidation_sem = CrossLoopSemaphore(2)
         with patch.object(
             llm_wrapper,
             "_per_op_llm_semaphores",
@@ -88,9 +95,52 @@ class TestSemaphoresForScope:
             assert _semaphores_for_scope("memory_think") == [llm_wrapper._global_llm_semaphore]
             assert _semaphores_for_scope("verification") == [llm_wrapper._global_llm_semaphore]
 
+    @pytest.mark.parametrize(
+        "operation", ["refresh_mental_model", "dry_run_refresh_mental_model", "mental_model_delta_ops"]
+    )
+    @pytest.mark.parametrize("scope", ["reflect", "reflect_tool_call", "final_rewrite", "mental_model_retraction_ops"])
+    def test_refresh_operation_uses_refresh_bucket_whatever_the_scope(self, operation, scope):
+        """The refresh runs the reflect agent, so its calls carry reflect scopes; the
+        operation they run under must still put them under the refresh cap (#5027)."""
+        refresh_sem = CrossLoopSemaphore(1)
+        reflect_sem = CrossLoopSemaphore(1)
+        token = set_trace_context(LLMTraceContext(operation=operation))
+        try:
+            with patch.object(
+                llm_wrapper,
+                "_per_op_llm_semaphores",
+                {"mental_model_refresh": refresh_sem, "reflect": reflect_sem},
+            ):
+                assert _semaphores_for_scope(scope) == [refresh_sem, llm_wrapper._global_llm_semaphore]
+        finally:
+            reset_trace_context(token)
+
+    def test_interactive_reflect_operation_keeps_reflect_bucket(self):
+        refresh_sem = CrossLoopSemaphore(1)
+        reflect_sem = CrossLoopSemaphore(1)
+        token = set_trace_context(LLMTraceContext(operation="reflect"))
+        try:
+            with patch.object(
+                llm_wrapper,
+                "_per_op_llm_semaphores",
+                {"mental_model_refresh": refresh_sem, "reflect": reflect_sem},
+            ):
+                assert _semaphores_for_scope("reflect_tool_call") == [reflect_sem, llm_wrapper._global_llm_semaphore]
+        finally:
+            reset_trace_context(token)
+
 
 class TestBuildPerOpSemaphores:
-    """`_build_per_op_semaphores()` reads env vars and validates them."""
+    """`_build_per_op_semaphores()` reads the resolved config and validates it.
+
+    Each case clears the config cache after setting the environment: the caps come
+    from HindsightConfig now, so the env only takes effect once the config is rebuilt.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _isolate_config(self):
+        """Leave no rebuilt config behind for the next test to inherit."""
+        yield
 
     def test_empty_when_no_env_vars(self, monkeypatch):
         monkeypatch.delenv("HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT", raising=False)
@@ -104,9 +154,11 @@ class TestBuildPerOpSemaphores:
         monkeypatch.delenv("HINDSIGHT_API_CONSOLIDATION_LLM_MAX_CONCURRENT", raising=False)
         result = llm_wrapper._build_per_op_semaphores()
         assert set(result.keys()) == {"retain", "reflect"}
-        # asyncio.Semaphore's internal counter is _value; assert it matches.
-        assert result["retain"]._value == 2
-        assert result["reflect"]._value == 3
+        # These are CrossLoopSemaphores (process-wide caps usable from several event
+        # loops), which expose the configured cap as a public property rather than
+        # requiring a peek at asyncio.Semaphore's private _value.
+        assert result["retain"].capacity == 2
+        assert result["reflect"].capacity == 3
 
     def test_empty_string_treated_as_unset(self, monkeypatch):
         monkeypatch.setenv("HINDSIGHT_API_RETAIN_LLM_MAX_CONCURRENT", "")
@@ -127,9 +179,9 @@ class TestSemaphoreEnforcement:
 
     @pytest.mark.asyncio
     async def test_per_op_cap_limits_concurrency(self):
-        retain_sem = asyncio.Semaphore(2)
+        retain_sem = CrossLoopSemaphore(2)
         # Global is wide-open so we isolate the per-op cap.
-        global_sem = asyncio.Semaphore(100)
+        global_sem = CrossLoopSemaphore(100)
 
         in_flight = 0
         peak = 0
@@ -151,7 +203,7 @@ class TestSemaphoreEnforcement:
 
     @pytest.mark.asyncio
     async def test_global_cap_still_applies_when_per_op_unset(self):
-        global_sem = asyncio.Semaphore(2)
+        global_sem = CrossLoopSemaphore(2)
 
         in_flight = 0
         peak = 0
@@ -191,7 +243,7 @@ class TestSemaphoreEnforcement:
 
         provider._provider_impl.call = slow_mock_call  # type: ignore[assignment]
 
-        retain_sem = asyncio.Semaphore(2)
+        retain_sem = CrossLoopSemaphore(2)
         with patch.object(llm_wrapper, "_per_op_llm_semaphores", {"retain": retain_sem}):
             await asyncio.gather(
                 *[
@@ -206,8 +258,46 @@ class TestSemaphoreEnforcement:
         assert peak == 2, f"retain cap should hold even for end-to-end calls, peak={peak}"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("with_tools", [False, True])
-    async def test_unrelated_call_can_run_while_retrying_call_backs_off(self, with_tools):
+    async def test_refresh_reflect_scoped_calls_respect_refresh_cap(self):
+        """End-to-end: a provider configured for the refresh operation binds its trace
+        before permits are taken, so reflect-agent scopes count against the refresh
+        cap and leave the interactive reflect cap free (#5027)."""
+        provider = LLMProvider(provider="mock", api_key="", base_url="", model="test-model")
+
+        in_flight = 0
+        peak = 0
+
+        async def slow_mock_call(**kwargs):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return "ok"
+
+        provider._provider_impl.call = slow_mock_call  # type: ignore[assignment]
+        refresh_llm = provider.with_config(
+            SimpleNamespace(llm_gemini_safety_settings=None), bank_id="b", operation="refresh_mental_model"
+        )
+
+        refresh_sem = llm_wrapper.CrossLoopSemaphore(1)
+        reflect_sem = llm_wrapper.CrossLoopSemaphore(1)
+        with patch.object(
+            llm_wrapper,
+            "_per_op_llm_semaphores",
+            {"mental_model_refresh": refresh_sem, "reflect": reflect_sem},
+        ):
+            await asyncio.gather(
+                *[
+                    refresh_llm.call(messages=[{"role": "user", "content": "x"}], scope=scope)
+                    for scope in ("reflect", "reflect_tool_call", "final_rewrite", "final_map_0")
+                ]
+            )
+
+        assert peak == 1, f"refresh cap should serialize the refresh's reflect calls, peak={peak}"
+
+    @pytest.mark.asyncio
+    async def test_unrelated_call_can_run_while_retrying_call_backs_off(self):
         """A logical call's retry sleep must not occupy the global permit."""
         provider = LLMProvider(provider="openai", api_key="test", base_url="", model="test-model")
         entered_backoff = asyncio.Event()
@@ -225,17 +315,12 @@ class TestSemaphoreEnforcement:
                 await release_backoff.wait()
             return "ok"
 
-        method = "call_with_tools" if with_tools else "call"
-        setattr(provider._provider_impl, method, retrying_mock_call)
+        provider._provider_impl.call = retrying_mock_call
 
         async def invoke(content):
-            kwargs = {"messages": [{"role": "user", "content": content}], "scope": "retain"}
-            if with_tools:
-                kwargs["tools"] = []
-                return await provider.call_with_tools(**kwargs)
-            return await provider.call(**kwargs)
+            return await provider.call(messages=[{"role": "user", "content": content}], scope="retain")
 
-        with patch.object(llm_wrapper, "_global_llm_semaphore", asyncio.Semaphore(1)):
+        with patch.object(llm_wrapper, "_global_llm_semaphore", CrossLoopSemaphore(1)):
             retrying = asyncio.create_task(invoke("retrying"))
             await asyncio.wait_for(entered_backoff.wait(), timeout=1)
             unrelated = asyncio.create_task(invoke("unrelated"))
@@ -252,7 +337,7 @@ class TestSemaphoreEnforcement:
         backoff, an unrelated call takes the global permit; attempt 2 then
         reacquires it before hitting the upstream."""
         provider = LLMProvider(provider="openai", api_key="test", base_url="", model="test-model")
-        global_sem = asyncio.Semaphore(1)
+        global_sem = CrossLoopSemaphore(1)
         events: list[str] = []
         first_attempt_failed = asyncio.Event()
 
@@ -295,7 +380,7 @@ class TestSemaphoreEnforcement:
                 provider.call(messages=[{"role": "user", "content": "unrelated"}], scope="retain"),
                 timeout=0.5,
             )
-            assert await asyncio.wait_for(retrying, timeout=3) == "ok"
+            assert (await asyncio.wait_for(retrying, timeout=3)).content == "ok"
 
         assert events == ["retrying-attempt-1", "unrelated", "retrying"]
 
@@ -303,8 +388,8 @@ class TestSemaphoreEnforcement:
     async def test_cancel_while_waiting_for_global_releases_per_op_permit(self):
         """Cancelling an attempt that holds the per-op permit but is still
         queued on the global one must release the per-op permit."""
-        retain_sem = asyncio.Semaphore(1)
-        global_sem = asyncio.Semaphore(1)
+        retain_sem = CrossLoopSemaphore(1)
+        global_sem = CrossLoopSemaphore(1)
         with (
             patch.object(llm_wrapper, "_per_op_llm_semaphores", {"retain": retain_sem}),
             patch.object(llm_wrapper, "_global_llm_semaphore", global_sem),
@@ -336,7 +421,7 @@ class TestSemaphoreEnforcement:
         sleeps between attempts without permits."""
         provider = LLMProvider(provider="openai", api_key="test", base_url="", model="test-model")
         holder = StageHolder()
-        global_sem = asyncio.Semaphore(1)
+        global_sem = CrossLoopSemaphore(1)
         first_attempt_failed = asyncio.Event()
 
         async def create(**kwargs):
@@ -379,15 +464,15 @@ class TestSemaphoreEnforcement:
             assert holder.stage == "llm.openai.retain.attempt=1/2.backoff", (
                 "backoff sleep must be visible in the stage while no permit is held"
             )
-            assert await asyncio.wait_for(task, timeout=3) == "ok"
+            assert (await asyncio.wait_for(task, timeout=3)).content == "ok"
 
     @pytest.mark.asyncio
     async def test_per_op_composes_with_global(self):
         """When both caps are set, the tighter one wins on its operation but
         the global cap still constrains the sum across operations."""
-        retain_sem = asyncio.Semaphore(2)
-        reflect_sem = asyncio.Semaphore(10)
-        global_sem = asyncio.Semaphore(3)
+        retain_sem = CrossLoopSemaphore(2)
+        reflect_sem = CrossLoopSemaphore(10)
+        global_sem = CrossLoopSemaphore(3)
 
         retain_in_flight = 0
         retain_peak = 0
@@ -422,3 +507,66 @@ class TestSemaphoreEnforcement:
 
         assert retain_peak <= 2, f"retain cap exceeded: peak={retain_peak}"
         assert total_peak <= 3, f"global cap exceeded: peak={total_peak}"
+
+
+@pytest.mark.asyncio
+async def test_worker_task_llm_calls_queue_as_background():
+    """Calls made inside a worker task yield to live requests."""
+    global_sem = CrossLoopSemaphore(1)
+    served: list[str] = []
+    await global_sem.acquire()
+
+    async def call(tag: str, in_worker: bool):
+        if in_worker:
+            mark_background_task()
+        async with AsyncExitStack() as stack:
+            await llm_wrapper._acquire_permits(stack, "memory_think")
+            served.append(tag)
+
+    with (
+        patch.object(llm_wrapper, "_global_llm_semaphore", global_sem),
+        patch.object(llm_wrapper, "_per_op_llm_semaphores", {}),
+    ):
+        worker = asyncio.create_task(call("worker", True))
+        await asyncio.sleep(0.005)
+        live = asyncio.create_task(call("live", False))
+        await asyncio.sleep(0.005)
+        global_sem.release()
+        await asyncio.gather(worker, live)
+
+    assert served == ["live", "worker"]
+
+
+@pytest.mark.asyncio
+async def test_llm_calls_queue_by_the_tenant_bank_and_document_they_run_for():
+    """The permit queue reads tenant, bank and document from the engine's context.
+
+    Bank `a` queues three calls for one document, then bank `b` queues one. Banks take
+    turns, so `b` is served second rather than after all of `a`'s calls.
+    """
+    from hindsight_api.engine.llm_trace import reset_call_metadata, set_call_metadata
+    from hindsight_api.schema_context import _current_bank_id, _current_schema
+
+    global_sem = CrossLoopSemaphore(1)
+    served: list[str] = []
+
+    async def call(tag: str, bank: str, document: str) -> None:
+        _current_schema.set("tenant_x")
+        _current_bank_id.set(bank)
+        token = set_call_metadata({"document_id": document})
+        try:
+            async with llm_wrapper._attempt_permits("retain_extract_facts"):
+                served.append(tag)
+        finally:
+            reset_call_metadata(token)
+
+    with patch.object(llm_wrapper, "_global_llm_semaphore", global_sem):
+        await global_sem.acquire()
+        tasks = []
+        for tag, bank in [("a0", "a"), ("a1", "a"), ("a2", "a"), ("b0", "b")]:
+            tasks.append(asyncio.create_task(call(tag, bank, f"{bank}-doc")))
+            await asyncio.sleep(0.005)
+        global_sem.release()
+        await asyncio.gather(*tasks)
+
+    assert served == ["a0", "b0", "a1", "a2"]

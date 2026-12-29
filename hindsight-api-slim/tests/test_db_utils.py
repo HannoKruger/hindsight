@@ -6,16 +6,23 @@ user-code exception to surface as
 ``RuntimeError("generator didn't stop after athrow()")``, masking the real
 cause and producing identical failed-op rows in production (see the 1,934
 failed consolidations on ``shurick-memory`` in May 2026).
+
+Also covers what the acquire/retry paths *log*: several asyncpg errors carry no
+message, so ``str(e)`` is "" and a failure rendered as
+``Database acquire failed after N attempts: `` — an outage with the cause
+blanked out.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 import pytest
+from asyncpg.exceptions import DeadlockDetectedError
 
-from hindsight_api.engine.db_utils import _backoff_delay, acquire_with_retry
+from hindsight_api.engine.db_utils import _backoff_delay, acquire_with_retry, is_deadlock, retry_with_backoff
 
 
 class _FakeConnection:
@@ -100,3 +107,140 @@ def test_backoff_delay_is_jittered_and_bounded():
     # At/after saturation the cap holds: every sample <= max_delay.
     saturated = [_backoff_delay(20, base, max_delay) for _ in range(200)]
     assert all(max_delay / 2 <= d <= max_delay for d in saturated)
+
+
+class InterfaceError(Exception):
+    """Stands in for ``asyncpg.exceptions.InterfaceError``, raised with no args.
+
+    Named to match the driver deliberately: ``_is_retryable`` classifies by
+    ``type(exc).__name__``, so only this name reaches the retry-and-log path
+    under test. ``InterfaceError`` is also the case that matters most — asyncpg
+    raises it both for a dropped connection and for a pool that is closed and
+    will never serve again, and several of them carry no message at all.
+    """
+
+
+class _SilentlyFailingBackend:
+    """Backend whose acquires fail with an exception that stringifies to ""."""
+
+    _wraps_backend = True
+
+    @asynccontextmanager
+    async def acquire(self):
+        raise InterfaceError()
+        yield  # pragma: no cover - unreachable, keeps this an async generator
+
+
+@pytest.mark.asyncio
+async def test_acquire_failure_logs_name_exception_with_empty_str(monkeypatch, caplog):
+    """The acquire logs must name the exception even when it has no message.
+
+    ``str(e)`` is "" for a no-args driver error, which rendered the retry and
+    give-up lines as ``Database acquire failed after 2 attempts: `` — dropping
+    the single field that distinguishes a dropped connection from a closed pool
+    from an acquire timeout, and leaving an outage undiagnosable from the logs.
+    """
+    monkeypatch.setattr("hindsight_api.engine.db_utils._backoff_delay", lambda *a, **k: 0.0)
+
+    with caplog.at_level(logging.WARNING, logger="hindsight_api.engine.db_utils"):
+        with pytest.raises(InterfaceError):
+            async with acquire_with_retry(_SilentlyFailingBackend(), max_retries=1):
+                pass  # pragma: no cover - the acquire never succeeds
+
+    acquire_lines = [r.getMessage() for r in caplog.records if "Database acquire failed" in r.getMessage()]
+    assert acquire_lines, "the acquire path logged nothing at all"
+    for line in acquire_lines:
+        assert "InterfaceError" in line, f"log line dropped the exception class: {line!r}"
+
+
+@pytest.mark.asyncio
+async def test_retry_with_backoff_logs_name_exception_with_empty_str(monkeypatch, caplog):
+    """Same guarantee for the generic operation-retry path."""
+    monkeypatch.setattr("hindsight_api.engine.db_utils._backoff_delay", lambda *a, **k: 0.0)
+
+    async def always_fails():
+        raise InterfaceError()
+
+    with caplog.at_level(logging.WARNING, logger="hindsight_api.engine.db_utils"):
+        with pytest.raises(InterfaceError):
+            await retry_with_backoff(always_fails, max_retries=1)
+
+    op_lines = [r.getMessage() for r in caplog.records if "Database operation failed" in r.getMessage()]
+    assert op_lines, "the retry path logged nothing at all"
+    for line in op_lines:
+        assert "InterfaceError" in line, f"log line dropped the exception class: {line!r}"
+
+
+class _FakeAsyncpgPool:
+    """Raw asyncpg.Pool stand-in for the legacy acquire path."""
+
+    async def acquire(self) -> _FakeConnection:
+        return _FakeConnection()
+
+    async def release(self, conn: _FakeConnection) -> None:
+        conn.released += 1
+
+    def get_size(self) -> int:
+        return 5
+
+    def get_idle_size(self) -> int:
+        return 0
+
+
+@pytest.mark.parametrize("pool_factory", [_FakeBackend, _FakeAsyncpgPool], ids=["backend", "legacy-asyncpg"])
+@pytest.mark.parametrize(
+    ("threshold", "warns"),
+    [(0.05, True), (0.1, False), (0.0, False)],
+    ids=["default-warns", "raised-threshold-silent", "zero-disables"],
+)
+@pytest.mark.asyncio
+async def test_slow_acquire_warning_honours_configured_threshold(monkeypatch, caplog, pool_factory, threshold, warns):
+    """A 64 ms acquire (a cold TLS connection to Aurora Serverless) warns only above the configured threshold."""
+    from types import SimpleNamespace
+
+    clock = iter([100.0, 100.064])
+    # Swap the module's ``time`` binding, not ``time.perf_counter`` itself, so only this module sees the fake clock.
+    monkeypatch.setattr("hindsight_api.engine.db_utils.time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    monkeypatch.setattr(
+        "hindsight_api.engine.db_utils._get_raw_config",
+        lambda: SimpleNamespace(db_pool_slow_acquire_threshold_seconds=threshold),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="hindsight_api.engine.db_utils"):
+        async with acquire_with_retry(pool_factory()):
+            pass
+
+    assert any("Slow acquire" in r.getMessage() for r in caplog.records) is warns
+
+
+@pytest.mark.asyncio
+async def test_retry_if_limits_which_errors_are_retried(monkeypatch):
+    """``retry_if=is_deadlock`` re-runs a deadlock victim but leaves a timeout to the caller.
+
+    The retain write step relies on this (#7218): a deadlock is retried in place with the
+    facts already extracted, a timeout still fails the task so the worker's spaced retry
+    handles it without adding load to a struggling database.
+    """
+    monkeypatch.setattr("hindsight_api.engine.db_utils._backoff_delay", lambda *a, **k: 0.0)
+    calls = 0
+
+    async def deadlocks_once() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise DeadlockDetectedError("deadlock detected")
+        return "written"
+
+    assert await retry_with_backoff(deadlocks_once, retry_if=is_deadlock) == "written"
+    assert calls == 2
+
+    calls = 0
+
+    async def times_out() -> None:
+        nonlocal calls
+        calls += 1
+        raise asyncio.TimeoutError()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await retry_with_backoff(times_out, retry_if=is_deadlock)
+    assert calls == 1, "a timeout must not be retried in place"

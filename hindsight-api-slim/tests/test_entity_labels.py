@@ -115,7 +115,7 @@ def test_build_labels_model_single_value():
 
     # Defaults to None when omitted
     instance = Model()
-    assert instance.engagement is None  # type: ignore[attr-defined]
+    assert instance.model_dump(by_alias=True)["engagement"] is None
 
 
 def test_build_labels_model_multi_value():
@@ -141,7 +141,7 @@ def test_build_labels_model_multi_value():
     assert set(props["pedagogy"]["items"]["enum"]) == {"scaffolding", "active_engagement"}
 
     instance = Model()
-    assert instance.pedagogy == []  # type: ignore[attr-defined]
+    assert instance.model_dump(by_alias=True)["pedagogy"] == []
 
 
 def test_build_labels_model_mixed():
@@ -180,7 +180,7 @@ def test_build_labels_model_free_values_optional():
     topic = schema["properties"]["topic"]
     any_of_types = {branch.get("type") for branch in topic["anyOf"]}
     assert "string" in any_of_types and "null" in any_of_types
-    assert Model().topic is None  # type: ignore[attr-defined]
+    assert Model().model_dump(by_alias=True)["topic"] is None
 
 
 def test_build_labels_model_free_values_always_optional():
@@ -340,6 +340,18 @@ def test_build_labels_prompt_section_generates_key_values():
     assert "multi" in result  # prompt mentions multi-value nature
 
 
+def test_build_labels_prompt_section_shows_an_open_vocabulary_example_only_for_free_text_groups():
+    """The example teaches filling a label that repeats an entity; closed value lists don't need it."""
+    from hindsight_api.engine.retain.fact_extraction import _build_labels_prompt_section
+
+    free_text = EntityLabelsConfig(attributes=[LabelGroup(key="name", type="multi-text", description="Names")])
+    closed = EntityLabelsConfig(attributes=[LabelGroup(key="topic", values=[LabelValue(value="math")])])
+
+    assert '["PostgreSQL", "Postgres", "PG"]' in _build_labels_prompt_section(free_text)
+    assert "PostgreSQL" not in _build_labels_prompt_section(closed)
+    assert "even when the same words are also in the fact text" in _build_labels_prompt_section(closed)
+
+
 def test_build_labels_prompt_section_free_form_true():
     from hindsight_api.engine.retain.fact_extraction import _build_labels_prompt_section
 
@@ -400,6 +412,19 @@ def test_augment_texts_with_entities():
     assert "user" in augmented[0]
     # Original fact text should be present
     assert "User attended workshop" in augmented[0]
+
+
+def test_augment_texts_entities_are_order_independent():
+    """Every embed path reads entity names in its own order; the embedded text must not care."""
+    from hindsight_api.engine.retain.embedding_processing import augment_texts_with_dates
+    from hindsight_api.engine.retain.types import ExtractedFact
+
+    def facts(names):
+        return [ExtractedFact(fact_text="Bob met Alice", fact_type="world", entities=names)]
+
+    a = augment_texts_with_dates(facts(["Bob", "Alice", "Bob"]), str)
+    b = augment_texts_with_dates(facts(["Alice", "Bob"]), str)
+    assert a == b == ["Bob met Alice [Alice, Bob]"]
 
 
 # ─── _inject_label_tags ───────────────────────────────────────────────────────
@@ -612,7 +637,7 @@ def _run_label_post_processing(labels_cfg, labels_data: dict) -> set[str]:
                 if not isinstance(v, str) or not v.strip() or v.lower() in ("none", "null", "n/a"):
                     continue
                 label_str = f"{group.key}:{v.strip()}"
-                if group.type == "text":
+                if group.type in ("text", "multi-text"):
                     if label_str.lower() not in existing_texts_lower:
                         validated_entities.append(label_str)
                         existing_texts_lower.add(label_str.lower())
@@ -814,7 +839,9 @@ def test_extraction_schema_includes_labels_model():
     config.retain_mission = None
     config.retain_custom_instructions = None
 
-    prompt, schema = _build_extraction_prompt_and_schema(config)
+    extraction_prompt = _build_extraction_prompt_and_schema(config)
+    prompt = extraction_prompt.system_prompt
+    schema = extraction_prompt.response_schema
 
     # Schema should be a dynamic response model
     json_schema = schema.model_json_schema()
@@ -862,7 +889,7 @@ def test_extraction_schema_labels_in_required():
     config.retain_mission = None
     config.retain_custom_instructions = None
 
-    _, schema = _build_extraction_prompt_and_schema(config)
+    schema = _build_extraction_prompt_and_schema(config).response_schema
     fact_schema = schema.model_json_schema()["$defs"]["LabelsFact"]
     assert "labels" in fact_schema["required"]
 
@@ -883,7 +910,7 @@ def test_extraction_schema_no_labels_when_unconfigured():
     config.retain_mission = None
     config.retain_custom_instructions = None
 
-    _, schema = _build_extraction_prompt_and_schema(config)
+    schema = _build_extraction_prompt_and_schema(config).response_schema
     # No labels field in schema — it's a plain base response model
     json_schema = schema.model_json_schema()
     # Verify 'labels' is NOT a required or present field in any fact definition
@@ -903,11 +930,11 @@ async def test_retain_extracts_single_value_label(memory_real_llm, request_conte
     Verify that the LLM assigns the label and it ends up as a key:value entity on the memory unit.
     """
     memory = memory_real_llm
-    from hindsight_api.engine.memory_engine import fq_table
+    from hindsight_api.engine.schema import fq_store_table
 
     bank_id = f"test-labels-single-{uuid.uuid4().hex[:8]}"
     try:
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Configure entity_labels on the bank
         await memory._config_resolver.update_bank_config(
@@ -945,8 +972,8 @@ async def test_retain_extracts_single_value_label(memory_real_llm, request_conte
             rows = await conn.fetch(
                 f"""
                 SELECT e.canonical_name
-                FROM {fq_table("unit_entities")} ue
-                JOIN {fq_table("entities")} e ON e.id = ue.entity_id
+                FROM {fq_store_table("unit_entities")} ue
+                JOIN {fq_store_table("entities")} e ON e.id = ue.entity_id
                 WHERE ue.unit_id = ANY($1::uuid[])
                 """,
                 [u for u in unit_ids],
@@ -970,11 +997,11 @@ async def test_retain_extracts_multi_value_label(memory_real_llm, request_contex
     Verify that multiple label values can be assigned to a single fact.
     """
     memory = memory_real_llm
-    from hindsight_api.engine.memory_engine import fq_table
+    from hindsight_api.engine.schema import fq_store_table
 
     bank_id = f"test-labels-multi-{uuid.uuid4().hex[:8]}"
     try:
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         await memory._config_resolver.update_bank_config(
             bank_id=bank_id,
@@ -1013,8 +1040,8 @@ async def test_retain_extracts_multi_value_label(memory_real_llm, request_contex
             rows = await conn.fetch(
                 f"""
                 SELECT e.canonical_name
-                FROM {fq_table("unit_entities")} ue
-                JOIN {fq_table("entities")} e ON e.id = ue.entity_id
+                FROM {fq_store_table("unit_entities")} ue
+                JOIN {fq_store_table("entities")} e ON e.id = ue.entity_id
                 WHERE ue.unit_id = ANY($1::uuid[])
                 """,
                 [u for u in unit_ids],
@@ -1037,11 +1064,11 @@ async def test_retain_extracts_free_values_label(memory_real_llm, request_contex
     (not constrained to a predefined enum list).
     """
     memory = memory_real_llm
-    from hindsight_api.engine.memory_engine import fq_table
+    from hindsight_api.engine.schema import fq_store_table
 
     bank_id = f"test-labels-free-{uuid.uuid4().hex[:8]}"
     try:
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         await memory._config_resolver.update_bank_config(
             bank_id=bank_id,
@@ -1075,8 +1102,8 @@ async def test_retain_extracts_free_values_label(memory_real_llm, request_contex
             rows = await conn.fetch(
                 f"""
                 SELECT e.canonical_name
-                FROM {fq_table("unit_entities")} ue
-                JOIN {fq_table("entities")} e ON e.id = ue.entity_id
+                FROM {fq_store_table("unit_entities")} ue
+                JOIN {fq_store_table("entities")} e ON e.id = ue.entity_id
                 WHERE ue.unit_id = ANY($1::uuid[])
                 """,
                 [u for u in unit_ids],
@@ -1101,11 +1128,11 @@ async def test_retain_extracts_map_type_entities(memory_real_llm, request_contex
     End-to-end: retain content with a map-type entity_labels group.
     Verify that structured entity fields are extracted as key:field:value entity strings.
     """
-    from hindsight_api.engine.memory_engine import fq_table
+    from hindsight_api.engine.schema import fq_store_table
 
     bank_id = f"test-labels-map-{uuid.uuid4().hex[:8]}"
     try:
-        await memory_real_llm.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory_real_llm.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Configure a map-type entity label
         await memory_real_llm._config_resolver.update_bank_config(
@@ -1143,8 +1170,8 @@ async def test_retain_extracts_map_type_entities(memory_real_llm, request_contex
             rows = await conn.fetch(
                 f"""
                 SELECT e.canonical_name
-                FROM {fq_table("unit_entities")} ue
-                JOIN {fq_table("entities")} e ON e.id = ue.entity_id
+                FROM {fq_store_table("unit_entities")} ue
+                JOIN {fq_store_table("entities")} e ON e.id = ue.entity_id
                 WHERE ue.unit_id = ANY($1::uuid[])
                 """,
                 [u for u in unit_ids],
@@ -1919,7 +1946,7 @@ async def test_retain_multivalue_tag_entities_all_stored(memory_real_llm, reques
 
     bank_id = f"test-1558-multivalue-tag-{uuid.uuid4().hex[:8]}"
     try:
-        await memory_real_llm.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory_real_llm.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # Configure entity labels matching the bug report scenario:
         # - multi-values type
@@ -2009,7 +2036,7 @@ async def test_retain_multivalue_tag_entities_second_retain(memory_real_llm, req
 
     bank_id = f"test-1558-second-{uuid.uuid4().hex[:8]}"
     try:
-        await memory_real_llm.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory_real_llm.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         await memory_real_llm._config_resolver.update_bank_config(
             bank_id=bank_id,
@@ -2081,6 +2108,8 @@ async def test_retain_multivalue_tag_entities_second_retain(memory_real_llm, req
 
 
 @pytest.mark.asyncio
+# Same as test_entity_intrabatch_dedup: the merging under test is the Postgres resolver's.
+@pytest.mark.memory_backend_incompatible
 async def test_entity_resolution_does_not_merge_distinct_label_values(memory, request_context):
     """
     GH-1558 reproducer (deterministic): directly test that entity resolution
@@ -2090,20 +2119,20 @@ async def test_entity_resolution_does_not_merge_distinct_label_values(memory, re
     With the 0.6 merge threshold and temporal/co-occurrence boosts, the resolver
     might incorrectly merge them into a single entity.
     """
-    from hindsight_api.engine.memory_engine import fq_table
     from hindsight_api.engine.retain.entity_processing import resolve_entities
     from hindsight_api.engine.retain.types import EntityRef, ProcessedFact
+    from hindsight_api.engine.schema import fq_store_table
 
     bank_id = f"test-1558-resolve-{uuid.uuid4().hex[:8]}"
     try:
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
         # First, insert a "use:use-001" entity into the bank so that
         # entity resolution has an existing entity to match against
         async with memory._pool.acquire() as conn:
             await conn.execute(
                 f"""
-                INSERT INTO {fq_table("entities")} (bank_id, canonical_name, first_seen, last_seen, mention_count)
+                INSERT INTO {fq_store_table("entities")} (bank_id, canonical_name, first_seen, last_seen, mention_count)
                 VALUES ($1, $2, now(), now(), 1)
                 ON CONFLICT DO NOTHING
                 """,
@@ -2307,7 +2336,7 @@ async def test_retain_application_tags_extract_complete_pairs(memory_real_llm, r
     chunk. This test fails when any expected pair is incomplete, surfacing that
     inconsistency.
     """
-    from hindsight_api.engine.memory_engine import fq_table
+    from hindsight_api.engine.schema import fq_store_table
 
     bank_id = f"test-app-pairs-{uuid.uuid4().hex[:8]}"
     # Three tagged elements in ONE chunk, with surface forms that differ from the
@@ -2323,7 +2352,7 @@ async def test_retain_application_tags_extract_complete_pairs(memory_real_llm, r
         for name in elements
     }
     try:
-        await memory_real_llm.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory_real_llm.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
         await memory_real_llm._config_resolver.update_bank_config(
             bank_id=bank_id,
             updates=_build_application_label_config(),
@@ -2351,8 +2380,8 @@ async def test_retain_application_tags_extract_complete_pairs(memory_real_llm, r
             entity_rows = await conn.fetch(
                 f"""
                 SELECT e.canonical_name
-                FROM {fq_table("unit_entities")} ue
-                JOIN {fq_table("entities")} e ON e.id = ue.entity_id
+                FROM {fq_store_table("unit_entities")} ue
+                JOIN {fq_store_table("entities")} e ON e.id = ue.entity_id
                 WHERE ue.unit_id = ANY($1::uuid[])
                 """,
                 [u for u in unit_ids],
@@ -2378,3 +2407,244 @@ async def test_retain_application_tags_extract_complete_pairs(memory_real_llm, r
         )
     finally:
         await memory_real_llm.delete_bank(bank_id, request_context=request_context)
+
+
+# ─── multi-text (open-vocabulary multi-valued labels, issue #4025) ────────────
+
+
+def test_parse_entity_labels_multi_text_type():
+    """type='multi-text' round-trips through parse_entity_labels."""
+    cfg = parse_entity_labels(
+        [
+            {
+                "key": "name",
+                "type": "multi-text",
+                "tag": True,
+                "description": "Every name the subject is known by",
+            }
+        ]
+    )
+    assert cfg is not None
+    assert cfg.attributes[0].type == "multi-text"
+    assert cfg.attributes[0].tag is True
+
+
+def test_build_labels_model_multi_text_is_unconstrained_list():
+    """type='multi-text' → list[str] with no enum constraint and an empty-list default."""
+    cfg = parse_entity_labels([{"key": "name", "type": "multi-text", "description": "Names"}])
+    Model = build_labels_model(cfg)
+    assert Model is not None
+
+    prop = Model.model_json_schema()["properties"]["name"]
+    assert prop["type"] == "array"
+    assert prop["items"] == {"type": "string"}, f"multi-text items must be unconstrained strings, got: {prop['items']}"
+
+    # Any strings are accepted, and the field is optional (defaults to []).
+    filled = Model.model_validate({"name": ["Kubernetes", "k8s", "kube"]})
+    assert filled.model_dump(by_alias=True)["name"] == ["Kubernetes", "k8s", "kube"]
+    assert Model().model_dump(by_alias=True)["name"] == []
+
+
+def test_build_labels_model_multi_text_ignores_declared_values():
+    """A multi-text group with example values still produces an unconstrained list."""
+    cfg = parse_entity_labels([{"key": "name", "type": "multi-text", "values": [{"value": "kubernetes"}]}])
+    Model = build_labels_model(cfg)
+    assert Model is not None
+    assert Model.model_json_schema()["properties"]["name"]["items"] == {"type": "string"}
+
+
+def test_build_labels_lookup_skips_multi_text():
+    """multi-text has no fixed vocabulary, so nothing enters the lookup set."""
+    cfg = parse_entity_labels(
+        [
+            {"key": "name", "type": "multi-text", "values": [{"value": "kubernetes"}]},
+            {"key": "topic", "type": "value", "values": [{"value": "infra"}]},
+        ]
+    )
+    lookup = build_labels_lookup(cfg)
+    assert "name:kubernetes" not in lookup
+    assert lookup == {"topic:infra"}
+
+
+def test_is_label_entity_multi_text_prefix_match():
+    """multi-text label entities are recognised by their key prefix, like text."""
+    cfg = parse_entity_labels([{"key": "name", "type": "multi-text"}])
+    lookup = build_labels_lookup(cfg)
+    assert is_label_entity("name:k8s", cfg, lookup)
+    assert is_label_entity("Name:Kube", cfg, lookup)
+    assert not is_label_entity("Kubernetes", cfg, lookup)
+    assert not is_label_entity("other:k8s", cfg, lookup)
+
+
+def test_build_labels_prompt_section_multi_text():
+    """multi-text groups are described as an open list, with no value enumeration."""
+    from hindsight_api.engine.retain.fact_extraction import _build_labels_prompt_section
+
+    cfg = EntityLabelsConfig(
+        attributes=[
+            LabelGroup(key="name", type="multi-text", description="Every name the subject is known by"),
+        ]
+    )
+    result = _build_labels_prompt_section(cfg)
+    assert "CLASSIFICATION ATTRIBUTES" in result
+    assert "- name (list of free text, empty list if none): Every name the subject is known by" in result
+
+
+def test_multi_text_post_processing_keeps_every_value():
+    """Every extracted multi-text value becomes a key:value entity, bypassing the enum lookup."""
+    cfg = parse_entity_labels([{"key": "name", "type": "multi-text"}])
+    entity_texts = _run_label_post_processing(cfg, {"name": ["Kubernetes", "k8s", "kube"]})
+    assert entity_texts == {"name:Kubernetes", "name:k8s", "name:kube"}
+
+
+def test_multi_text_post_processing_rejects_sentinels_and_blanks():
+    """'None'/'null'/'n/a' and blank strings never become entities."""
+    cfg = parse_entity_labels([{"key": "name", "type": "multi-text"}])
+    entity_texts = _run_label_post_processing(cfg, {"name": ["None", "null", "n/a", "  ", "k8s"]})
+    assert entity_texts == {"name:k8s"}
+
+
+def test_multi_text_post_processing_empty_list_produces_no_entity():
+    cfg = parse_entity_labels([{"key": "name", "type": "multi-text"}])
+    assert _run_label_post_processing(cfg, {"name": []}) == set()
+
+
+def test_inject_label_tags_covers_multi_text():
+    """tag=True on a multi-text group writes every extracted value to the fact's tags."""
+    from hindsight_api.engine.retain.fact_extraction import _inject_label_tags
+
+    class _Fact:
+        def __init__(self, entities, tags):
+            self.entities = entities
+            self.tags = tags
+
+    class _Config:
+        entity_labels = [{"key": "name", "type": "multi-text", "tag": True}]
+
+    fact = _Fact(entities=["Kubernetes", "name:kubernetes", "name:k8s", "name:kube"], tags=[])
+    _inject_label_tags([fact], _Config())
+    assert fact.tags == ["name:kubernetes", "name:k8s", "name:kube"]
+
+
+def test_build_map_fields_model_multi_text_field():
+    """multi-text is available inside map groups too, as an unconstrained list field."""
+    from hindsight_api.engine.retain.entity_labels import _build_map_fields_model
+
+    Model = _build_map_fields_model(
+        {"name": MapField(type="text"), "aliases": MapField(type="multi-text", description="Other names")},
+        "PersonEntity",
+    )
+    assert Model is not None
+    props = Model.model_json_schema()["properties"]
+    assert props["aliases"]["type"] == "array"
+    assert props["aliases"]["items"] == {"type": "string"}
+
+
+def test_map_entity_post_processing_multi_text_field():
+    """A multi-text map field flattens to one key:field:value entity per value."""
+    from hindsight_api.engine.retain.fact_extraction import _extract_map_entities
+
+    fields = {"name": MapField(type="text"), "aliases": MapField(type="multi-text")}
+    validated: list[str] = []
+    existing: set[str] = set()
+    _extract_map_entities({"name": "Kubernetes", "aliases": ["k8s", "kube"]}, fields, "tool:", validated, existing)
+
+    assert set(validated) == {"tool:name:Kubernetes", "tool:aliases:k8s", "tool:aliases:kube"}
+
+
+def test_append_map_fields_prompt_multi_text():
+    """multi-text map fields are described as a free-text list in the prompt."""
+    from hindsight_api.engine.retain.fact_extraction import _append_map_fields_prompt
+
+    lines: list[str] = []
+    _append_map_fields_prompt({"aliases": MapField(type="multi-text", description="Other names")}, lines)
+    assert lines == ["    • aliases (list of free text, [] if none): Other names"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.hs_llm_core
+async def test_retain_extracts_multi_text_label(memory_real_llm, request_context):
+    """
+    End-to-end (issue #4025): a tag=True multi-text group lets the bank derive an
+    open vocabulary from the content — the alternative names are stated in the text,
+    not supplied by the caller — and every extracted value becomes a filterable tag.
+    """
+    memory = memory_real_llm
+
+    bank_id = f"test-labels-multi-text-{uuid.uuid4().hex[:8]}"
+    try:
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+
+        await memory._config_resolver.update_bank_config(
+            bank_id=bank_id,
+            updates={
+                "entity_labels": [
+                    {
+                        "key": "name",
+                        "type": "multi-text",
+                        "tag": True,
+                        "description": (
+                            "Every name the subject of this fact is known by — its canonical name "
+                            "plus abbreviations, acronyms, short forms and alternative spellings."
+                        ),
+                    }
+                ],
+            },
+            context=request_context,
+        )
+
+        unit_ids = await memory.retain_async(
+            bank_id=bank_id,
+            content=(
+                "We deploy services to a Kubernetes cluster on EKS — the team usually just says "
+                "k8s, or kube. Helm charts live in the monorepo."
+            ),
+            request_context=request_context,
+        )
+        assert len(unit_ids) > 0, "Should have extracted at least one fact"
+
+        entities = await memory.list_entities(bank_id, search="name:", limit=100, request_context=request_context)
+        name_labels = {e["canonical_name"].lower() for e in entities["items"]}
+        # More than one value under a single key — the thing a `text` group cannot express.
+        assert len(name_labels) > 1, f"multi-text must produce several values for one key. Got: {sorted(name_labels)}"
+        abbreviations = {n for n in name_labels if "k8s" in n or "kube" in n}
+        assert abbreviations, (
+            f"Expected an abbreviation from the content among the name labels. Got: {sorted(name_labels)}"
+        )
+
+        # tag=True makes each extracted value filterable at recall time.
+        page = await memory.list_memory_units(
+            bank_id,
+            tags=[sorted(abbreviations)[0]],
+            tags_match="any_strict",
+            request_context=request_context,
+        )
+        assert page["total"] > 0, (
+            f"tag=True must make '{sorted(abbreviations)[0]}' filterable; no unit carried it. Labels: {sorted(name_labels)}"
+        )
+    finally:
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.parametrize("key", ["_mood", "__class__", "model_config", "model_dump", "model_fields", "my key", "a:b"])
+def test_build_labels_model_accepts_any_key(key: str):
+    """A label key Pydantic would refuse as an attribute name still builds, and stays the JSON key (#7779).
+
+    Before, such a key passed the config check and then failed every retain of the bank.
+    """
+    cfg = parse_entity_labels(
+        [
+            {"key": key, "type": "value", "optional": False, "values": [{"value": "good"}]},
+            {"key": "person", "type": "map", "fields": {key: {"type": "text"}}},
+        ]
+    )
+    Model = build_labels_model(cfg)
+    assert Model is not None
+
+    schema = Model.model_json_schema()
+    assert set(schema["properties"]) == {key, "person"}
+    assert schema["required"] == [key]
+    assert set(schema["$defs"]["PersonEntity"]["properties"]) == {key}
+
+    answer = {key: "good", "person": [{key: "Bob"}]}
+    assert Model.model_validate(answer).model_dump(by_alias=True) == answer

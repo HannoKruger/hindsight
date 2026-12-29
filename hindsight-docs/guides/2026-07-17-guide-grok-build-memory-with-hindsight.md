@@ -14,34 +14,32 @@ If you want **Grok Build memory with Hindsight**, the setup is the `hindsight-me
 
 This works because Grok Build reads Claude Code plugins natively — hooks, MCP servers, skills, and marketplace metadata all work as-is. The plugin hooks into Grok Build's lifecycle events: a `UserPromptSubmit` hook drives auto-recall, and a `Stop` hook drives auto-retain. That gives Grok Build long-term memory across sessions instead of forcing every new session to rediscover the same context.
 
-This guide walks through adding the marketplace, installing the plugin, configuring an LLM provider for memory extraction, understanding how memory is scoped, and a quick verification flow so you can confirm memory is actually being used. Keep the [docs home](https://hindsight.vectorize.io/docs) and the [quickstart guide](https://hindsight.vectorize.io/docs/quickstart) nearby while you work.
+This guide walks through adding the marketplace, installing the plugin, configuring an LLM provider for memory extraction, understanding how memory is scoped, and a quick verification flow so you can confirm memory is actually being used. Keep the [docs home](https://hindsight.ai/oss/docs) and the [quickstart guide](https://hindsight.ai/oss/docs/quickstart) nearby while you work.
 
 <!-- truncate -->
 
 > **Quick answer**
 >
-> 1. `claude plugin marketplace add vectorize-io/hindsight`.
-> 2. `claude plugin install hindsight-memory`.
-> 3. Set an LLM provider key for extraction (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`).
-> 4. Run `grok` — the plugin activates automatically.
-> 5. Verify that a later session remembers what an earlier one stored.
+> 1. `npx @vectorize-io/hindsight-coding-agents install grok-build`.
+> 2. Set an LLM provider key for extraction (`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`).
+> 3. Run `grok` — the plugin activates automatically.
+> 4. Verify that a later session remembers what an earlier one stored.
 
 ## Prerequisites
 
 Before you start, make sure you have:
 
 - Grok Build installed and working (the `grok` command)
-- The `claude` CLI available to add the marketplace and install the plugin
+- Node.js with `npx` available to run the installer
 - An LLM provider key for memory extraction, or a reachable external Hindsight server
-- Optionally, [Hindsight Cloud](https://hindsight.vectorize.io) or a self-hosted server if you don't want the plugin to run Hindsight locally
+- Optionally, [Hindsight Cloud](https://hindsight.ai) or a self-hosted server if you don't want the plugin to run Hindsight locally
 
 ## Step 1: Add the marketplace and install the plugin
 
-Grok Build reads Claude Code plugins natively, so installation uses the standard Claude Code commands. Grok Build will discover and activate the plugin automatically.
+Grok Build reads Claude Code plugins natively, so one installer command sets it up. Grok Build will discover and activate the plugin automatically.
 
 ```bash
-claude plugin marketplace add vectorize-io/hindsight
-claude plugin install hindsight-memory
+npx @vectorize-io/hindsight-coding-agents install grok-build
 ```
 
 The `hindsight-memory` plugin is the same one that powers Claude Code — all features, configuration options, and knowledge tools are fully available in Grok Build.
@@ -84,7 +82,7 @@ The plugin hooks into Grok Build's lifecycle events:
 - **Knowledge tools:** Grok can read, write, and search its own memory directly through MCP tools such as `agent_knowledge_recall` and `agent_knowledge_ingest`.
 - **Daemon management:** the plugin can auto-start and stop a local `hindsight-embed` daemon, or connect to an external Hindsight server.
 
-For lower-level behavior, read [Hindsight's recall API](https://hindsight.vectorize.io/docs/api/recall) and [Hindsight's retain API](https://hindsight.vectorize.io/docs/api/retain).
+For lower-level behavior, read [Hindsight's recall API](https://hindsight.ai/oss/docs/api/recall) and [Hindsight's retain API](https://hindsight.ai/oss/docs/api/retain).
 
 ## Per-project and per-tool memory
 
@@ -107,7 +105,7 @@ export HINDSIGHT_BANK_ID=grok_build
 grok
 ```
 
-For the full configuration reference, see the [Claude Code configuration docs](https://hindsight.vectorize.io/sdks/integrations/claude-code#configuration).
+For the full configuration reference, see the [Claude Code configuration docs](https://hindsight.ai/oss/sdks/integrations/coding-agents#configuration).
 
 ## Verify that memory is working
 
@@ -159,9 +157,9 @@ Run `grok plugin list` to confirm `hindsight-memory` is installed, and `grok ins
 
 ## Next Steps
 
-- Start with [Hindsight Cloud](https://hindsight.vectorize.io) if you want a hosted backend
-- Read the [full Hindsight docs](https://hindsight.vectorize.io/docs)
-- Follow the [quickstart guide](https://hindsight.vectorize.io/docs/quickstart)
-- Review [Hindsight's recall API](https://hindsight.vectorize.io/docs/api/recall)
-- Review [Hindsight's retain API](https://hindsight.vectorize.io/docs/api/retain)
-- Read the [Grok Build integration docs](https://hindsight.vectorize.io/docs/integrations/grok-build)
+- Start with [Hindsight Cloud](https://hindsight.ai) if you want a hosted backend
+- Read the [full Hindsight docs](https://hindsight.ai/oss/docs)
+- Follow the [quickstart guide](https://hindsight.ai/oss/docs/quickstart)
+- Review [Hindsight's recall API](https://hindsight.ai/oss/docs/api/recall)
+- Review [Hindsight's retain API](https://hindsight.ai/oss/docs/api/retain)
+- Read the [Grok Build integration docs](https://hindsight.ai/oss/docs/integrations/grok-build)

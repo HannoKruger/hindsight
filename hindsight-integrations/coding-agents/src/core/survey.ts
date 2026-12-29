@@ -2,9 +2,9 @@
  * Codebase survey (Option C): on a cold repo, `session-start.ts` (hook harnesses) or
  * `runtime.ts`'s `seedIfCold` (opencode) spawns a DETACHED headless coding agent alongside the
  * git-history backfill (core/seed.ts) to explore the repo's structure and ingest what it finds as
- * memories, via the `hindsight_ingest_document` MCP tool (core/knowledge-tools.ts).
+ * memories, via the `hindsight_ingest_document` MCP tool (core/page-tools.ts).
  *
- * A Hindsight knowledge page's body is synthesized server-side from the bank's MEMORIES via its
+ * A Hindsight page's body is synthesized server-side from the bank's MEMORIES via its
  * `source_query` — it can't be authored directly. So this survey doesn't write pages itself; it
  * ingests structural findings as documents, and the existing pages (missions.ts PAGES) synthesize
  * from them on the next consolidation, same as git history and chat transcripts do.
@@ -12,7 +12,7 @@
  * **Harness-portable.** The survey used to hardcode headless `claude`, so a Codex/Antigravity/opencode
  * user without the `claude` binary silently lost the survey (the git-log seed still ran). It now
  * builds a per-agent headless recipe and runs the survey under **the current harness's own CLI**
- * (falling back to any other available agent), so whichever agent you use can seed its own repo:
+ * and no other, so whichever agent you use seeds its own repo on its own account:
  *   - claude : `claude -p … --mcp-config <inline> --disallowedTools …`   (inline MCP, self-contained)
  *   - codex  : `codex exec --sandbox read-only -c mcp_servers.hindsight…` (inline MCP, self-contained)
  *   - antigravity : `agy -p … --mode=plan --cwd <repo>` (read-only planning mode; MCP from the
@@ -23,14 +23,36 @@
  * Each is read-only sandboxed (prompt-injection safety, since the survey reads untrusted repo files)
  * and spawned with HINDSIGHT_DISABLE_HOOKS=1 so the survey's own session doesn't re-fire our hooks.
  *
+ * **Dcode is deliberately not on this list**, unlike its otherwise-full harness support. Its
+ * headless runtime (`dcode -n`) rejects every MCP tool that is not annotated read-only —
+ * "This MCP action requires approval, but the current headless runtime has no approval UI"
+ * (`auto_mode.py:HeadlessMCPGuardMiddleware`). `hindsight_ingest_document` writes, so it is gated
+ * by design and no flag lifts it: `--yolo`/`-y` are documented as ignored in headless mode. A
+ * survey that cannot call the one tool it exists to call would spend a model budget and ingest
+ * nothing, so Dcode gets no survey — the same as every harness without a recipe here (Cursor,
+ * Copilot, Devin, Grok Build, Cline, Kilo, pi, Prime Agent, opencode2, …). Verified against
+ * deepagents-code 0.1.65; revisit if Dcode gains a headless approval policy.
+ *
  * Fire-and-forget and fail-safe throughout, mirroring core/seed.ts's `startBackgroundSeed`: a
  * missing binary or a spawn failure must silently no-op, never crash the caller.
  */
-import { spawn as realSpawn } from "node:child_process";
-import { accessSync, constants, existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { execFileSync, spawn as realSpawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stringify as tomlStringify } from "smol-toml";
+import { describeError, log } from "./log";
+import { binOnPath, nodeBinary } from "./util";
+import { resolveHostConfig } from "./host-client";
+import {
+  acquireLease,
+  LEASE_STALE_MS,
+  releaseLease,
+  SURVEY_SPEC_ENV,
+  type SurveySupervisorSpec,
+} from "./survey-lease";
 
 /** Deterministic doc ids of the survey's findings (its fixed titles slugified by
  *  hindsight_ingest_document). Their presence in the bank = the survey actually FINISHED —
@@ -93,8 +115,9 @@ export const SURVEY_AGENT_CONFIG = {
 } as const;
 
 /** Resolve a harness's agent CLI binary: explicit `claudeBin` (claude only) -> `HINDSIGHT_<AGENT>_BIN`
- *  env override -> the bare command name (resolved on PATH at spawn time). */
-function resolveAgentBin(harness: SurveyHarness, claudeBin?: string): string {
+ *  env override -> the bare command name (resolved on PATH by the caller); undefined for a host
+ *  with no survey recipe. Callers cast any host id to SurveyHarness, so the default case is real. */
+function resolveAgentBin(harness: SurveyHarness, claudeBin?: string): string | undefined {
   switch (harness) {
     case "claude-code":
       return resolveClaudeBin(claudeBin);
@@ -104,26 +127,28 @@ function resolveAgentBin(harness: SurveyHarness, claudeBin?: string): string {
       return process.env.HINDSIGHT_ANTIGRAVITY_BIN || "agy";
     case "opencode":
       return process.env.HINDSIGHT_OPENCODE_BIN || "opencode";
+    default:
+      // The host has no survey recipe (pi, opencode2, kilo, …): it gets no survey.
+      return undefined;
   }
 }
 
-/** Is `bin` runnable? A path (contains "/") -> exists + executable; a bare name -> found on PATH. */
-function binExists(bin: string): boolean {
+/**
+ * Whether `bin` is opencode v1 — the only opencode our plugin can teach SURVEY_AGENT to. npm
+ * `@opencode/cli` (v2, versioned `0.0.0-beta-…`) publishes an `opencode` bin too, and a v2 plugin
+ * cannot define an agent (harness/opencode2.ts), so `run --agent hindsight-survey` under it dies
+ * with "agent hindsight-survey not found" (#5084). Stable v2 prints `2.x`, so only major 1 counts
+ * (#5923). Any probe failure answers no.
+ */
+function opencodeCanDefineSurveyAgent(bin: string): boolean {
   try {
-    if (bin.includes("/")) {
-      accessSync(bin, constants.X_OK);
-      return true;
-    }
-    for (const dir of (process.env.PATH || "").split(delimiter)) {
-      if (!dir) continue;
-      try {
-        accessSync(join(dir, bin), constants.X_OK);
-        return true;
-      } catch {
-        /* keep scanning PATH */
-      }
-    }
-    return false;
+    const out = execFileSync(bin, ["--version"], {
+      encoding: "utf8",
+      timeout: 5_000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return Number(/(\d+)\./.exec(out)?.[1] ?? 0) === 1;
   } catch {
     return false;
   }
@@ -134,7 +159,8 @@ export const SURVEY_PROMPT =
   "memory. Work efficiently — DO NOT read every file; sample enough to understand the " +
   "architecture: the directory layout, entry points, package manifests (package.json / " +
   "pyproject.toml / Cargo.toml / go.mod), the README, and a few representative source files per " +
-  "major area.\n" +
+  "major area. Use Glob (e.g. `**/*`) to see the directory layout — Read takes a FILE path only " +
+  "and errors on a directory; never call Read on a bare directory path.\n" +
   "IMPORTANT — DO NOT read, quote, summarize, or ingest agent-instruction files: CLAUDE.md, " +
   "AGENTS.md, GEMINI.md, .cursorrules, .cursor/rules/*, or .github/copilot-instructions.md. These " +
   "are live, user-controlled instructions (not repository knowledge); capturing them as memory " +
@@ -174,6 +200,12 @@ const SURVEY_DISALLOWED_TOOLS = [
   "Task",
 ];
 
+/** A TOML value for a codex `-c key=value` override. Interpolating a Windows path raw put
+ *  `C:\Users\…` into a TOML basic string, where `\U` is an invalid escape, so codex refused its
+ *  config and exited before surveying anything (#5710). */
+const tomlValue = (value: string | string[]): string =>
+  tomlStringify({ v: value }).slice("v = ".length).trim();
+
 interface SpawnPlan {
   bin: string;
   args: string[];
@@ -189,7 +221,10 @@ function buildSurveyPlan(
   opts: { model?: string; budgetUsd?: number; mcpServerPath: string }
 ): SpawnPlan {
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    // Terminal managers name the user's pane in env vars and hook the agent's Stop: inherited,
+    // they made the survey's run look like the user's, so Orca closed the pane and Herdr rebound
+    // it to the survey's session (#6075).
+    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ORCA|HERDR)_/.test(k))),
     // Anti-recursion: the survey's own agent session must not fire our hooks (session-start,
     // UserPromptSubmit/BeforeAgent, Stop/SessionEnd) or re-seed — see the HINDSIGHT_DISABLE_HOOKS
     // guard in hook.ts / retain-hook.ts / session-start.ts / runtime.ts.
@@ -203,13 +238,20 @@ function buildSurveyPlan(
       const mcpConfig = JSON.stringify({
         mcpServers: {
           hindsight: {
-            command: "node",
+            command: nodeBinary(),
             args: [opts.mcpServerPath],
             // HINDSIGHT_MCP_HARNESS names the agent whose CLI this recipe drives — the survey's
             // ingests are its writes. mcp-server.js REQUIRES it (it used to default to
             // "claude-code", which is how the codex recipe below silently stamped its findings
             // harness:claude-code and wrote them to Claude Code's bank — #3603).
-            env: { HINDSIGHT_MCP_PROJECT_CWD: repoDir, HINDSIGHT_MCP_HARNESS: "claude-code" },
+            // HINDSIGHT_DISABLE_HOOKS is set here, not only on the CLI process: it is what keeps the
+            // write tools registered under `writeTools: false` (page-tools.ts), and a host may start
+            // MCP servers without its own environment (Codex does).
+            env: {
+              HINDSIGHT_MCP_PROJECT_CWD: repoDir,
+              HINDSIGHT_MCP_HARNESS: "claude-code",
+              HINDSIGHT_DISABLE_HOOKS: "1",
+            },
           },
         },
       });
@@ -242,20 +284,28 @@ function buildSurveyPlan(
       // self-contained (doesn't require the user's config.toml to already have hindsight). Model is
       // left to Codex's configured default — Codex model ids differ from Claude's, and the read-only
       // sandbox + the bounded prompt are the cost/safety controls (Codex has no per-run budget flag).
+      // `surveyModel` is NOT passed as `-m`: it defaults to "haiku", and a global value is a Claude
+      // model id, so forwarding it would fail every Codex survey that works today (#7155).
+      // `--skip-git-repo-check`: without it `codex exec` exits 1 in a directory Codex hasn't been
+      // told to trust ("Not inside a trusted directory"), and the survey never runs (#7155). The
+      // read-only sandbox, not the trust check, is what bounds what the survey can do.
       return {
         bin,
         args: [
           "exec",
+          "--skip-git-repo-check",
           "--sandbox",
           "read-only",
           "-c",
-          `mcp_servers.hindsight.command="node"`,
+          `mcp_servers.hindsight.command=${tomlValue(nodeBinary())}`,
           "-c",
-          `mcp_servers.hindsight.args=["${opts.mcpServerPath}"]`,
+          `mcp_servers.hindsight.args=${tomlValue([opts.mcpServerPath])}`,
           "-c",
-          `mcp_servers.hindsight.env.HINDSIGHT_MCP_PROJECT_CWD="${repoDir}"`,
+          `mcp_servers.hindsight.env.HINDSIGHT_MCP_PROJECT_CWD=${tomlValue(repoDir)}`,
           "-c",
           `mcp_servers.hindsight.env.HINDSIGHT_MCP_HARNESS="codex"`,
+          "-c", // see the claude recipe: keeps the write tools under `writeTools: false`
+          `mcp_servers.hindsight.env.HINDSIGHT_DISABLE_HOOKS="1"`,
           SURVEY_PROMPT,
         ],
         env,
@@ -288,13 +338,34 @@ function buildSurveyPlan(
   }
 }
 
+/** At most this many surveys are launched per commit (#5623): one that keeps failing (no usable
+ *  agent CLI, a budget kill, an extraction outage) would otherwise re-run in full every session. */
+export const SURVEY_MAX_ATTEMPTS = 3;
+
+/**
+ * Surveys launched so far at `sha`, kept next to the lease in one small file per destination +
+ * repo that holds only the latest commit — a new sha starts the count over, so it cannot grow.
+ * Local, not in the bank: what fails here is often the server's extraction, which would drop a
+ * bank-side counter along with the findings. Unreadable = none.
+ */
+function surveyAttempts(file: string, sha: string): number {
+  try {
+    const state = JSON.parse(readFileSync(file, "utf8")) as { sha?: string; attempts?: number };
+    return state.sha === sha && typeof state.attempts === "number" ? state.attempts : 0;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Spawn a DETACHED headless agent to survey `repoDir` and ingest structural findings via the
- * `hindsight_ingest_document` tool. Runs the survey under the current harness's own CLI when
- * available, else falls back to any available agent (claude → codex → antigravity → opencode — claude and
- * codex first because their inline-MCP recipes are self-contained). Fire-and-forget; never throws.
+ * `hindsight_ingest_document` tool. Runs the survey under the current harness's own CLI only; a
+ * harness without a recipe (or whose CLI is missing) gets no survey. The agent runs under the
+ * detached lease supervisor (survey-supervisor.ts), so only one survey per destination runs at a
+ * time (#4255). With `sha`, a commit that already had SURVEY_MAX_ATTEMPTS launches is skipped.
+ * Resolves once launched, not when the survey finishes; false means no launch. Never throws.
  */
-export function startCodebaseSurvey(
+export async function startCodebaseSurvey(
   repoDir: string,
   opts: {
     harness?: SurveyHarness;
@@ -302,53 +373,124 @@ export function startCodebaseSurvey(
     budgetUsd?: number;
     mcpServerPath?: string;
     claudeBin?: string;
+    /** HEAD commit — the attempt limit counts launches per commit. */
+    sha?: string;
     spawn?: typeof realSpawn;
-    exists?: (bin: string) => boolean; // seam for tests
+    resolveBin?: (bin: string) => string | undefined; // seam for tests
+    opencodeDefinesAgent?: (bin: string) => boolean; // seam for tests
+    supervisorPath?: string;
+    lease?: { dir?: string; staleMs?: number; heartbeatMs?: number }; // seam for tests
   } = {}
-): void {
+): Promise<boolean> {
   try {
     const spawnFn = opts.spawn ?? realSpawn;
-    const exists = opts.exists ?? binExists;
+    // Spawned without a shell, so on Windows only a native `.exe` can run (#5710).
+    const resolveBin = opts.resolveBin ?? ((bin: string) => binOnPath(bin, { exts: [".exe"] }));
     const mcpServerPath =
       opts.mcpServerPath ?? join(dirname(fileURLToPath(import.meta.url)), "mcp-server.js");
 
-    // Survey-agent priority: the current harness's own CLI first, then any other available agent.
-    const preferred = opts.harness ?? "claude-code";
-    const order: SurveyHarness[] = [
-      preferred,
-      "claude-code",
-      "codex",
-      "antigravity-cli",
-      "opencode",
-    ];
-    const seen = new Set<SurveyHarness>();
-
-    for (const harness of order) {
-      if (seen.has(harness)) continue;
-      seen.add(harness);
-      const bin = resolveAgentBin(harness, opts.claudeBin);
-      if (!exists(bin)) continue;
-
-      const plan = buildSurveyPlan(harness, bin, repoDir, {
-        model: opts.model,
-        budgetUsd: opts.budgetUsd,
-        mcpServerPath,
-      });
-      const child = spawnFn(plan.bin, plan.args, {
-        cwd: repoDir,
-        detached: true,
-        stdio: "ignore",
-        env: plan.env,
-      });
-      // spawn() failures (binary not found, EACCES, sandboxed environments) often arrive
-      // ASYNCHRONOUSLY as an 'error' event on the child, not as a synchronous throw — an unhandled
-      // 'error' event would crash the caller. Swallow it: fire-and-forget best-effort.
-      child.on("error", () => {});
-      child.unref();
-      return; // one survey agent is enough
+    // The survey runs under the current harness's own CLI and nothing else: borrowing another
+    // installed agent ran a Pi or Kilo user's survey on their Claude account.
+    const harness = opts.harness ?? "claude-code";
+    const name = resolveAgentBin(harness, opts.claudeBin);
+    if (!name) {
+      log.info("survey", `${harness}: no headless survey for this agent, skipping the survey`);
+      return false;
     }
-    // No capable agent found — fail open (the git-log seed already ran; the survey is a bonus).
+    const bin = resolveBin(name);
+    if (!bin) {
+      log.info("survey", `${harness}: ${name} not found, skipping the survey`);
+      return false;
+    }
+    // A runner that cannot have the survey agent would only fail after the lease is taken.
+    if (
+      harness === "opencode" &&
+      !(opts.opencodeDefinesAgent ?? opencodeCanDefineSurveyAgent)(bin)
+    ) {
+      log.info("survey", `${harness}: ${bin} cannot define the survey agent, skipping the survey`);
+      return false;
+    }
+
+    const plan = buildSurveyPlan(harness, bin, repoDir, {
+      model: opts.model,
+      budgetUsd: opts.budgetUsd,
+      mcpServerPath,
+    });
+    // Use the SAME resolver as this harness's MCP/plugin, including bank overrides. Hash
+    // credentials too: equal bank ids on one API can belong to
+    // different tenants, but neither tokens nor bank names should appear in scratch paths.
+    const { cfg, bankId } = resolveHostConfig(harness, repoDir);
+    if (cfg.disabled) return false;
+    const key = createHash("sha256")
+      .update(JSON.stringify([cfg.apiUrl.replace(/\/+$/, ""), cfg.apiToken ?? "", bankId]))
+      .digest("hex");
+    const leaseDir = opts.lease?.dir ?? join(tmpdir(), "hindsight-coding-agent", "surveys");
+    const lease = acquireLease(leaseDir, key, opts.lease?.staleMs ?? LEASE_STALE_MS);
+    if (!lease) return false;
+    const attemptsFile = join(
+      leaseDir,
+      `attempts-${createHash("sha256")
+        .update(JSON.stringify([key, repoDir]))
+        .digest("hex")}.json`
+    );
+    const attempts = opts.sha ? surveyAttempts(attemptsFile, opts.sha) : 0;
+    if (attempts >= SURVEY_MAX_ATTEMPTS) {
+      log.info("survey", `${attempts} surveys already launched at ${opts.sha}, skipping`);
+      releaseLease(lease);
+      return false;
+    }
+    const spec: SurveySupervisorSpec = {
+      lease,
+      bin: plan.bin,
+      args: plan.args,
+      ...(opts.lease?.heartbeatMs ? { heartbeatMs: opts.lease.heartbeatMs } : {}),
+    };
+    const supervisorPath =
+      opts.supervisorPath ?? join(dirname(fileURLToPath(import.meta.url)), "survey-supervisor.js");
+    return await new Promise<boolean>((resolve) => {
+      try {
+        // The agent inherits the supervisor's cwd and env. The spec rides in the environment,
+        // never argv — see SURVEY_SPEC_ENV for the endpoint-security kill that argv triggers.
+        const child = spawnFn(nodeBinary(), [supervisorPath], {
+          cwd: repoDir,
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+          env: { ...plan.env, [SURVEY_SPEC_ENV]: JSON.stringify(spec) },
+        });
+        let spawned = false;
+        // spawn() failures (node not found, EACCES, sandboxes) arrive as an async 'error' event;
+        // unhandled, it would crash the caller.
+        child.on("error", (e) => {
+          if (spawned) return; // the supervisor owns the lease now
+          log.warn("survey", `survey supervisor failed to launch: ${describeError(e)}`);
+          releaseLease(lease);
+          resolve(false);
+        });
+        child.once("spawn", () => {
+          spawned = true;
+          child.unref();
+          if (opts.sha) {
+            try {
+              writeFileSync(
+                attemptsFile,
+                JSON.stringify({ sha: opts.sha, attempts: attempts + 1 }),
+                { mode: 0o600 }
+              );
+            } catch {
+              /* best-effort: an unwritable count only loses the limit */
+            }
+          }
+          resolve(true);
+        });
+      } catch (e) {
+        log.warn("survey", `survey supervisor failed to launch: ${describeError(e)}`);
+        releaseLease(lease);
+        resolve(false);
+      }
+    });
   } catch {
     /* best-effort: a failed spawn must not break the caller */
   }
+  return false;
 }

@@ -12,12 +12,17 @@ the level each one lives at:
 The end-to-end race test is the regression test for the original bug: three
 concurrent appends to one document used to leave only one of them stored, with
 all three reporting success.
+
+The claim predicate is shared, not retain-only: a mental model's refreshes carry
+``serialization_key = mental_model:<id>`` for the same reason an append carries its
+document, so their claim cases live here too, beside the mechanism.
 """
 
 import asyncio
 import hashlib
 import json
 import logging
+import os
 import struct
 import uuid
 from dataclasses import dataclass
@@ -28,7 +33,7 @@ import pytest_asyncio
 
 from hindsight_api.engine.db.postgresql import PostgreSQLBackend
 from hindsight_api.engine.embeddings import Embeddings
-from hindsight_api.engine.memory_engine import MemoryEngine
+from hindsight_api.engine.memory_engine import MemoryEngine, refresh_serialization_key
 from hindsight_api.engine.retain.fold import (
     DEFAULT_MAX_FOLD_PEERS,
     FoldMember,
@@ -287,10 +292,92 @@ def test_oversized_primary_still_runs_alone():
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(scope="session")
+def isolated_ops_schema(pg0_db_url):
+    """A private, migrated Postgres schema for this file's queue tests.
+
+    ``ops.claim_tasks`` claims across the whole schema on the connection's
+    search_path: whatever is claimable, it takes. Sharing ``public`` with the rest
+    of the suite therefore makes these assertions unownable — another xdist worker
+    running a real poller claims this file's rows before it can (its own claim then
+    sees none of them, which reads as "the predicate excluded them"), and any test
+    that deletes pending rows queue-wide removes them outright. Filtering the result
+    to our own bank, which these tests already do, observes the shortfall but cannot
+    prevent it.
+
+    That is the same defect ``tests/test_worker.py`` and
+    ``tests/test_claim_bank_serialization.py`` were given a private schema for
+    (#3963); this file is the third one that claims queue-wide, and it flaked in CI
+    with ``expected only the oldest same-document retain, got []``. Fix it the same
+    way: one schema per worker, created + migrated once and dropped at session end,
+    so "the whole schema" is only this file's rows.
+
+    Only the queue tests take ``backend``; the end-to-end append tests build their
+    own engine on ``memory_stub_emb`` and are unaffected.
+    """
+    from hindsight_api.engine.db import create_database_backend
+    from hindsight_api.pg0 import resolve_database_url
+
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
+    schema = f"retaindoc_iso_{worker}"
+
+    async def _provision() -> str:
+        url = await resolve_database_url(pg0_db_url)
+        b = create_database_backend("postgresql")
+        await b.initialize(url, min_size=1, max_size=2)
+        try:
+            async with b.get_pool().acquire() as conn:
+                # Rebuild from scratch so a schema left by a crashed prior run
+                # can't carry stale state into this session.
+                await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                await conn.execute(f'CREATE SCHEMA "{schema}"')
+            # run_migrations is sync; call it with the loop running (as elsewhere
+            # in the suite) — it builds banks/async_operations/etc. in the schema.
+            b.run_migrations(url, schema=schema)
+        finally:
+            await b.shutdown()
+        return url
+
+    async def _drop(url: str) -> None:
+        b = create_database_backend("postgresql")
+        await b.initialize(url, min_size=1, max_size=2)
+        try:
+            async with b.get_pool().acquire() as conn:
+                await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await b.shutdown()
+
+    loop = asyncio.new_event_loop()
+    try:
+        url = loop.run_until_complete(_provision())
+    finally:
+        loop.close()
+
+    yield schema
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(_drop(url))
+    finally:
+        loop.close()
+
+
 @pytest_asyncio.fixture
-async def backend(pg0_db_url):
+async def backend(pg0_db_url, isolated_ops_schema):
+    """A backend whose pool is pinned to this file's private schema."""
+    from hindsight_api.pg0 import resolve_database_url
+
+    async def _use_isolated_schema(conn):
+        # init runs once per new connection and setup on every acquire (after
+        # asyncpg's release-time RESET ALL), so this pins search_path for the
+        # pool's whole lifetime: every unqualified table here resolves into the
+        # private schema, and a claim never sees the shared public one.
+        await conn.execute(f'SET search_path TO "{isolated_ops_schema}", public')
+
     pool = PostgreSQLBackend()
-    await pool.initialize(pg0_db_url, min_size=1, max_size=5)
+    await pool.initialize(
+        await resolve_database_url(pg0_db_url), min_size=1, max_size=5, init_callback=_use_isolated_schema
+    )
     yield pool
     await pool.shutdown()
 
@@ -345,19 +432,20 @@ class _Rollback(Exception):
     """Unwinds a test's claim transaction so the shared queue is left untouched."""
 
 
-# Claim limits large enough that the shared test queue's depth can never push
-# this module's rows out of the ORDER BY created_at window. What is under test
-# is which rows are *claimable*, not how many a worker takes per cycle.
+# A claim limit far above anything this file queues, so the ORDER BY created_at
+# window can never be the reason a row is missing. What is under test is which
+# rows are *claimable*, not how many a worker takes per cycle.
 _UNBOUNDED_CLAIM = 1000
 
 
 async def _claiming(backend, body):
     """Run ``body(conn)`` inside a claim transaction, then roll it back.
 
-    Claiming is queue-wide by design: ``claim_tasks`` takes whatever is
-    claimable, which in a shared test database includes operations other test
-    modules are relying on. Rolling back means these tests can exercise the real
-    claim SQL — the point of them — without actually stealing that work.
+    Claiming is queue-wide by design: ``claim_tasks`` takes whatever is claimable
+    in the schema. :func:`isolated_ops_schema` makes that only this file's rows, and
+    rolling back on top of it leaves even those untouched — so each test starts from
+    the queue it built itself while still exercising the real claim SQL, which is the
+    point of these tests.
     """
     captured = {}
     try:
@@ -381,6 +469,17 @@ async def bank(backend):
         await conn.execute("DELETE FROM banks WHERE bank_id = $1", bank_id)
 
 
+async def _claim_rows(backend, conn, worker_id):
+    """Claim, and hand back just the rows.
+
+    ``claim_tasks`` also reports where the per-bank rotation got to (#3861);
+    these tests are about per-document serialisation, which the rotation does
+    not touch, so they only look at the rows.
+    """
+    claimed = await backend.ops.claim_tasks(conn, "async_operations", worker_id, {}, _UNBOUNDED_CLAIM)
+    return claimed.rows
+
+
 @pytest.mark.asyncio
 async def test_claim_takes_only_one_retain_per_document(backend, bank):
     """Three queued appends to one document: only the oldest is claimable."""
@@ -388,9 +487,7 @@ async def test_claim_takes_only_one_retain_per_document(backend, bank):
     await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "two"}])
     await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "three"}])
 
-    rows = await _claiming(
-        backend, lambda conn: backend.ops.claim_tasks(conn, "async_operations", "w1", {}, _UNBOUNDED_CLAIM)
-    )
+    rows = await _claiming(backend, lambda conn: _claim_rows(backend, conn, "w1"))
 
     claimed = _own(rows, bank)
     assert claimed == [first], f"expected only the oldest same-document retain, got {claimed}"
@@ -403,9 +500,7 @@ async def test_claim_does_not_serialize_across_documents(backend, bank):
     b = await _insert_retain_op(backend, bank, "doc-b", contents=[{"content": "b1"}])
     c = await _insert_retain_op(backend, bank, None, contents=[{"content": "c1"}])
 
-    rows = await _claiming(
-        backend, lambda conn: backend.ops.claim_tasks(conn, "async_operations", "w1", {}, _UNBOUNDED_CLAIM)
-    )
+    rows = await _claiming(backend, lambda conn: _claim_rows(backend, conn, "w1"))
 
     assert set(_own(rows, bank)) == {a, b, c}
 
@@ -421,11 +516,118 @@ async def test_claim_waits_for_a_processing_peer(backend, bank):
             uuid.UUID(first),
         )
 
-    rows = await _claiming(
-        backend, lambda conn: backend.ops.claim_tasks(conn, "async_operations", "w2", {}, _UNBOUNDED_CLAIM)
-    )
+    rows = await _claiming(backend, lambda conn: _claim_rows(backend, conn, "w2"))
 
     assert _own(rows, bank) == [], "a document with a retain in flight must yield nothing"
+
+
+async def _wait_out_a_retry(backend, operation_id: str) -> None:
+    """Put a pending retain into its retry delay, as _schedule_retry would."""
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE async_operations SET next_retry_at = now() + interval '1 hour', retry_count = 1 "
+            "WHERE operation_id = $1",
+            uuid.UUID(operation_id),
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_retain_waiting_out_a_retry_holds_the_line(backend, bank):
+    """A newer turn must not run while an older one waits to be retried (#7449).
+
+    It used to step aside, so the turn that hit an error landed after every turn
+    sent behind it: the document stopped matching the order things were sent in.
+    """
+    first = await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "one"}])
+    await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "two"}])
+    await _wait_out_a_retry(backend, first)
+
+    rows = await _claiming(backend, lambda conn: _claim_rows(backend, conn, "w-retry"))
+
+    assert _own(rows, bank) == [], "the newer turn must wait for the older one's retry"
+
+
+@pytest.mark.asyncio
+async def test_fold_stops_at_a_peer_waiting_out_a_retry(backend, bank):
+    """Folding must not reach past a waiting turn to take the ready ones behind it (#7449)."""
+    first = await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "one"}])
+    second = await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "two"}])
+    await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "three"}])
+    await _wait_out_a_retry(backend, second)
+
+    claimed = await _claim_own(backend, bank, "w-fold-retry")
+
+    assert [(t.operation_id, t.folded_operation_ids) for t in claimed.tasks] == [(first, [])]
+
+
+async def _insert_refresh_op(pool, bank_id: str, mental_model_id: str) -> str:
+    """Queue a pending refresh, as submit_async_refresh_mental_model would.
+
+    Refreshes reach the same claim predicate through the same column: a refresh
+    writes the model whole, so two concurrent runs for one model buy nothing and
+    the one that finishes second overwrites the other.
+    """
+    operation_id = uuid.uuid4()
+    payload = {
+        "type": "refresh_mental_model",
+        "operation_id": str(operation_id),
+        "bank_id": bank_id,
+        "mental_model_id": mental_model_id,
+    }
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO async_operations
+                (operation_id, bank_id, operation_type, result_metadata, status,
+                 task_payload, serialization_key, created_at)
+            VALUES ($1, $2, 'refresh_mental_model', '{}'::jsonb, 'pending', $3::jsonb, $4, now())
+            """,
+            operation_id,
+            bank_id,
+            json.dumps(payload),
+            refresh_serialization_key(mental_model_id),
+        )
+    # created_at ties would make claim order ambiguous; space the rows out.
+    await asyncio.sleep(0.01)
+    return str(operation_id)
+
+
+@pytest.mark.asyncio
+async def test_claim_waits_for_a_processing_refresh(backend, bank):
+    """A model with a refresh in flight yields nothing.
+
+    This is what the refresh queued behind a running one waits on. An explicit
+    refresh deliberately does not fold into a *running* one (#3487) — that run may
+    have read the model before the caller's edit — so the row is created at once;
+    the predicate is what stops the two from writing the model side by side.
+    """
+    first = await _insert_refresh_op(backend, bank, "mm-a")
+    await _insert_refresh_op(backend, bank, "mm-a")
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "UPDATE async_operations SET status = 'processing' WHERE operation_id = $1",
+            uuid.UUID(first),
+        )
+
+    rows = await _claiming(backend, lambda conn: _claim_rows(backend, conn, "w2"))
+
+    assert _own(rows, bank) == [], "a model with a refresh in flight must yield nothing"
+
+
+@pytest.mark.asyncio
+async def test_a_retain_and_a_refresh_never_serialize_against_each_other(backend, bank):
+    """A document id cannot collide with a model's refreshes, even spelled like one.
+
+    Document ids are caller-supplied, so a key alone cannot keep them apart: the
+    document here carries exactly the key the refresh does, and only the peer's
+    ``operation_type`` tells them apart.
+    """
+    doc = await _insert_retain_op(backend, bank, "mental_model:mm-a", contents=[{"content": "one"}])
+    refresh = await _insert_refresh_op(backend, bank, "mm-a")
+
+    rows = await _claiming(backend, lambda conn: _claim_rows(backend, conn, "w1"))
+
+    assert set(_own(rows, bank)) == {doc, refresh}
 
 
 async def _age_operation(backend, operation_id: str, seconds: int) -> None:
@@ -443,14 +645,14 @@ async def test_settle_holds_a_young_document_retain_but_not_others(backend, bank
     young = await _insert_retain_op(backend, bank, "doc-a", contents=[{"content": "one"}])
     batch = await _insert_retain_op(backend, bank, None, contents=[{"content": "no document"}])
 
-    rows = await _claiming(
+    result = await _claiming(
         backend,
         lambda conn: backend.ops.claim_tasks(
             conn, "async_operations", "w1", {}, _UNBOUNDED_CLAIM, document_settle_seconds=600
         ),
     )
 
-    claimed = _own(rows, bank)
+    claimed = _own(result.rows, bank)
     assert young not in claimed
     assert batch in claimed
 
@@ -466,10 +668,10 @@ async def test_settled_document_retain_folds_the_turns_queued_behind_it(backend,
     poller = _poller(backend, "w-settle")
 
     async def claim_and_fold(conn):
-        rows = await backend.ops.claim_tasks(
+        claimed = await backend.ops.claim_tasks(
             conn, "async_operations", "w-settle", {}, _UNBOUNDED_CLAIM, document_settle_seconds=600
         )
-        own_rows = [row for row in rows if row["bank_id"] == bank]
+        own_rows = [row for row in claimed.rows if row["bank_id"] == bank]
         folds = {}
         for row in own_rows:
             payload = row["task_payload"]
@@ -539,7 +741,7 @@ async def _claim_own(backend, bank_id: str, worker_id: str) -> "_ClaimOutcome":
     observed: dict = {}
 
     async def _body(conn):
-        rows = await backend.ops.claim_tasks(conn, "async_operations", worker_id, {}, _UNBOUNDED_CLAIM)
+        rows = await _claim_rows(backend, conn, worker_id)
         tasks = []
         for row in rows:
             if row["bank_id"] != bank_id:
@@ -626,7 +828,7 @@ class _StubEmbeddings(Embeddings):
     async def initialize(self) -> None:
         return None
 
-    def encode(self, texts: list[str]) -> list[list[float]]:
+    async def encode(self, texts: list[str]) -> list[list[float]]:
         out = []
         for text in texts:
             seed = hashlib.sha256(text.encode("utf-8")).digest()
@@ -681,7 +883,6 @@ async def _append(memory, request_context, bank_id: str, document_id: str, body:
 
 
 @pytest.mark.asyncio
-@pytest.mark.memory_backend_incompatible
 async def test_concurrent_appends_keep_every_turn(memory_stub_emb, request_context):
     """Regression: parallel appends used to drop all but one turn.
 
@@ -689,13 +890,29 @@ async def test_concurrent_appends_keep_every_turn(memory_stub_emb, request_conte
     Before the compare-and-swap, three appends that all read the same base each
     replaced the document with their own version — the last writer won, the
     other two turns were deleted, and all three calls returned success.
+
+    The bank takes retains of OTHER documents while the appends race. Those must
+    not cost an append anything: a precondition that any write to the bank could
+    fail (rather than only a write to this document) made every retry lose again
+    on a busy bank, until the append gave up and its turn was dropped.
+
+    Asserts only on public reads, so it runs against every memories store.
     """
     bank_id = f"test_append_race_{_ts()}"
     document_id = "conversation"
 
     await _append(memory_stub_emb, request_context, bank_id, document_id, "TURN_ONE Alice works at Google.")
 
+    async def other_documents() -> None:
+        for i in range(6):
+            await memory_stub_emb.retain_batch_async(
+                bank_id=bank_id,
+                contents=[{"content": f"Unrelated note {i} about Erin.", "document_id": f"other-{i}"}],
+                request_context=request_context,
+            )
+
     await asyncio.gather(
+        other_documents(),
         _append(memory_stub_emb, request_context, bank_id, document_id, "TURN_TWO Bob works at Microsoft."),
         _append(memory_stub_emb, request_context, bank_id, document_id, "TURN_THREE Carol works at Amazon."),
         _append(memory_stub_emb, request_context, bank_id, document_id, "TURN_FOUR Dave works at Meta."),
@@ -713,6 +930,52 @@ async def test_concurrent_appends_keep_every_turn(memory_stub_emb, request_conte
     )
     stored = " ".join(item["text"] for item in listing["items"])
     assert "TURN_ONE" in stored and "TURN_FOUR" in stored
+
+
+@pytest.mark.asyncio
+async def test_an_append_whose_session_commit_loses_its_race_is_redone(memory_stub_emb, request_context):
+    """A store that owns its documents writes an append through a retain session, and the
+    session's commit is a compare-and-set on the content hash the append read. When another
+    append lands between the read and that commit, the commit loses — after the pipeline's own
+    retry has returned. The append must be redone on the newer document, in a fresh session,
+    keeping both turns; failing it would drop the turn."""
+    from hindsight_api.engine.memories import get_memories, set_memories
+    from tests.test_memories_extension import InMemoryMemories
+
+    bank_id = f"test_append_session_race_{_ts()}"
+    document_id = "conversation"
+
+    class RacedOnce(InMemoryMemories):
+        sessions = 0
+
+        async def begin_retain(self, *, bank_id, config):
+            session = await super().begin_retain(bank_id=bank_id, config=config)
+            self.sessions += 1
+            if self.sessions == 2:  # the second append's first attempt
+                commit = session.commit
+
+                async def raced_commit():
+                    doc = self.documents[document_id]
+                    doc["original_text"] += "\nTURN_RACER Erin joined the team."
+                    doc["content_hash"] = "moved-by-a-concurrent-append"
+                    return await commit()
+
+                session.commit = raced_commit
+            return session
+
+    store = RacedOnce({})
+    previous = get_memories()
+    set_memories(store)
+    try:
+        await _append(memory_stub_emb, request_context, bank_id, document_id, "TURN_ONE Alice works at Google.")
+        await _append(memory_stub_emb, request_context, bank_id, document_id, "TURN_TWO Bob works at Microsoft.")
+    finally:
+        set_memories(previous)
+
+    text = store.documents[document_id]["original_text"]
+    missing = [marker for marker in ("TURN_ONE", "TURN_RACER", "TURN_TWO") if marker not in text]
+    assert not missing, f"turns lost: {missing}; document is {text!r}"
+    assert store.sessions == 3, "the lost attempt is redone in a fresh session"
 
 
 @pytest.mark.asyncio
@@ -813,6 +1076,41 @@ async def test_folded_execution_reports_one_hook_per_operation(memory_stub_emb, 
 
 
 @pytest.mark.asyncio
+async def test_folded_json_array_appends_to_a_new_document_merge(memory_stub_emb, request_context):
+    """Queued conversation appends to a document that does not exist yet are folded into one
+    execution. Their arrays must merge into ONE array, as they do onto a stored body — the
+    merge used to run only when a body was stored, so these were newline-joined into
+    ``[...]\n[...]``, which is not JSON and loses turn-aware chunking (#2409)."""
+    validator = _RecordingValidator()
+    memory_stub_emb._operation_validator = validator
+    turns = [
+        [{"role": "user", "content": "TURN_ONE Alice works at Google."}],
+        [{"role": "user", "content": "TURN_TWO Bob works at Microsoft."}],
+    ]
+    try:
+        bank_id = f"test_fold_json_new_doc_{_ts()}"
+        document_id = "conversation"
+        await memory_stub_emb.retain_batch_async(
+            bank_id=bank_id,
+            contents=[
+                {"content": json.dumps(turn), "document_id": document_id, "update_mode": "append"} for turn in turns
+            ],
+            request_context=request_context,
+            fold_members=[
+                FoldMemberRef(operation_id="op-1", items_count=1),
+                FoldMemberRef(operation_id="op-2", items_count=1),
+            ],
+        )
+    finally:
+        memory_stub_emb._operation_validator = None
+
+    doc = await memory_stub_emb.get_document(document_id, bank_id, request_context=request_context)
+    assert json.loads(doc["original_text"]) == turns[0] + turns[1]
+    # The merge must not blur which operation submitted what.
+    assert [json.loads(r.contents[0]["content"]) for r in validator.results] == turns
+
+
+@pytest.mark.asyncio
 async def test_unfolded_retain_reports_one_hook_with_full_usage(memory_stub_emb, request_context):
     """The ordinary path is untouched: one hook, all the usage, no folded_with."""
     validator = _RecordingValidator()
@@ -831,3 +1129,79 @@ async def test_unfolded_retain_reports_one_hook_with_full_usage(memory_stub_emb,
     assert len(validator.results) == 1
     assert validator.results[0].llm_total_tokens == usage.total_tokens
     assert validator.results[0].folded_with is None
+
+
+@pytest.mark.asyncio
+async def test_a_retried_retain_keeps_the_documents_a_buffering_session_never_committed(
+    memory_stub_emb, request_context, monkeypatch
+):
+    """Regression for #6099: a store whose retain session buffers until ``commit()``.
+
+    Document 1's facts reach the session, then document 2 fails, so the session aborts and
+    nothing is written. The retry must extract document 1 again. It used to find a
+    "facts committed" checkpoint for document 1 — written when its facts were handed to the
+    session, not when the store made them durable — skip it, and finish with the document empty.
+    """
+    from hindsight_api.engine.memories import get_memories, set_memories
+    from hindsight_api.engine.retain import orchestrator
+    from tests.test_memories_extension import InMemoryMemories
+
+    bank_id = f"test_session_retry_{_ts()}"
+    operation_id = uuid.uuid4()
+    contents = [
+        {"content": "Alice works at Google as a software engineer.", "document_id": "doc-1"},
+        {"content": "Bob works at Microsoft as a product manager.", "document_id": "doc-2"},
+    ]
+
+    real_retain_batch = orchestrator.retain_batch
+    doc1_done = asyncio.Event()
+    fail_doc2 = True
+
+    async def retain_batch(**kwargs):
+        if kwargs.get("document_id") == "doc-1":
+            try:
+                return await real_retain_batch(**kwargs)
+            finally:
+                doc1_done.set()
+        if kwargs.get("document_id") == "doc-2" and fail_doc2:
+            # Fail only once document 1 is fully through the pipeline (and checkpointed, if the
+            # orchestrator still writes one), as an LLM call that ran out of retries would.
+            await doc1_done.wait()
+            raise RuntimeError("extraction failed")
+        return await real_retain_batch(**kwargs)
+
+    monkeypatch.setattr(orchestrator, "retain_batch", retain_batch)
+
+    store = InMemoryMemories({})
+    previous = get_memories()
+    set_memories(store)
+    try:
+        pool = await memory_stub_emb._get_pool()
+        await pool.execute("INSERT INTO banks (bank_id, name) VALUES ($1, $1)", bank_id)
+        await pool.execute(
+            "INSERT INTO async_operations (operation_id, bank_id, operation_type, status) "
+            "VALUES ($1, $2, 'retain', 'processing')",
+            operation_id,
+            bank_id,
+        )
+        with pytest.raises(RuntimeError, match="extraction failed"):
+            await memory_stub_emb.retain_batch_async(
+                bank_id=bank_id,
+                contents=contents,
+                request_context=request_context,
+                operation_id=str(operation_id),
+            )
+        assert not store.rows, "an aborted buffering session wrote nothing"
+
+        fail_doc2 = False
+        await memory_stub_emb.retain_batch_async(
+            bank_id=bank_id,
+            contents=contents,
+            request_context=request_context,
+            operation_id=str(operation_id),
+        )
+    finally:
+        set_memories(previous)
+
+    documents_with_facts = {row.document_id for row in store.rows.values()}
+    assert documents_with_facts == {"doc-1", "doc-2"}

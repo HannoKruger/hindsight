@@ -42,8 +42,11 @@ export async function GET(request: NextRequest) {
     const chunkId = searchParams.get("chunk_id");
     if (chunkId) params.append("chunk_id", chunkId);
 
+    // Forward the browser's abort: when the user leaves a tab, its graph read
+    // stops here and at the dataplane instead of finishing for nobody.
     const response = await fetch(`${DATAPLANE_URL}/v1/default/banks/${bankId}/graph?${params}`, {
       headers: getDataplaneHeaders(),
+      signal: request.signal,
     });
 
     if (!response.ok) {
@@ -51,9 +54,18 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(error, { status: response.status });
     }
 
-    const data = await response.json();
-    return NextResponse.json(data, { status: 200 });
+    // Stream the body through without parsing it: on a big bank it is several
+    // MB, and parsing it only to serialize it again costs the user half a second.
+    // Next (16.4.6+) gzips it on the way out when the browser accepts that (graph
+    // JSON shrinks ~13x, #5548). This route used to gzip it itself; on 16.4.6 that
+    // sent it gzipped twice and every memories tab read "No data available" (#6707).
+    return new NextResponse(response.body, {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
   } catch (error) {
+    // The browser hung up (tab switched); nobody is waiting for an answer.
+    if (request.signal.aborted) return new NextResponse(null, { status: 499 });
     console.error("Error fetching graph data:", error);
     return NextResponse.json(
       localizeApiErrorPayload(request, {

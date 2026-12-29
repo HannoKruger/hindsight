@@ -9,6 +9,7 @@ table in a single round-trip. These tests drive them directly against pg0.
 import asyncio
 import importlib.util
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,12 @@ import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
+from hindsight_api.alembic import _owned
+from hindsight_api.engine.memories import get_memories
 from hindsight_api.engine.memory_engine import MemoryEngine
+from hindsight_api.engine.schema import fq_table
+from hindsight_api.engine.transfer.importer import FactLifecycle
+from tests.store_seed import store_write_facts
 
 
 def _load_repair_migration():
@@ -53,7 +59,7 @@ def test_repair_gate_installs_on_public_and_base_runs(target_schema, expected):
 
 async def _make_bank(memory: MemoryEngine, request_context, suffix: str) -> str:
     bank_id = f"maint-{suffix}-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
     return bank_id
 
 
@@ -317,12 +323,126 @@ def test_current_routine_bodies_keep_the_concurrent_ddl_guard():
     assert "deadlock_detected" in body
 
 
+def test_banks_needing_consolidation_probes_per_bank():
+    """Regression for #5425: the routine must probe each bank, not aggregate facts.
+
+    The old ``JOIN memory_units ... GROUP BY m.bank_id`` body visits every
+    unconsolidated fact, so on a large backlog the planner seq-scans the whole
+    table on every reconcile pass.
+    """
+    body = _current_routines_migration_path().read_text()
+    assert "GROUP BY m.bank_id" not in body
+    assert "FROM %1$I.banks b" in body
+    assert "ORDER BY m.created_at DESC" in body
+
+
+async def _insert_facts(conn, bank_id: str, count: int, *, age_days: int, failed: bool) -> None:
+    """``count`` unconsolidated world facts created ``age_days`` ago, optionally failed."""
+    await conn.execute(
+        """
+        INSERT INTO memory_units (id, bank_id, text, fact_type, created_at, consolidation_failed_at)
+        SELECT gen_random_uuid(), $1, 'a fact', 'world', now() - make_interval(days => $2) + i * interval '1 ms',
+               CASE WHEN $3 THEN now() END
+        FROM generate_series(1, $4) i
+        """,
+        bank_id,
+        age_days,
+        failed,
+        count,
+    )
+
+
+@pytest.mark.asyncio
+async def test_banks_needing_consolidation_returns_each_bank_once(memory: MemoryEngine, request_context):
+    """The per-bank probe returns the same set the old aggregate did: one row per
+    bank with an eligible fact, whatever else the bank holds — including a bank
+    whose newest facts all failed, which only the count fallback can find."""
+    many = await _make_bank(memory, request_context, "many")
+    mixed = await _make_bank(memory, request_context, "mixed")
+    buried = await _make_bank(memory, request_context, "buried")
+    only_failed = await _make_bank(memory, request_context, "onlyfailed")
+    empty = await _make_bank(memory, request_context, "empty")
+    observation_only = await _make_bank(memory, request_context, "obs")
+
+    async with memory._pool.acquire() as conn:
+        for _ in range(3):
+            await _insert_fact(conn, many)
+        # Failed and consolidated facts next to one eligible fact.
+        await _insert_fact(conn, mixed, failed=True)
+        await _insert_fact(conn, mixed, consolidated=True)
+        await _insert_fact(conn, mixed, fact_type="world")
+        # One eligible fact behind 150 newer failed ones: past the newest-100 probe, so only
+        # the count fallback finds it.
+        await _insert_facts(conn, buried, 1, age_days=2, failed=False)
+        await _insert_facts(conn, buried, 150, age_days=1, failed=True)
+        await _insert_facts(conn, only_failed, 150, age_days=1, failed=True)
+        await _insert_fact(conn, observation_only, fact_type="observation")
+
+        rows = await conn.fetch("SELECT schema_name, bank_id FROM public.banks_needing_consolidation()")
+
+    returned = [r["bank_id"] for r in rows]
+    assert returned.count(many) == 1
+    assert returned.count(mixed) == 1
+    assert returned.count(buried) == 1
+    assert only_failed not in returned
+    assert empty not in returned
+    assert observation_only not in returned
+
+
+@pytest.mark.asyncio
+async def test_import_never_writes_a_fact_both_consolidated_and_failed(memory: MemoryEngine, request_context):
+    """``banks_needing_consolidation()`` counts failed facts against unconsolidated
+    ones, which holds only while no fact carries both markers. An archive can carry
+    both; the importer keeps ``consolidated_at`` and drops the failure."""
+    bank_id = await _make_bank(memory, request_context, "lifecycle")
+    unit_id = uuid.uuid4()
+    when = datetime(2020, 1, 2, tzinfo=timezone.utc)
+    # Through the bank's memories store, so the importer's lifecycle restore is exercised on
+    # whichever store holds the fact — Postgres's SQL rewrite or a store-owned default.
+    store = get_memories()
+    async with memory._pool.acquire() as conn:
+        if store.store_owned_for(bank_id):
+            await store_write_facts(memory, bank_id, [str(unit_id)], ["a fact"])
+        else:
+            await conn.execute(
+                "INSERT INTO memory_units (id, bank_id, text, fact_type) VALUES ($1, $2, 'a fact', 'world')",
+                unit_id,
+                bank_id,
+            )
+        await store.restore_fact_lifecycle(
+            conn=conn,
+            fq_table=fq_table,
+            bank_id=bank_id,
+            rows=[
+                FactLifecycle(unit_id=str(unit_id), created_at=None, consolidated_at=when, consolidation_failed_at=when)
+            ],
+        )
+    (unit,) = (await memory.list_memory_units(bank_id, request_context=request_context))["items"]
+    assert unit["consolidated_at"] == when.isoformat()
+    assert unit["consolidation_failed_at"] is None
+
+
 class _FakeAlembicContext:
     """Stands in for ``alembic.context``, whose ``config`` only exists inside a
     live migration run."""
 
     def __init__(self, target_schema: str | None) -> None:
         self.config = SimpleNamespace(get_main_option=lambda name: target_schema if name == "target_schema" else None)
+
+
+def _capture_sql(monkeypatch) -> list[str]:
+    """Redirect every statement these migrations issue into a list.
+
+    They route their SQL through ``execute_unless_owned``, so the sink is
+    ``_owned.op`` — the same ``alembic.op`` proxy the migrations used to call
+    directly. ``HINDSIGHT_API_EXTERNALLY_OWNED_ROUTINES`` is cleared as well:
+    with it set, the guard would swallow the statements and every assertion
+    below would pass vacuously on an empty list.
+    """
+    monkeypatch.delenv(_owned.ENV_EXTERNALLY_OWNED_ROUTINES, raising=False)
+    executed: list[str] = []
+    monkeypatch.setattr(_owned.op, "execute", lambda sql: executed.append(str(sql)))
+    return executed
 
 
 def _capture_upgrade(migration, monkeypatch, target_schema: str | None, configured_schema: str = "public") -> list[str]:
@@ -334,8 +454,7 @@ def _capture_upgrade(migration, monkeypatch, target_schema: str | None, configur
     monkeypatch.setattr(migration, "context", _FakeAlembicContext(target_schema))
     if hasattr(migration, "get_config"):
         monkeypatch.setattr(migration, "get_config", lambda: SimpleNamespace(database_schema=configured_schema))
-    executed: list[str] = []
-    monkeypatch.setattr(migration.op, "execute", lambda sql: executed.append(str(sql)))
+    executed = _capture_sql(monkeypatch)
     migration._pg_upgrade()
     return executed
 
@@ -365,6 +484,29 @@ def test_routines_install_in_the_configured_schema(monkeypatch, target_schema, c
     assert not hasattr(migration, "_should_install_public_routines")
     # ...and neither must an advisory lock (unusable behind poolers; see #2817).
     assert "advisory" not in joined.lower()
+
+
+def test_an_owned_routine_is_left_alone_by_a_real_migration(monkeypatch):
+    """A deployment that owns a routine keeps its own implementation.
+
+    ``test_externally_owned_routines.py`` covers the guard and proves every
+    install site uses it; this drives a real migration end to end, so the two
+    halves cannot pass while the wiring between them is broken. Only the named
+    routine is skipped — the rest install exactly as before.
+    """
+    migration = _load_schema_local_migration()
+    monkeypatch.setattr(migration, "context", _FakeAlembicContext("hs_tenant"))
+    monkeypatch.setattr(migration, "get_config", lambda: SimpleNamespace(database_schema="hs_tenant"))
+    executed: list[str] = []
+    monkeypatch.setattr(_owned.op, "execute", lambda sql: executed.append(str(sql)))
+    monkeypatch.setenv(_owned.ENV_EXTERNALLY_OWNED_ROUTINES, "mental_models_with_cron")
+
+    migration._pg_upgrade()
+    joined = "\n".join(executed)
+
+    assert "mental_models_with_cron" not in joined
+    for routine in ("banks_needing_consolidation", "schemas_with_expired_rows"):
+        assert f'CREATE OR REPLACE FUNCTION "hs_tenant".{routine}' in joined
 
 
 def test_tenant_runs_install_nothing_and_clean_up_strays(monkeypatch):
@@ -430,8 +572,7 @@ async def test_routines_callable_from_non_public_schema(memory: MemoryEngine, re
 def _capture_downgrade(migration, monkeypatch, target_schema, configured_schema) -> list[str]:
     monkeypatch.setattr(migration, "context", _FakeAlembicContext(target_schema))
     monkeypatch.setattr(migration, "get_config", lambda: SimpleNamespace(database_schema=configured_schema))
-    executed: list[str] = []
-    monkeypatch.setattr(migration.op, "execute", lambda sql: executed.append(str(sql)))
+    executed = _capture_sql(monkeypatch)
     migration._pg_downgrade()
     return executed
 
@@ -567,3 +708,89 @@ async def test_schemas_with_expired_operations(memory: MemoryEngine):
     finally:
         async with memory._pool.acquire() as conn:
             await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+@pytest.mark.asyncio
+async def test_banks_with_attachments_in_window(memory: MemoryEngine):
+    """Returns each bank once that stored an attachment in the window, and nothing else.
+
+    A schema whose attachments table never held a row is skipped unopened; one row
+    outside the window must not make its bank eligible. Throwaway schemas, since the
+    suite shares one database and ``public`` holds other tests' attachments.
+    """
+    full, empty = f"mtatt{uuid.uuid4().hex[:8]}", f"mtatt{uuid.uuid4().hex[:8]}"
+
+    async def _insert(conn, bank_id: str, document_id: str, age_hours: int) -> None:
+        digest = uuid.uuid4().hex + uuid.uuid4().hex
+        await conn.execute(
+            f'''
+            INSERT INTO "{full}".attachments
+                (bank_id, document_id, attachment_hash, short_id, media_type, byte_size, storage_key, created_at)
+            VALUES ($1, $2, $3, $4, 'image/png', 1, 'k', now() - make_interval(hours => $5))
+            ''',
+            bank_id,
+            document_id,
+            digest,
+            digest[:12],
+            age_hours,
+        )
+
+    async def _found(conn) -> set[tuple[str, str]]:
+        rows = await conn.fetch(
+            "SELECT * FROM public.banks_with_attachments_in_window(now() - interval '8 days', now() - interval '1 day')"
+        )
+        return {(r["schema_name"], r["bank_id"]) for r in rows}
+
+    try:
+        async with memory._pool.acquire() as conn:
+            for schema in (full, empty):
+                await conn.execute(f'CREATE SCHEMA "{schema}"')
+                await conn.execute(f'CREATE TABLE "{schema}".attachments (LIKE public.attachments INCLUDING DEFAULTS)')
+            await _insert(conn, "in-window", "d1", 48)
+            await _insert(conn, "in-window", "d2", 72)
+            await _insert(conn, "too-recent", "d1", 1)
+            await _insert(conn, "too-old", "d1", 24 * 30)
+
+            found = {pair for pair in await _found(conn) if pair[0] in (full, empty)}
+            assert found == {(full, "in-window")}
+    finally:
+        async with memory._pool.acquire() as conn:
+            for schema in (full, empty):
+                await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def _load_attachments_window_migration():
+    path = (
+        Path(__file__).resolve().parent.parent
+        / "hindsight_api/alembic/versions/05867433a58c_add_banks_with_attachments_in_window_routine.py"
+    )
+    spec = importlib.util.spec_from_file_location("_banks_with_attachments_in_window", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("target_schema", "configured", "expected_prefix"),
+    [
+        (None, "public", ""),
+        ("public", "public", '"public".'),
+        ("hs_tenant", "hs_tenant", '"hs_tenant".'),
+    ],
+)
+def test_attachments_window_routine_installs_in_the_configured_schema(
+    monkeypatch, target_schema, configured, expected_prefix
+):
+    """One copy, in the configured schema ``fq_routine`` calls, with the concurrent-DDL guard."""
+    migration = _load_attachments_window_migration()
+    joined = "\n".join(_capture_upgrade(migration, monkeypatch, target_schema, configured))
+
+    assert f"CREATE OR REPLACE FUNCTION {expected_prefix}banks_with_attachments_in_window" in joined
+    assert "lock_not_available" in joined
+    assert "advisory" not in joined.lower()
+
+
+def test_attachments_window_routine_tenant_runs_install_nothing(monkeypatch):
+    migration = _load_attachments_window_migration()
+    assert _capture_upgrade(migration, monkeypatch, "tenant_xyz", configured_schema="public") == []

@@ -12,7 +12,7 @@ When you call **reflect**, Hindsight runs an agentic loop that autonomously sear
 Learn about disposition-driven reasoning in the [Reflect Architecture](../reflect.md) guide.
 > **💡 Prerequisites**
 >
-Make sure you've completed the [Quick Start](./quickstart) to install the client and start the server.
+Make sure you've completed the [Quick Start](./quickstart.md) to install the client and start the server.
 ## Basic Usage
 
 ### Python
@@ -36,7 +36,10 @@ hindsight memory reflect my-bank "What do you know about Alice?"
 ### Go
 
 ```go
-# Section 'reflect-basic' not found in api/reflect.go
+client.MemoryAPI.Reflect(ctx, "my-bank").
+	ReflectRequest(hindsight.ReflectRequest{
+		Query: "What should I know about Alice?",
+	}).Execute()
 ```
 
 ---
@@ -79,12 +82,17 @@ hindsight memory reflect my-bank "Summarize my week" --budget high --max-tokens 
 ### Go
 
 ```go
-# Section 'reflect-with-params' not found in api/reflect.go
+budgetMid := hindsight.MID
+client.MemoryAPI.Reflect(ctx, "my-bank").
+	ReflectRequest(hindsight.ReflectRequest{
+		Query:  "We're considering a hybrid work policy. What do you think about remote work?",
+		Budget: &budgetMid,
+	}).Execute()
 ```
 
 ### max_tokens
 
-Limits the length of the final generated response. Defaults to `4096`. This does not affect how much the agent can retrieve during the agentic loop — only the final answer length.
+Limits the length of the final generated response. Defaults to `4096`. An answer that runs over is shortened by one more LLM call, which is given the question so it keeps what was asked. This does not affect how much the agent can retrieve during the agentic loop — only the final answer length.
 
 ### response_schema
 
@@ -169,7 +177,29 @@ rm -f schema.json
 ### Go
 
 ```go
-# Section 'reflect-structured-output' not found in api/reflect.go
+// Define JSON schema for structured output
+responseSchema := map[string]interface{}{
+	"type": "object",
+	"properties": map[string]interface{}{
+		"recommendation": map[string]interface{}{"type": "string"},
+		"confidence":     map[string]interface{}{"type": "string", "enum": []string{"low", "medium", "high"}},
+		"key_factors":    map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+		"risks":          map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}},
+	},
+	"required": []string{"recommendation", "confidence", "key_factors"},
+}
+
+structuredResponse, _, _ := client.MemoryAPI.Reflect(ctx, "my-bank").
+	ReflectRequest(hindsight.ReflectRequest{
+		Query:          "Should we hire Alice for the ML team lead position?",
+		ResponseSchema: responseSchema,
+	}).Execute()
+
+// Access structured output
+if out := structuredResponse.GetStructuredOutput(); out != nil {
+	fmt.Println("Recommendation:", out["recommendation"])
+	fmt.Println("Key factors:", out["key_factors"])
+}
 ```
 
 ### tags
@@ -181,7 +211,7 @@ into the reflect prompt.
 
 `tags` defaults to `null`, `tags_match` defaults to `any`, and `tag_groups`
 defaults to `null`. For non-empty tags, raw facts, observations, and mental
-models use the same matching modes as [recall tags](./recall#tags). Directives
+models use the same matching modes as [recall tags](./recall.md#tags). Directives
 have one additional rule: untagged directives are global and remain eligible
 whenever a tag scope is supplied, including with a strict or exact match.
 
@@ -194,6 +224,10 @@ whenever a tag scope is supplied, including with a strict or exact match.
 | Non-empty `tags`, `any_strict` or `all_strict` | Matching tagged data only | Matching tagged models only | Matching tagged directives plus untagged/global directives |
 | Non-empty `tags`, `exact` | Data with exactly the requested tag set | Models with exactly the requested tag set | Exactly matching tagged directives plus untagged/global directives |
 | Non-empty `tag_groups`, default top-level `tags_match` | Data matching the compound expression | Models matching the compound expression | Matching tagged directives plus untagged/global directives |
+
+A `tag_groups` leaf may set `resolve: "fuzzy"`, as in
+[recall](./recall.md#fuzzy-leaves); reflect resolves it once, before the agentic
+loop starts, so every tool it runs filters on the same tags.
 
 The first row is intentionally asymmetric: an unscoped reflect can search all
 memories, but it does not load tagged directives. To create a directive that
@@ -243,7 +277,14 @@ hindsight memory reflect my-bank "What feedback did the user give?" \
 ### Go
 
 ```go
-# Section 'reflect-with-tags' not found in api/reflect.go
+// Filter reflection to only consider memories for a specific user
+tagsMatch := "any_strict"
+client.MemoryAPI.Reflect(ctx, "my-bank").
+	ReflectRequest(hindsight.ReflectRequest{
+		Query:     "What does this user think about our product?",
+		Tags:      []string{"user:alice"},
+		TagsMatch: &tagsMatch,
+	}).Execute()
 ```
 
 #### Common scope examples
@@ -338,16 +379,144 @@ hindsight memory reflect my-bank "Tell me about Alice" --include-facts
 ### Go
 
 ```go
-# Section 'reflect-sources' not found in api/reflect.go
+// include.facts enables the based_on field in the response
+sourcesResponse, _, _ := client.MemoryAPI.Reflect(ctx, "my-bank").
+	ReflectRequest(hindsight.ReflectRequest{
+		Query: "Tell me about Alice",
+		Include: &hindsight.ReflectIncludeOptions{
+			Facts: map[string]interface{}{}, // empty map enables fact inclusion
+		},
+	}).Execute()
+
+fmt.Println("Response:", sourcesResponse.GetText())
+fmt.Println("\nBased on:")
+if basedOn := sourcesResponse.GetBasedOn(); basedOn.Memories != nil {
+	for _, fact := range basedOn.GetMemories() {
+		fmt.Printf("  - [%s] %s\n", fact.GetType(), fact.GetText())
+	}
+}
 ```
 
 #### include.tool_calls
 
 When enabled, the response includes a `trace` object with the full execution log of every tool call and LLM call made during the agentic loop, including inputs, outputs, and durations. Set `output: false` to include only tool inputs for a smaller payload. Useful for debugging why the agent reached a particular conclusion.
 
+### reflect_search_observations_max_tokens
+
+Token budget for the agent's `search_observations` tool when the model names no
+budget of its own. Observation evidence is often the largest single contributor
+to the reflect context on a big bank, so lowering this trades the lowest-ranked
+observations for a smaller (cheaper, faster) LLM context. Defaults to `5000`.
+
+### reflect_search_observations_include_entities
+
+Whether `search_observations` attaches resolved entity names to each
+observation. They are useful when the surface text uses an alias ("Bob" for
+canonical "Robert Smith"), but they can be more than half the serialized tool
+payload; setting `false` keeps the same observations and ranking with a much
+smaller context. Defaults to `true`.
+
+### reflect_search_mental_models_max_tokens
+
+Token budget for the mental models (pages) that the agent's
+`search_mental_models` tool returns in full, packed in rank order. The
+best-ranked page always comes back in full, even when it alone is over the
+budget; the others that do not fit come back as a short snippet, and the model
+can open them with `read_mental_models`. Raise it for banks with long pages or
+answers spread across several pages; lower it to cut the reflect context.
+Defaults to `16000`.
+
+All three options can be defaulted for a whole bank with the
+`reflect_default_options` config key (see
+[Configuration](../configuration.md)); an explicit value on the request always
+wins. A mental-model refresh is configured separately and does **not** read
+`reflect_default_options` — set the trigger's fields of the same name, or the
+bank's `page_default_trigger`, instead (see
+[Mental Models](./mental-models.md)). A refresh always gets only the
+best-ranked page in full and the others as snippets, to keep its cost down.
+
+### abstain
+
+Allow an empty answer. For a caller that acts on any text it gets back — a memory
+watcher beside a coding agent, asking at every step whether memory holds something
+the agent must hear — "nothing applies" has to be silence, not a sentence. With
+`abstain: true`, when memory holds nothing that answers the query the response has
+an empty `text` and `abstained: true`, instead of reflect searching on or failing.
+
+`abstain` changes nothing else: reflect searches and reasons as it always does,
+and only its final "nothing found" comes back empty. Word the query as the question
+to decide ("does my change go against a recorded decision?") and put what it is
+about in `context`. `based_on` (with `include.facts`) names the memories an answer
+came from.
+
+### Python
+
+```python
+# Ask a question that may need no answer: an empty text means memory has nothing to say.
+response = client.reflect(
+    bank_id="my-bank",
+    query="Does my change go against a recorded decision about Alice's role? If so, say which, briefly.",
+    context="I am updating the team page to list Alice as a junior engineer.",
+    abstain=True,
+)
+if response.abstained:
+    print("nothing to say")
+else:
+    print(response.text)
+```
+
+### Node.js
+
+```javascript
+// Ask a question that may need no answer: an empty text means memory has nothing to say.
+const watchResponse = await client.reflect(
+    'my-bank',
+    "Does my change go against a recorded decision about Alice's role? If so, say which, briefly.",
+    {
+        context: 'I am updating the team page to list Alice as a junior engineer.',
+        abstain: true,
+    }
+);
+console.log(watchResponse.abstained ? 'nothing to say' : watchResponse.text);
+```
+
+### CLI
+
+```bash
+# Ask a question that may need no answer: with --abstain an empty text means memory has nothing to say.
+hindsight memory reflect my-bank \
+  "Does my change go against a recorded decision about Alice's role? If so, say which, briefly." \
+  --context "I am updating the team page to list Alice as a junior engineer." \
+  --abstain
+```
+
+### Go
+
+```go
+// Ask a question that may need no answer: an empty text means memory has nothing to say.
+abstain := true
+abstainContext := "I am updating the team page to list Alice as a junior engineer."
+abstainResponse, _, _ := client.MemoryAPI.Reflect(ctx, "my-bank").
+	ReflectRequest(hindsight.ReflectRequest{
+		Query:   "Does my change go against a recorded decision about Alice's role? If so, say which, briefly.",
+		Context: *hindsight.NewNullableString(&abstainContext),
+		Abstain: &abstain,
+	}).Execute()
+if abstainResponse.GetAbstained() {
+	fmt.Println("nothing to say")
+} else {
+	fmt.Println(abstainResponse.GetText())
+}
+```
+
 ---
 
 ## Response
+
+### abstained
+
+`true` when the request set `abstain` and memory held nothing that answers it;
+`text` is then empty. Always `false` otherwise.
 
 ### text
 
@@ -356,6 +525,10 @@ The synthesized answer as a well-formatted markdown string. This is the primary 
 ### structured_output
 
 The LLM's response parsed according to the `response_schema` provided in the request. Only present when `response_schema` was set. `null` otherwise.
+
+### structured_output_error
+
+Why the structured view could not be produced. Present only when a `response_schema` was given and the extraction pass failed — a provider error, a timeout, or output that would not parse. The reflect itself still succeeds: you get `200` and the markdown `text`, and this field tells you the machine-readable half is missing because something broke, not because the answer held nothing matching your schema. A missing `structured_output` **without** this field is the latter, ordinary case (the endpoint omits null fields). Treat its presence as retryable, and as the signal to alert on if structured output stops working.
 
 ### based_on
 
@@ -373,5 +546,18 @@ Token usage for all LLM calls made during the agentic loop: `input_tokens`, `out
 
 The full execution log of the agentic loop. Only present when `include.tool_calls` was enabled. Contains:
 
-- `tool_calls` — each tool invocation with `tool` name (`lookup`, `recall`, `learn`, `expand`), `input`, `output` (if `output: true`), `duration_ms`, and `iteration` number.
-- `llm_calls` — each LLM call with `scope` (e.g., `"agent_1"`, `"final"`) and `duration_ms`.
+- `tool_calls` — each tool invocation with `tool` name (`lookup`, `recall`, `learn`, `expand`), `input`, `output` (if `output: true`), `duration_ms`, `started_at_ms` (Unix epoch milliseconds), and `iteration` number. Tools called in the same turn run in parallel and share a start time.
+- `llm_calls` — each LLM call with `scope` (e.g., `"agent_1"`, `"final"`), `duration_ms` and `started_at_ms`. LLM calls are not one per iteration (decision-model checks and the closing answer are calls too), so sort both lists by `started_at_ms` to see the loop in the order it ran.
+
+## When Reflect Fails
+
+Reflect answers from evidence it gathered, so a run that could not gather it does not answer at all — it fails with a **500**, rather than returning a confident reply built on nothing:
+
+- **A retrieval tool raised.** The database, the embedder or the reranker was unavailable. One failure in a batch fails the run: an answer written around a tool that never returned is indistinguishable from one over a bank that genuinely holds nothing on the topic, and callers store it as a real answer.
+- **The model produced no answer.** The `done` call arrived empty twice (an empty one is sent back once, saying the answer is missing), or the final synthesis returned nothing.
+- **The model cannot follow the response schema.** Every reflect turn is a call the model makes as a reply to a JSON schema — "one of these functions, with its arguments", or a named function on the forced searches; native tool calling is not used, on any provider. A model that answers with a native tool call anyway (gpt-oss does, with empty text) has that call read as its reply and checked the same way. Without a decision model, a model with enough evidence says so with `answer_ready` and is then asked for the answer, so it is written once. A reply that is not a call (no function named, or its arguments not where the function's parameters go) is sent back once with the exact mistake; a model that still gets it wrong, or whose replies never parse as a call, fails loudly so you can switch to a stronger one.
+- **The provider kept failing.** A non-context-overflow LLM error is retried once inside the loop and then given up on.
+
+A **successful retrieval that returns nothing is not a failure**: the bank genuinely has nothing on the topic, and reflect says so in its answer.
+
+Two cases are deliberately not failures. A run whose *context window* overflows synthesizes from the evidence it has — the prompt was too big for the model, which is a budgeting problem, not a broken dependency. And a tool call the model got *wrong* — a missing argument, a tool that does not exist — is returned to it as an error to fix, not raised.

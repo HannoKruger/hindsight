@@ -8,6 +8,8 @@ can call directly.
 The Hindsight memory bank for each call is the Composio session's `user_id`, so a single
 registered tool set isolates memory per user automatically.
 
+[View Changelog →](../../changelog/integrations/composio.md)
+
 ## Features
 
 - **Composio Custom Tools** — registered via `composio.experimental.tool()` and bound to a session
@@ -25,7 +27,7 @@ pip install hindsight-composio
 
 > **💡 Recommended: Hindsight Cloud**
 >
-[Sign up free](https://ui.hindsight.vectorize.io/signup) and grab an API key — no self-hosting required.
+[Sign up free](https://ui.hindsight.ai) and grab an API key — no self-hosting required.
 ```python
 from composio import Composio
 from hindsight_composio import register_hindsight_tools
@@ -34,7 +36,7 @@ composio = Composio()  # uses COMPOSIO_API_KEY
 
 tools = register_hindsight_tools(
     composio,
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
     api_key="hsk_...",  # or set HINDSIGHT_API_KEY env var
 )
 
@@ -64,7 +66,7 @@ If neither is available, the tool raises an error.
 ```python
 tools = register_hindsight_tools(
     composio,
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
     default_bank="shared",  # used only when a session has no user_id
 )
 ```
@@ -89,7 +91,7 @@ Include only the tools you need:
 ```python
 tools = register_hindsight_tools(
     composio,
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
     enable_retain=True,
     enable_recall=True,
     enable_reflect=False,  # omit reflect
@@ -104,7 +106,7 @@ Instead of passing connection details every time, configure once:
 from hindsight_composio import configure, register_hindsight_tools
 
 configure(
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
     api_key="your-api-key",       # or set HINDSIGHT_API_KEY env var
     default_bank="shared",         # fallback bank when no user_id
     budget="mid",                  # recall/reflect budget: low/mid/high
@@ -141,7 +143,7 @@ tools = register_hindsight_tools(composio)
 
 | Parameter           | Default                                                | Description                                   |
 | ------------------- | ------------------------------------------------------ | --------------------------------------------- |
-| `hindsight_api_url` | Hindsight Cloud (`https://api.hindsight.vectorize.io`) | Hindsight API URL                             |
+| `hindsight_api_url` | Hindsight Cloud (`https://api.hindsight.ai`) | Hindsight API URL                             |
 | `api_key`           | `HINDSIGHT_API_KEY` env                                | API key for authentication                    |
 | `default_bank`      | `None`                                                 | Fallback bank when a session has no `user_id` |
 | `budget`            | `"mid"`                                                | Default recall/reflect budget level           |

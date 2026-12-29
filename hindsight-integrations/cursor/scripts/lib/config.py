@@ -11,7 +11,7 @@ import sys
 # Default URL when no configuration is supplied — points at the hosted backend.
 # Users who self-host override via ``hindsightApiUrl`` or set
 # ``useLocalDaemon: True`` to fall back to the auto-managed local daemon path.
-DEFAULT_HINDSIGHT_API_URL = "https://api.hindsight.vectorize.io"
+DEFAULT_HINDSIGHT_API_URL = "https://api.hindsight.ai"
 
 DEFAULTS = {
     # Recall
@@ -157,3 +157,12 @@ def debug_log(config: dict, *args):
     """Log to stderr if debug mode is enabled."""
     if config.get("debug"):
         print("[Hindsight]", *args, file=sys.stderr)
+
+
+def read_hook_input() -> dict:
+    """Parse the hook JSON from stdin.
+
+    Cursor on Windows prefixes hook stdin with a UTF-8 BOM, which plain
+    ``json.load`` rejects; ``utf-8-sig`` drops it when present.
+    """
+    return json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))

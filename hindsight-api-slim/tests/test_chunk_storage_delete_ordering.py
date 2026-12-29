@@ -17,20 +17,37 @@ class RecordingConn:
     async def execute(self, sql: str, *args: object) -> None:
         self.calls.append((sql, args))
 
+    async def fetch(self, sql: str, *args: object) -> list[object]:
+        # The observation sweep reads the facts the outgoing chunks own before deleting
+        # anything. Only the two DELETEs are under test here, so answer "no facts" and
+        # keep them the only recorded calls.
+        return []
+
 
 @pytest.mark.asyncio
+# Asserts the order and shape of the SQL that deletes `chunks` and `memory_links`. A
+# store-owned bank has neither table's rows, so nothing reaches the recording connection.
+@pytest.mark.memory_backend_incompatible
 async def test_delete_chunks_by_ids_predeletes_links_before_chunks():
     conn = RecordingConn()
     chunk_ids = ["chunk-b", "chunk-a"]
 
-    await chunk_storage.delete_chunks_by_ids(conn, chunk_ids)
+    await chunk_storage.delete_chunks_by_ids(conn, chunk_ids, "bank-1")
 
-    assert len(conn.calls) == 2
-    link_sql, link_args = conn.calls[0]
-    chunk_sql, chunk_args = conn.calls[1]
+    assert len(conn.calls) == 3
+    lock_sql, lock_args = conn.calls[0]
+    link_sql, link_args = conn.calls[1]
+    chunk_sql, chunk_args = conn.calls[2]
 
-    assert link_args == (chunk_ids,)
-    assert chunk_args == (chunk_ids,)
+    # The chunks' memories are locked in id order first: the chunk delete cascades to them in
+    # scan order, which deadlocks against a link insert locking them by id (#7217).
+    assert lock_args == ("bank-1", chunk_ids)
+    assert "ORDER BY id FOR UPDATE" in lock_sql
+
+    # Both statements carry the bank alongside the ids: the delete is bank-scoped, so a
+    # colliding legacy chunk id cannot reach another bank's rows (#4244).
+    assert link_args == (chunk_ids, "bank-1")
+    assert chunk_args == (chunk_ids, "bank-1")
 
     assert "DELETE FROM" in link_sql
     assert "memory_links" in link_sql
@@ -47,6 +64,9 @@ async def test_delete_chunks_by_ids_predeletes_links_before_chunks():
 
 
 @pytest.mark.asyncio
+# Asserts the order and shape of the SQL that deletes `chunks` and `memory_links`. A
+# store-owned bank has neither table's rows, so nothing reaches the recording connection.
+@pytest.mark.memory_backend_incompatible
 async def test_delete_chunks_by_ids_matches_link_endpoints_through_indexable_joins():
     """The endpoint match must stay two single-column joins, never an OR across columns.
 
@@ -57,9 +77,9 @@ async def test_delete_chunks_by_ids_matches_link_endpoints_through_indexable_joi
     """
     conn = RecordingConn()
 
-    await chunk_storage.delete_chunks_by_ids(conn, ["chunk-a"])
+    await chunk_storage.delete_chunks_by_ids(conn, ["chunk-a"], "bank-1")
 
-    link_sql = conn.calls[0][0]
+    link_sql = conn.calls[1][0]
     normalized = " ".join(link_sql.split())
     assert "tu.id = ml.from_unit_id OR tu.id = ml.to_unit_id" not in normalized, (
         "the endpoint match must not reintroduce an OR across from_unit_id/to_unit_id"
@@ -73,7 +93,7 @@ async def test_delete_chunks_by_ids_matches_link_endpoints_through_indexable_joi
 async def test_delete_chunks_by_ids_noops_without_chunks():
     conn = RecordingConn()
 
-    await chunk_storage.delete_chunks_by_ids(conn, [])
+    await chunk_storage.delete_chunks_by_ids(conn, [], "bank-1")
 
     assert conn.calls == []
 
@@ -90,10 +110,10 @@ async def test_delete_chunks_by_ids_sweeps_links_on_both_endpoints(
     for the FK cascade to delete in executor-chosen order, reopening the #2570 deadlock.
     """
     bank_id = f"test-link-sweep-{uuid.uuid4().hex[:8]}"
-    if not get_memories().writes_memory_rows_in_sql_for(bank_id):
+    if get_memories().store_owned_for(bank_id):
         pytest.skip("memory_links reference memory_units rows, which this store keeps outside SQL")
 
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
     pool = await memory._get_pool()
 
     doc_id = str(uuid.uuid4())

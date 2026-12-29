@@ -5,11 +5,17 @@ Handles augmenting fact texts with temporal information and generating embedding
 """
 
 import logging
+from datetime import datetime
 
 from . import embedding_utils
 from .types import ExtractedFact
 
 logger = logging.getLogger(__name__)
+
+
+def format_readable_date(dt: datetime) -> str:
+    """The "Month Year" form a fact's date takes in its embedded text (e.g. "June 2024")."""
+    return dt.strftime("%B %Y")
 
 
 def augment_texts_with_dates(facts: list[ExtractedFact], format_date_fn) -> list[str]:
@@ -41,7 +47,10 @@ def augment_texts_with_dates(facts: list[ExtractedFact], format_date_fn) -> list
         else:
             augmented_text = fact.fact_text
         if fact.entities:
-            augmented_text = f"{augmented_text} [{', '.join(fact.entities)}]"
+            # Deduplicated and sorted, so every path that embeds a fact (retain, edit, revert,
+            # import, admin reembed) builds the same text from the same names, whatever order
+            # it read them in.
+            augmented_text = f"{augmented_text} [{', '.join(sorted(set(fact.entities)))}]"
         augmented_texts.append(augmented_text)
     return augmented_texts
 
@@ -51,7 +60,10 @@ async def generate_embeddings_batch(embeddings_model, texts: list[str]) -> list[
     Generate embeddings for a batch of texts.
 
     Args:
-        embeddings_model: Embeddings model instance
+        embeddings_model: Embeddings backend, or a wrapper around one that batches
+            concurrent callers together (``CoalescingEmbedder``, used by the streaming
+            retain producer — see issue #3784). Such a wrapper is recognised by its
+            ``embed_documents_async`` method; anything else is a plain backend.
         texts: List of text strings to embed
 
     Returns:
@@ -59,6 +71,10 @@ async def generate_embeddings_batch(embeddings_model, texts: list[str]) -> list[
     """
     if not texts:
         return []
+
+    embed_batched = getattr(embeddings_model, "embed_documents_async", None)
+    if embed_batched is not None:
+        return await embed_batched(texts)
 
     embeddings = await embedding_utils.generate_embeddings_batch(embeddings_model, texts)
 

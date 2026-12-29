@@ -44,10 +44,11 @@ That is exactly the kind of context that gets more valuable every time you talk 
 
 ## Step 1: Connect Hermes to Hindsight
 
-The shortest path is the native memory provider:
+The shortest path is the native memory provider, installed from the Hermes plugin catalog:
 
 ~~~bash
-hermes memory setup
+hermes plugins install hindsight
+hermes memory setup           # select "hindsight"
 ~~~
 
 Choose **Hindsight** as the provider, then decide whether you want Cloud, Local Embedded, or Local External mode.
@@ -150,6 +151,6 @@ No. It complements them by giving Hermes a working memory layer during research 
 
 ## Next Steps
 
-- Start with [the Hermes integration docs](https://hindsight.vectorize.io/sdks/integrations/hermes)
+- Start with [the Hermes integration docs](https://hindsight.ai/oss/sdks/integrations/hermes)
 - Read [single bank vs multi-bank with Hindsight](/guides/2026/04/16/comparison-single-bank-vs-multi-bank-hindsight)
-- Use [Hindsight Cloud](https://hindsight.vectorize.io) if you want account memory across devices and teammates
+- Use [Hindsight Cloud](https://hindsight.ai) if you want account memory across devices and teammates

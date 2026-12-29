@@ -21,18 +21,21 @@ after a one-time ``hermes portal`` login.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
 from openai import APIStatusError, AsyncOpenAI
 
+from hindsight_api.engine.llm_interface import ProviderUnavailableError
 from hindsight_api.engine.providers.nous_auth import (
     NousAuthManager,
     NousNotLoggedInError,
     NousRefreshExpiredError,
 )
+from hindsight_api.engine.providers.openai_compatible_headers import with_openai_compatible_user_agent
 from hindsight_api.engine.providers.openai_compatible_llm import OpenAICompatibleLLM
+
+from ..response_models import LLMCallResult
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +57,7 @@ class NousLLM(OpenAICompatibleLLM):
         try:
             self._auth = NousAuthManager.from_file()
         except NousNotLoggedInError as e:
-            raise RuntimeError(
+            raise ProviderUnavailableError(
                 f"Failed to load Nous Portal credentials: {e}\n\n"
                 "To set up Nous authentication:\n"
                 "1. Install Hermes: https://hermes-agent.nousresearch.com\n"
@@ -62,10 +65,6 @@ class NousLLM(OpenAICompatibleLLM):
                 "3. Verify: hermes portal status\n\n"
                 "Or use a different provider (openai, anthropic, gemini) with an API key."
             ) from e
-
-        # Single-flight async refresh lock — concurrent coroutines racing toward
-        # an expired token produce one network refresh.
-        self._auth_lock = asyncio.Lock()
 
         token = self._auth.access_token
         resolved_base = base_url or self._auth.base_url
@@ -86,6 +85,10 @@ class NousLLM(OpenAICompatibleLLM):
             self.base_url,
         )
 
+    def supports_request_overrides(self) -> bool:
+        # The key is a Nous OAuth token this provider refreshes itself.
+        return False
+
     # ------------------------------------------------------------------
     # Token lifecycle
     # ------------------------------------------------------------------
@@ -98,30 +101,25 @@ class NousLLM(OpenAICompatibleLLM):
             base_url=self.base_url,
             max_retries=0,
             timeout=self.timeout,
+            default_headers=with_openai_compatible_user_agent(None),
         )
 
     async def _ensure_fresh_token(self) -> None:
         """Proactively refresh if the JWT is near expiry; rebuild on change.
 
-        Cheap when fresh (a JWT exp decode). The blocking refresh (network +
-        cross-process file lock) is offloaded to a thread so the event loop is
-        never stalled.
+        Cheap when fresh (a JWT exp decode).
         """
         if not self._auth._token_is_stale():
             return
         await self._refresh(reason="proactive (token near expiry)", force=False)
 
     async def _refresh(self, *, reason: str, force: bool) -> None:
-        token_before = self.api_key
-        async with self._auth_lock:
-            if force:
-                if self.api_key != token_before:
-                    return  # another coroutine already refreshed
-            elif not self._auth._token_is_stale():
-                return
-            await asyncio.to_thread(lambda: self._auth.refresh_tokens(reason, force=force))
-            if self._auth.access_token != self.api_key:
-                self._rebuild_client()
+        # The manager is single-flight (see ``oauth_store_lock``): a caller that
+        # waited behind another's refresh returns without a second request, and
+        # its rotated token is picked up below.
+        await self._auth.refresh_tokens(reason, force=force)
+        if self._auth.access_token != self.api_key:
+            self._rebuild_client()
 
     async def _with_auth_retry(self, fn: Any, label: str, *args: Any, **kwargs: Any) -> Any:
         """Run an OpenAI-compatible call, refreshing once on a 401.
@@ -154,14 +152,11 @@ class NousLLM(OpenAICompatibleLLM):
         await self._ensure_fresh_token()
         return await super().verify_connection()
 
-    async def call(self, *args: Any, **kwargs: Any) -> Any:
+    async def call(self, *args: Any, **kwargs: Any) -> LLMCallResult:
         return await self._with_auth_retry(super().call, "call", *args, **kwargs)
 
-    async def call_with_tools(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._with_auth_retry(super().call_with_tools, "call_with_tools", *args, **kwargs)
-
     async def cleanup(self) -> None:
-        self._auth.close()
+        await self._auth.close()
         parent_cleanup = getattr(super(), "cleanup", None)
         if parent_cleanup is not None:
             await parent_cleanup()

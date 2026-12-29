@@ -25,38 +25,115 @@ from .base import DatabaseConnection
 from .result import ResultRow
 
 
-def document_serialization_sql(table: str, alias: str, settle_seconds: int = 0) -> str:
-    """SQL predicate keeping one document to a single in-flight retain.
+class ChunkIdOwnedByAnotherBank(Exception):
+    """A chunk upsert hit a ``chunks`` row that belongs to a different bank.
 
-    A retain that targets exactly one document carries it in
-    ``serialization_key``. Appending to a document is a read-modify-write over
+    ``chunks`` is keyed on ``chunk_id`` alone, so the row can only be one bank's. Ids
+    built by ``engine/chunk_ids.py`` cannot collide across banks; ones written before
+    that fix can, and overwriting is how #4244 leaked one bank's chunk into another.
+    """
+
+    def __init__(self, chunk_ids: list[str]) -> None:
+        self.chunk_ids = chunk_ids
+        super().__init__(f"Chunk id(s) already owned by another bank, refusing to overwrite: {chunk_ids}")
+
+
+#: The ``memory_units`` columns every link-expansion arm projects, in the order the
+#: arms are ``UNION ALL``-ed together.  Order is part of the contract, not a style
+#: choice: the arms are combined positionally, so two arms listing the same columns
+#: in different orders would union cleanly and silently mis-assign every value.
+MEMORY_UNIT_COLUMNS: tuple[str, ...] = (
+    "id",
+    "text",
+    "context",
+    "event_date",
+    "occurred_start",
+    "occurred_end",
+    "mentioned_at",
+    "fact_type",
+    "document_id",
+    "chunk_id",
+    "tags",
+    "proof_count",
+)
+
+
+def memory_unit_columns(alias: str = "", *, indent: int = 0) -> str:
+    """The shared ``memory_units`` projection for link expansion, optionally alias-qualified.
+
+    Single source of truth for a list that link expansion repeats ~20 times across
+    both backends — once per ``UNION ALL`` arm, again in the PostgreSQL semantic
+    arm's ``GROUP BY``, and again in each dialect's outer re-projection.  Spelling
+    it out per site made adding a column a 20-edit change where *every* miss is a
+    failure: a dropped column breaks the union arity, a reordered one corrupts the
+    results silently (see ``MEMORY_UNIT_COLUMNS``), and a ``GROUP BY`` left behind
+    is a runtime SQL error on a path only Oracle or a live recall exercises.
+
+    The score/weight/source expressions that follow the projection stay at the call
+    sites — they are what actually differs between the arms, and hiding them here
+    would trade a real distinction for a false one.
+
+    Args:
+        alias: Correlation name to qualify each column with (e.g. ``"mu"``).  Pass
+            ``""`` for bare columns, as subquery re-projections and ``GROUP BY``
+            lists need.
+        indent: Spaces to indent continuation lines by, so the generated SQL stays
+            readable in logs and ``EXPLAIN`` output.
+    """
+    prefix = f"{alias}." if alias else ""
+    columns = [f"{prefix}{column}" for column in MEMORY_UNIT_COLUMNS]
+    # Four per line keeps the longest alias-qualified row well inside the 120-column
+    # limit the rest of the file is formatted to.
+    lines = [", ".join(columns[i : i + 4]) for i in range(0, len(columns), 4)]
+    return (",\n" + " " * indent).join(lines)
+
+
+def key_serialization_sql(table: str, alias: str, retain_settle_seconds: int = 0) -> str:
+    """SQL predicate keeping one ``serialization_key`` to a single in-flight run.
+
+    Two kinds of work carry a key. A retain that targets exactly one document
+    carries that document: appending to a document is a read-modify-write over
     its whole text, so two concurrent retains for one document can only produce
-    a lost update or a wasted extraction — never more throughput. This
-    predicate makes the queue reflect that: a candidate is claimable only when
-    no peer for the same document is already ``processing``, and only when it
-    is the oldest claimable pending peer for that document.
+    a lost update or a wasted extraction — never more throughput. A mental-model
+    refresh carries ``mental_model:<id>``: two refreshes of one model both write
+    the model, so the one that finished second used to win regardless of which
+    read more, and in delta mode they moved each other's watermark.
+
+    This predicate makes the queue reflect that: a candidate is claimable only
+    when no peer for the same key is already ``processing``, and only when it is
+    the oldest claimable pending peer for that key. Peers must also share the
+    candidate's ``operation_type``: document ids are caller-supplied, so a key
+    alone cannot keep a document from colliding with a model's refreshes.
 
     Ordering, not just exclusion, is the point. Appends are cumulative, so the
     order they commit in is the order the document ends up in; claiming them by
     ``(created_at, operation_id)`` makes that the submission order. It also
     stops a single claim batch from taking several peers at once, which
-    excluding busy documents alone would not prevent.
+    excluding busy keys alone would not prevent.
+
+    An older peer holds the line even while it waits out a retry or deferral
+    (``next_retry_at`` in the future). It used to step aside, so a turn that hit
+    an error landed after every turn sent behind it; now the key waits for it
+    instead, until it runs, fails for good, or is cancelled (#7449).
 
     Rows with a NULL ``serialization_key`` — multi-document batches, and every
-    non-retain operation — are unaffected, and documents are independent of one
-    another, so this costs no parallelism across a busy bank: only the retains
-    that were racing each other for one document are put in a line.
+    operation whose runs are independent — are unaffected, and keys are
+    independent of one another, so this costs no parallelism across a busy bank:
+    only the operations that were racing each other for one document, or one
+    model, are put in a line.
 
-    A peer wedged in 'processing' holds its document until claim recovery
-    releases it, the same caveat ``graph_maintenance_bank_serialization_sql``
-    carries and the same general gap.
+    A peer wedged in 'processing' holds its key until claim recovery releases
+    it, the same caveat ``bank_serialization_sql`` carries and the same general
+    gap.
 
     The candidate row is always 'pending' and the 'pending' branch is
     strictly-older, so the subquery can never match the candidate itself. The
     fragment carries no SQL comments on purpose — it is rewritten for Oracle by
-    regex (``db/oracle.py``).
+    regex (``db/oracle.py``), and the peer alias is left at the ``doc_peer`` it
+    was born with for the same reason: nothing about this text is worth a
+    rewriter surprise.
 
-    ``settle_seconds`` holds a candidate until it is that old. Peers queued behind
+    ``retain_settle_seconds`` holds a retain until it is that old. Peers queued behind
     it in the meantime fold into its execution, so a client that saves a session
     after every turn pays for one extraction per burst instead of one per turn. The
     age clause uses PostgreSQL's ``make_interval``, so only the PostgreSQL backend
@@ -65,21 +142,24 @@ def document_serialization_sql(table: str, alias: str, settle_seconds: int = 0) 
     Args:
         table: Fully-qualified async_operations table.
         alias: Alias of the outer candidate row in the calling query.
-        settle_seconds: Minimum age of a candidate before it can be claimed.
+        retain_settle_seconds: Minimum age of a retain before it can be claimed.
     """
     settle_clause = (
-        f"{alias}.created_at <= NOW() - make_interval(secs => {int(settle_seconds)}) AND " if settle_seconds > 0 else ""
+        f"({alias}.operation_type != 'retain' OR "
+        f"{alias}.created_at <= NOW() - make_interval(secs => {int(retain_settle_seconds)})) AND "
+        if retain_settle_seconds > 0
+        else ""
     )
     return f"""
         ({alias}.serialization_key IS NULL OR {settle_clause}NOT EXISTS (
             SELECT 1 FROM {table} doc_peer
             WHERE doc_peer.bank_id = {alias}.bank_id
               AND doc_peer.serialization_key = {alias}.serialization_key
+              AND doc_peer.operation_type = {alias}.operation_type
               AND (
                   doc_peer.status = 'processing'
                   OR (doc_peer.status = 'pending'
                       AND doc_peer.task_payload IS NOT NULL
-                      AND (doc_peer.next_retry_at IS NULL OR doc_peer.next_retry_at <= NOW())
                       AND (doc_peer.created_at < {alias}.created_at
                            OR (doc_peer.created_at = {alias}.created_at
                                AND doc_peer.operation_id < {alias}.operation_id)))
@@ -88,40 +168,64 @@ def document_serialization_sql(table: str, alias: str, settle_seconds: int = 0) 
     """
 
 
-def graph_maintenance_bank_serialization_sql(table: str, alias: str) -> str:
-    """SQL predicate serialising ``graph_maintenance`` claims per bank (#3230).
+_BANK_SERIALIZED_OPERATION_TYPES = ("graph_maintenance", "consolidation")
 
-    Every graph_maintenance run for a bank is interchangeable — the payload
-    carries only ``bank_id``, and ``run_graph_maintenance_job`` drains that bank's
-    queues — so a second concurrent run for one bank adds no work. It is worse than
-    useless: ``claim_graph_maintenance_batch`` locks queue rows ``FOR UPDATE``
-    *without* ``SKIP LOCKED`` (it is written assuming a single runner per bank),
-    so the runs convoy on each other's row locks while each holds a worker slot.
 
-    Same guarantee ``consolidation`` already gets from its ``bank_id != ALL(busy)``
-    exclusion, and the same caveat: a row wedged in 'processing' holds its bank
-    until something releases it (``hindsight-admin recover``, or a restart with a
-    stable ``HINDSIGHT_API_WORKER_ID`` so ``recover_own_tasks`` matches it). That
-    is a general gap in claim recovery, not specific to graph_maintenance.
+def bank_serialization_sql(table: str, alias: str, operation_type: str | None = None) -> str:
+    """SQL predicate keeping one bank to a single in-flight run, per operation type.
 
-    Two differences from the consolidation form, both forced by the shape of this
-    problem:
+    Applies to the operation types whose runs for a bank are *interchangeable*
+    — the payload carries only ``bank_id`` and the job drains that bank's whole
+    backlog — so a second concurrent run for the same bank recomputes the first
+    one's work and adds nothing:
 
-    * It is a **predicate**, not a separate claim phase. Pulling graph_maintenance
-      into its own phase after the generic shared-pool query would drop it below
-      every other operation type: it has no reserved-slot floor
-      (``WORKER_SLOT_TYPE_DEFAULTS`` gives consolidation 2 and graph_maintenance
-      0), and the poller's fairness pass calls ``claim_tasks`` with
-      ``shared_limit=1``, so a single pending retain would starve it indefinitely.
-      As a predicate it keeps competing by ``created_at``.
-    * It also suppresses every same-bank row but the oldest **within one batch**.
-      Excluding busy banks alone does not: with several pending rows and nothing
-      yet processing, one batch claims them all — the convoy, unchanged. Several
-      pending rows per bank are reachable through the recovery paths
+    * ``graph_maintenance`` (#3230). ``claim_graph_maintenance_batch`` locks
+      queue rows ``FOR UPDATE`` *without* ``SKIP LOCKED`` (it is written
+      assuming a single runner per bank), so concurrent runs also convoy on each
+      other's row locks while each holds a worker slot.
+    * ``consolidation`` (#3700). Two runs claimed together read the same
+      ``total_unconsolidated`` backlog and hand the same memories to the LLM
+      twice — pure duplicated inference on the slowest path in the system.
+
+    Ordering, not just exclusion, is the point, and both halves of the predicate
+    are needed:
+
+    * The ``processing`` branch is the guarantee across batches and across
+      workers: a bank with a run in flight is not claimed again.
+    * The strictly-older ``pending`` branch is the guarantee *within* one batch.
+      Excluding busy banks alone does not give it: with several pending rows and
+      nothing yet processing, one batch claims them all. Several pending rows per
+      bank are reachable through the recovery paths
       (``_reclaim_own_processing_tasks`` resets *all* of a worker's processing
       rows in one statement, from ``recover_own_tasks`` at startup and
       ``release_own_tasks`` at shutdown, plus ``_schedule_retry`` /
-      ``_defer_operation`` / ``hindsight-admin recover``).
+      ``_defer_operation`` / ``hindsight-admin recover``). It also covers the
+      window in which a peer is claimed but not yet committed as ``processing``:
+      a concurrent worker reads it as the older ``pending`` row and stands down.
+
+    This is a **predicate**, not a separate claim phase, because
+    ``graph_maintenance`` cannot afford to be one: it has no reserved-slot floor
+    (``WORKER_SLOT_TYPE_DEFAULTS`` gives consolidation 2 and graph_maintenance
+    0), and the poller's fairness pass calls ``claim_tasks`` with
+    ``shared_limit=1``, so a phase after the generic shared-pool query would let
+    a single pending retain starve it indefinitely. As a predicate it keeps
+    competing by ``created_at``. Consolidation has its own claim path (bank
+    priority tiers); the same predicate goes on every query there.
+
+    Suppression here only *defers* — unlike the submit-time dedup in
+    ``_submit_async_operation``, nothing is dropped. That is why scoped
+    consolidations (``observation_scopes``, which submit-time dedup deliberately
+    exempts because a scoped run covers only its tag subset) need no carve-out:
+    they queue behind the bank's in-flight run instead of racing it, and are
+    claimed on a later poll with a fresh watermark.
+
+    The caveat is unchanged: a row wedged in 'processing' holds its bank until
+    something releases it (``hindsight-admin recover``, or a restart with a
+    stable ``HINDSIGHT_API_WORKER_ID`` so ``recover_own_tasks`` matches it). That
+    is a general gap in claim recovery, not specific to these operation types.
+
+    Rows of any other operation type are unaffected, and banks are independent
+    of one another, so this costs no parallelism anywhere else.
 
     The candidate row is always 'pending' and the 'pending' branch is
     strictly-older, so the subquery can never match the candidate itself. The
@@ -131,23 +235,60 @@ def graph_maintenance_bank_serialization_sql(table: str, alias: str) -> str:
     Args:
         table: Fully-qualified async_operations table.
         alias: Alias of the outer candidate row in the calling query.
+        operation_type: The one type the calling query is already restricted to,
+            if it is restricted to one — consolidation has its own claim path.
+            Matches peers against that constant and drops the guard on the
+            candidate's type, which can only be true there. Leave unset for the
+            mixed-type claim queries, where the candidate's own type has to pick
+            its peers and rows of every other type must fall straight through.
+            Inlined into the SQL text, so it is checked against the known set.
     """
+    if operation_type is None:
+        types = ", ".join(f"'{t}'" for t in _BANK_SERIALIZED_OPERATION_TYPES)
+        candidate_guard = f"{alias}.operation_type NOT IN ({types}) OR "
+        peer_type = f"{alias}.operation_type"
+    elif operation_type in _BANK_SERIALIZED_OPERATION_TYPES:
+        candidate_guard = ""
+        peer_type = f"'{operation_type}'"
+    else:
+        raise ValueError(f"{operation_type} is not serialised per bank: {_BANK_SERIALIZED_OPERATION_TYPES}")
+
     return f"""
-        ({alias}.operation_type <> 'graph_maintenance' OR NOT EXISTS (
-            SELECT 1 FROM {table} gm_peer
-            WHERE gm_peer.bank_id = {alias}.bank_id
-              AND gm_peer.operation_type = 'graph_maintenance'
+        ({candidate_guard}NOT EXISTS (
+            SELECT 1 FROM {table} bank_peer
+            WHERE bank_peer.bank_id = {alias}.bank_id
+              AND bank_peer.operation_type = {peer_type}
               AND (
-                  gm_peer.status = 'processing'
-                  OR (gm_peer.status = 'pending'
-                      AND gm_peer.task_payload IS NOT NULL
-                      AND (gm_peer.next_retry_at IS NULL OR gm_peer.next_retry_at <= NOW())
-                      AND (gm_peer.created_at < {alias}.created_at
-                           OR (gm_peer.created_at = {alias}.created_at
-                               AND gm_peer.operation_id < {alias}.operation_id)))
+                  bank_peer.status = 'processing'
+                  OR (bank_peer.status = 'pending'
+                      AND bank_peer.task_payload IS NOT NULL
+                      AND (bank_peer.next_retry_at IS NULL OR bank_peer.next_retry_at <= NOW())
+                      AND (bank_peer.created_at < {alias}.created_at
+                           OR (bank_peer.created_at = {alias}.created_at
+                               AND bank_peer.operation_id < {alias}.operation_id)))
               )
         ))
     """
+
+
+@dataclass
+class ClaimedOperations:
+    """One claim cycle's rows, plus where the bank rotation got to.
+
+    ``claim_tasks`` picks the bank whose turn it is *inside* the claim query, so
+    the caller cannot know which bank that was from the rows alone — the
+    rotation row is not distinguishable from the ones claimed by age. Handing
+    the cursor back keeps the rotation's state in the poller (where the tenant
+    rotation already lives) without costing a second statement to ask.
+    """
+
+    rows: list[ResultRow]
+    """Claimed rows, rotation row first, then oldest-first."""
+
+    next_bank_cursor: str
+    """Bank served by the rotation, to claim past next time. Empty string starts
+    a new round — which is what an empty rotation tier means: no bank sorts after
+    the cursor any more."""
 
 
 @dataclass
@@ -245,6 +386,10 @@ class DataAccessOps(ABC):
 
         PG uses INSERT ... SELECT FROM unnest() with ON CONFLICT DO UPDATE.
         Non-PG uses bulk_insert_from_arrays (executemany).
+
+        A conflicting row belonging to a DIFFERENT bank is never overwritten: PG raises
+        :class:`ChunkIdOwnedByAnotherBank`, and the plain insert other backends use raises
+        their unique-violation error. See ``engine/chunk_ids.py`` and #4244.
         """
         ...
 
@@ -291,12 +436,33 @@ class DataAccessOps(ABC):
         tags_list: list[str],
         observation_scopes_list: list,
         text_signals_list: list,
+        attachment_ids_list: list,
         text_search_extension: str = "native",
     ) -> list[str]:
         """Batch-insert facts, returning IDs.
 
         PG uses INSERT ... SELECT FROM unnest() with RETURNING.
         Non-PG inserts row-by-row with individual RETURNING.
+        """
+        ...
+
+    @abstractmethod
+    async def delete_unit_links(
+        self,
+        conn: DatabaseConnection,
+        table: str,
+        bank_id: str,
+        unit_ids: list,
+        keep_link_types: list[str] | None = None,
+    ) -> None:
+        """Delete the memory_links incident to ``unit_ids`` (except ``keep_link_types``).
+
+        Callers run it before deleting the units themselves: the FK cascade removes a
+        link from whichever endpoint it reaches first, so two transactions deleting
+        units on either end of a bidirectional pair lock the pair in opposite orders
+        and deadlock (#4251). PG locks the links in one total order first — the
+        order ``delete_chunks_by_ids`` uses. Oracle deletes them plainly (see
+        ``prune_stale_cooccurrences`` for that dialect asymmetry).
         """
         ...
 
@@ -308,13 +474,14 @@ class DataAccessOps(ABC):
         sorted_links: list[tuple],
         bank_id: str,
         nil_entity_uuid: str,
-        exists_clause: str,
         chunk_size: int = 5000,
     ) -> None:
         """Bulk insert memory_links with conflict handling.
 
-        PG uses INSERT ... SELECT FROM unnest() with chunking.
-        Non-PG uses executemany.
+        Links whose endpoint unit no longer exists (deleted by a concurrent
+        writer since it was read) are dropped, not raised. PG filters them in
+        one INSERT ... SELECT FROM unnest() per chunk; Oracle inserts one row per
+        statement and lets its immediate FK reject them.
         """
         ...
 
@@ -401,7 +568,7 @@ class DataAccessOps(ABC):
         """Fetch event_date/fact_type for a list of unit IDs.
 
         PG uses ANY($1) array binding.
-        Non-PG queries each unit individually.
+        Oracle sends the same ANY($1), in batches of at most 1000 ids.
         """
         ...
 
@@ -563,8 +730,24 @@ class DataAccessOps(ABC):
         conn: DatabaseConnection,
         table: str,
         bank_id: str,
+        limit: int,
+        offset: int,
     ) -> list[ResultRow]:
-        """List all webhooks for a bank, ordered by created_at."""
+        """One page of a bank's webhooks, ordered by created_at then id.
+
+        The id breaks ties so a page boundary never falls inside a group of rows
+        that share a created_at.
+        """
+        ...
+
+    @abstractmethod
+    async def count_webhooks_for_bank(
+        self,
+        conn: DatabaseConnection,
+        table: str,
+        bank_id: str,
+    ) -> int:
+        """Total number of webhooks registered for a bank."""
         ...
 
     @abstractmethod
@@ -640,8 +823,11 @@ class DataAccessOps(ABC):
         """Insert unit_ids into graph_maintenance_queue, deduplicating on the
         (bank_id, unit_id) primary key.
 
-        Called inside the triggering transaction so enqueue is atomic with
-        the mutation that caused it. Order is unspecified.
+        A unit already queued keeps its ``enqueued_at`` and loses any claim on
+        it (``claimed_at`` cleared), so a worker relinking it right now leaves
+        the row queued for one more pass over the new state. Called inside the
+        triggering transaction so enqueue is atomic with the mutation that
+        caused it.
         """
         ...
 
@@ -652,33 +838,94 @@ class DataAccessOps(ABC):
         table: str,
         bank_id: str,
         limit: int,
+        claimed_at: datetime,
+        stale_before: datetime,
     ) -> list[str]:
-        """Atomically claim a batch of rows from graph_maintenance_queue and
-        remove them from the table.
+        """Claim up to ``limit`` of the oldest queued units by stamping them
+        ``claimed_at``. Rows stay in the queue until
+        :meth:`finish_graph_maintenance_batch`; a claim older than
+        ``stale_before`` (a worker that died) can be taken again.
 
-        Returns the list of ``unit_id`` strings. Empty list when the queue
-        for ``bank_id`` is drained.
+        Run it in a transaction of its own and commit before the relink, so the
+        row locks it takes last milliseconds (#6417).
+
+        Returns the claimed ``unit_id`` strings; empty when nothing is claimable.
         """
         ...
 
     @abstractmethod
-    async def enqueue_entity_maintenance(
+    async def finish_graph_maintenance_batch(
         self,
         conn: DatabaseConnection,
         table: str,
+        bank_id: str,
+        unit_ids: list[str],
+        claimed_at: datetime,
+    ) -> None:
+        """Delete the claimed rows whose claim is still ``claimed_at``. A row
+        re-queued since the claim lost it and stays queued."""
+        ...
+
+    @abstractmethod
+    async def release_entity_postings(
+        self,
+        conn: DatabaseConnection,
+        queue_table: str,
+        entities_table: str,
         ue_table: str,
+        units_table: str,
         bank_id: str,
         unit_ids: list,
     ) -> int:
-        """Enqueue the entities referenced by ``unit_ids`` as prune candidates.
+        """Retire the entity postings of ``unit_ids``: queue their entities as
+        prune candidates, and give back the ``mention_count`` those postings
+        contributed.
 
-        Reads the entity ids out of ``unit_entities`` and inserts them into
-        entity_maintenance_queue, deduplicating on the (bank_id, entity_id)
-        primary key. Returns the number of rows the insert added.
+        One operation because it is one read. Both halves need the same
+        ``unit_entities`` rows — the queue wants the entity ids, the counter
+        wants how many rows each entity has — and both must run inside the
+        triggering transaction and BEFORE the delete or cascade fires, because
+        afterwards there is nothing left to read them from.
 
-        Must run inside the triggering transaction and BEFORE the rows go —
-        once the unit_entities rows are deleted (or cascaded away) there is
-        nothing left to read the entity ids from.
+        The ``unit_ids`` rows of ``units_table`` are locked, ascending, before
+        the postings are read, and held to commit. Every transaction that
+        removes a memory's postings releases them here first, so a second one
+        retiring or re-editing the same memory waits, then reads what the first
+        left — each posting is debited exactly once (#6229).
+
+        Memory rows are locked first, then queue rows, then entity rows. Queue
+        before entity matches the order :meth:`claim_entity_maintenance_batch`
+        and :meth:`prune_orphan_entities` take them, so a delete cannot cycle
+        against a worker draining the queue.
+
+        The count floors at zero. The increment side counts *mentions* while a
+        posting is per (unit, entity), so the two disagree by one whenever two
+        differently spelled mentions in one fact resolve to the same entity; the
+        floor keeps that rare asymmetry from driving the count negative.
+
+        Returns the number of candidate entities enqueued.
+        """
+        ...
+
+    @abstractmethod
+    async def restore_entity_postings(
+        self,
+        conn: DatabaseConnection,
+        ue_table: str,
+        entities_table: str,
+        bank_id: str,
+        unit_id: str,
+        entity_ids: list,
+    ) -> int:
+        """Re-post ``unit_id`` to ``entity_ids`` and credit one mention per
+        posting written.
+
+        The inverse of :meth:`release_entity_postings`, for reverting an
+        invalidation. Entities that no longer exist are skipped — the orphan
+        prune may have swept them while the memory sat archived — so the credit
+        follows the postings actually written, not the ids asked for.
+
+        Returns the number of postings written.
         """
         ...
 
@@ -735,6 +982,16 @@ class DataAccessOps(ABC):
     # -- Task claiming operations ------------------------------------------
 
     @abstractmethod
+    async def fetch_reconcilable_batch_parents(self, conn: DatabaseConnection, table: str) -> list[ResultRow]:
+        """Find pending payload-less batch parents without unfinished same-bank children.
+
+        A pre-filter for the worker's startup recovery, which rechecks each
+        candidate under a row lock: returning a healthy parent costs one wasted
+        transaction, omitting a stranded one leaves it stranded forever.
+        """
+        ...
+
+    @abstractmethod
     async def prune_terminal_operations(
         self,
         conn: DatabaseConnection,
@@ -760,22 +1017,33 @@ class DataAccessOps(ABC):
         reserved_limits: dict[str, int],
         shared_limit: int,
         *,
+        bank_cursor: str = "",
         consolidation_bank_priority: dict[str, int] | None = None,
         document_settle_seconds: int = 0,
-    ) -> list[ResultRow]:
+    ) -> ClaimedOperations:
         """Claim pending tasks from the async_operations table.
 
-        PG implementation can use NOT EXISTS + FOR UPDATE SKIP LOCKED in one query.
-        Oracle implementation uses two-step claims (query busy banks first, then
-        claim excluding them) to avoid ORA-02014.
+        Implementations must apply :func:`bank_serialization_sql` to every query
+        that can return a ``graph_maintenance`` or ``consolidation`` row, so at
+        most one such row per bank is ever in flight, and
+        :func:`key_serialization_sql` to every query that can return a row
+        carrying a ``serialization_key`` — a single-document retain or a mental
+        model's refresh — so at most one run per key is ever in flight.
 
-        Implementations must apply :func:`graph_maintenance_bank_serialization_sql`
-        to every query that can return a ``graph_maintenance`` row, so at most one
-        such row per bank is ever in flight, and :func:`document_serialization_sql`
-        to every query that can return a ``retain`` row, so at most one retain per
-        document is ever in flight.
+        The shared pool must additionally be claimed with one row taken for the
+        bank after ``bank_cursor`` — deficit round robin with a quantum of one
+        slot, the rest of the pool still filled oldest-first. Without it,
+        claiming is a global FIFO and one bank mid-backfill holds every slot
+        until its queue drains, so a bank with a single queued write waits
+        behind the whole backlog (#3861). Both tiers belong in *one* statement:
+        the rotation is a bounded index seek, the backfill is the query that was
+        always there, and a separate seek would cost a round trip on every claim.
 
         Args:
+            bank_cursor: Bank the rotation served last; the claim takes one row for
+                the first bank sorting after it. The empty string starts a round
+                from the beginning, and is also what a caller with no rotation
+                state passes.
             consolidation_bank_priority: Per-bank priority for consolidation scheduling.
                 Maps bank name patterns to integer priorities (higher = claimed first).
                 Patterns support ``*`` as wildcard (converted to SQL ``%`` for LIKE).
@@ -783,9 +1051,9 @@ class DataAccessOps(ABC):
                 When set, consolidation tasks are claimed in priority tiers.
                 None preserves current behavior (pure created_at ordering).
 
-        Returns claimed rows with operation_id, operation_type, task_payload,
-        retry_count, bank_id and serialization_key. The caller is responsible for
-        building ClaimedTask objects.
+        Returns the claimed rows — operation_id, operation_type, task_payload,
+        retry_count, bank_id and serialization_key — together with the rotation's
+        next cursor. The caller is responsible for building ClaimedTask objects.
         """
         ...
 
@@ -808,8 +1076,11 @@ class DataAccessOps(ABC):
         ``SKIP LOCKED`` matters here for liveness, not just speed: a peer some
         other worker is already looking at must never stall this claim.
 
-        Returns rows with operation_id, task_payload and retry_count, ordered by
+        Returns rows with operation_id, task_payload, retry_count and ``ready``
+        (1 when the row is not waiting out a retry or deferral), ordered by
         ``(created_at, operation_id)`` — the order the fold planner requires.
+        Rows that are not ready are returned too, so the caller can stop the fold
+        at the first one instead of folding later turns past it.
         """
         ...
 
@@ -832,6 +1103,6 @@ class DataAccessOps(ABC):
 
     def _get_mu_table(self) -> str:
         """Get the fully-qualified memory_units table name."""
-        from ..schema import fq_table
+        from ..schema import fq_store_table
 
-        return fq_table("memory_units")
+        return fq_store_table("memory_units")

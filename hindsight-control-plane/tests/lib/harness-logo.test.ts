@@ -36,25 +36,40 @@ describe("documentHarness", () => {
 describe("resolveHarnessLogo", () => {
   // The exact set hindsight-coding-agents emits: one per HookSpec in
   // src/harness/hook-lifecycle.ts, plus the persistent-plugin harnesses whose id
-  // is their entrypoint's createPluginEntry(...) argument (opencode, kilo,
-  // cline-cli). The registry must cover these and nothing speculative.
+  // is their entrypoint's argument to the shared factory they use (opencode,
+  // opencode2, kilo, cline-cli, pi, omo, prime-agent, amp). The registry must cover these
+  // and nothing speculative.
   const EMITTED_HARNESSES = [
+    "amp",
     "antigravity-cli",
     "claude-code",
     "cline-cli",
     "codex",
+    "dcode",
     "copilot-cli",
     "cursor-cli",
     "devin-cli",
     "dsh",
+    "factory-droid",
     "grok-build",
     "kilo",
+    "kimi-code",
     "opencode",
+    "opencode2",
+    "pi",
+    "omo",
     "prime-agent",
+    "qwen-code",
+    "zcode",
+    "traecode",
+    "workbuddy",
+    "codebuddy",
   ];
   // Ids the integration used to emit. Kept so documents already retained under
   // them keep their logo; a new id never belongs here.
   const RETIRED_HARNESSES = ["gemini"];
+  // Written by other integrations: the Hermes plugin's live sessions.
+  const OTHER_INTEGRATIONS = ["hermes"];
 
   it("resolves every id the coding-agent integration emits", () => {
     for (const id of EMITTED_HARNESSES) {
@@ -64,7 +79,7 @@ describe("resolveHarnessLogo", () => {
 
   it("registers no harness that nothing writes", () => {
     expect(Object.keys(HARNESS_LOGO_REGISTRY).sort()).toEqual(
-      [...EMITTED_HARNESSES, ...RETIRED_HARNESSES].sort()
+      [...EMITTED_HARNESSES, ...RETIRED_HARNESSES, ...OTHER_INTEGRATIONS].sort()
     );
   });
 

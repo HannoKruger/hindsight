@@ -14,7 +14,8 @@ Hindsight already does provider-specific cache work for its first-class
 providers (``anthropic_llm`` sets ``cache_control`` breakpoints; ``gemini_llm``
 runs an explicit ``CachedContent`` manager). This module is the equivalent for
 the OpenAI-compatible family — ``OpenAICompatibleLLM`` and its ``fireworks``
-and ``nous`` subclasses — which sent no affinity hint at all.
+and ``nous`` subclasses, plus the Responses providers (``openai-responses``,
+``chatgpt``) — which sent no affinity hint at all.
 
 Default ``auto`` per member (``cache_affinity``). ``auto`` is an allowlist, not a
 best-effort probe: it emits a hint only for hosts documented to accept one and
@@ -33,14 +34,24 @@ from enum import StrEnum
 from typing import Any
 from urllib.parse import urlparse
 
+from ..config import get_config
+
 logger = logging.getLogger(__name__)
 
 # xAI's documented cache-pinning header, and OpenAI's cache-routing field.
 XAI_CONV_ID_HEADER = "x-grok-conv-id"
 OPENAI_PROMPT_CACHE_KEY_PARAM = "prompt_cache_key"
+# OpenCode Go's conversation-grouping header (#4071).
+OPENCODE_SESSION_HEADER = "x-opencode-session"
 
 # Hosts (exact or parent domain) whose backends implement the xAI header.
 _XAI_DOMAINS = ("x.ai", "grok.com")
+# Hosts (exact or parent domain) whose backends require the x-opencode-session
+# header. opencode-go serves /v1/responses, /v1/chat/completions, and
+# /v1/messages from the same host, so the requirement is host-level rather than
+# provider-name-level — see ``apply_opencode_session``. Operators add their own
+# gateway hosts with HINDSIGHT_API_LLM_OPENCODE_DOMAINS (#7434).
+_OPENCODE_DOMAINS = ("opencode.ai",)
 # Hosts (exact or parent domain) that accept OpenAI's prompt_cache_key field.
 # Deliberately excludes openai.azure.com: Azure OpenAI itself accepts the field
 # on GPT deployments, but the same *.openai.azure.com endpoint also fronts
@@ -106,7 +117,11 @@ def resolve_cache_affinity(mode: CacheAffinityMode, provider: str, base_url: str
     hostname = (urlparse(base_url).hostname or "") if base_url else ""
     if hostname and any(_host_matches(hostname, domain) for domain in _XAI_DOMAINS):
         return CacheAffinityMode.XAI_CONV_ID
-    if provider.lower() == "openai":
+    # The Responses providers count too: ``openai-responses`` and ``chatgpt`` (whose
+    # base URL is pinned to api.openai.com) both reach /v1/responses, which takes
+    # the same ``prompt_cache_key`` field. They were left out at first, so the
+    # setting did nothing on them (#7459).
+    if provider.lower() in ("openai", "openai-responses", "chatgpt"):
         if not hostname:
             return CacheAffinityMode.OPENAI_PROMPT_CACHE_KEY
         if any(_host_matches(hostname, domain) for domain in _OPENAI_DOMAINS):
@@ -157,6 +172,64 @@ def cache_affinity_id(messages: Any) -> str | None:
     return _first_message_fingerprint(messages)
 
 
+def is_opencode_host(base_url: str | None) -> bool:
+    """True when ``base_url`` targets an OpenCode Go host.
+
+    That is ``opencode.ai`` plus any host listed in ``HINDSIGHT_API_LLM_OPENCODE_DOMAINS``
+    (a self-hosted gateway fronting OpenCode on its own domain, #7434).
+    """
+    hostname = (urlparse(base_url).hostname or "") if base_url else ""
+    domains = (*_OPENCODE_DOMAINS, *get_config().llm_opencode_domains)
+    return any(_host_matches(hostname, domain) for domain in domains)
+
+
+def apply_opencode_session(request: dict[str, Any], *, base_url: str | None) -> None:
+    """Add OpenCode Go's conversation-grouping header to ``request`` in place.
+
+    OpenCode Go asks third-party clients to send ``x-opencode-session`` so
+    requests of one conversation are grouped, and has warned that requests
+    omitting it will be rejected (#4071). That makes it a protocol requirement
+    rather than a cache optimization, so it is applied whenever the request
+    targets an OpenCode host (:func:`is_opencode_host`) — regardless of the configured
+    ``cache_affinity`` mode and regardless of the configured ``provider`` name.
+    An operator setting ``cache_affinity=none`` to opt out of cache pinning must
+    not lose a header the backend requires, and an operator using the
+    ``openai-responses`` provider with a custom ``base_url`` pointing at
+    ``opencode.ai`` (the documented setup for ``muse-spark-1.3-contributor`` and
+    friends) must get the header too.
+
+    Detection is host-based, mirroring how ``resolve_cache_affinity`` handles
+    the xAI / native-OpenAI hosts (the same pattern already documented in this
+    file). It previously keyed on ``provider == "opencode-go"``, which missed
+    every deployment that reaches the same backend under another provider name:
+    ``openai-responses`` for /v1/responses and ``anthropic`` for /v1/messages.
+    Keying on the name is also wrong in the other direction — it cannot tell
+    opencode-go apart from a same-named proxy that does not want the header.
+    The ``opencode-go`` provider sets this base URL itself (see
+    ``OpenAICompatibleLLM.__init__``), so it stays covered.
+
+    The value is the operation-scoped id from :func:`cache_affinity_id`, so every
+    LLM call of one retain/reflect/consolidation run shares it — including the
+    provider's own retries, since this is applied to ``call_params`` once before
+    the retry loop — while separate runs get different ids.
+
+    User-wins, matching :func:`apply_cache_affinity`: a value the caller already
+    placed in ``extra_headers`` is kept. Never raises; when no id can be derived
+    the request goes out unchanged.
+    """
+    if not is_opencode_host(base_url):
+        return
+    # The Responses API carries the conversation under ``input``, not
+    # ``messages``. Reading only ``messages`` left an untraced Responses call —
+    # the startup verification probe — with no id, so opencode-go rejected it
+    # with HTTP 400 MissingSessionID.
+    session_id = cache_affinity_id(request.get("messages") or request.get("input"))
+    if session_id is None:
+        return
+    extra_headers = request.setdefault("extra_headers", {})
+    extra_headers.setdefault(OPENCODE_SESSION_HEADER, session_id)
+
+
 def apply_cache_affinity(request: dict[str, Any], mode: CacheAffinityMode) -> None:
     """Add this request's cache-affinity hint to ``request`` in place.
 
@@ -172,7 +245,9 @@ def apply_cache_affinity(request: dict[str, Any], mode: CacheAffinityMode) -> No
     Never raises: when no id can be derived the request is left byte-identical
     to a pre-affinity one.
     """
-    affinity_id = cache_affinity_id(request.get("messages"))
+    # chat/completions carries the conversation under ``messages``, the Responses
+    # API under ``input`` (same fallback as :func:`apply_opencode_session`).
+    affinity_id = cache_affinity_id(request.get("messages") or request.get("input"))
     if affinity_id is None:
         return
 
@@ -181,7 +256,7 @@ def apply_cache_affinity(request: dict[str, Any], mode: CacheAffinityMode) -> No
         extra_headers.setdefault(XAI_CONV_ID_HEADER, affinity_id)
     elif mode is CacheAffinityMode.OPENAI_PROMPT_CACHE_KEY:
         # prompt_cache_key is a first-class named parameter on
-        # chat.completions.create() in the resolved openai SDK, so it goes at the
+        # chat.completions.create() and responses.create() in the resolved openai SDK, so it goes at the
         # top level rather than through extra_body. An operator value in
         # extra_body would still reach the same wire field, so honour it and
         # send nothing rather than sending both.

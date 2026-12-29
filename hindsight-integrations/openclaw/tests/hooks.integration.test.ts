@@ -185,10 +185,12 @@ beforeAll(async () => {
   // Load the plugin — registers hooks and starts background init.
   pluginFn(handle.api);
 
-  // service.start() awaits initPromise and health-checks the external API.
+  // service.start() returns before init finishes (OpenClaw stops a service whose
+  // start runs past ~5s); hooks wait on it the same way this does.
   await handle.startServices();
+  await (globalThis as any).__hindsightClient.waitForReady();
 
-  // After startServices the client must be ready.
+  // After init the client must be ready.
   if (!getClient())
     throw new Error("[Hooks Integration] Client not initialized after service start");
 
@@ -389,18 +391,14 @@ describe("before_prompt_build hook", () => {
     expect(result.prependContext).toContain("<hindsight_memories>");
   });
 
-  it("uses identity cached in before_dispatch when later hooks lack sender metadata", async () => {
+  it("uses identity cached in message_received when later hooks lack sender metadata", async () => {
     if (!apiReachable) return;
     recallSpy.mockResolvedValue(EMPTY_RECALL);
 
     await triggerHook(
-      "before_dispatch",
-      {
-        sessionKey: "agent:main:telegram:direct:U020",
-        channel: "telegram",
-        senderId: "U020",
-      },
-      { sessionKey: "agent:main:telegram:direct:U020" }
+      "message_received",
+      { sessionKey: "agent:main:telegram:direct:U020", senderId: "U020" },
+      { sessionKey: "agent:main:telegram:direct:U020", channelId: "telegram" }
     );
 
     await triggerHook(
@@ -412,18 +410,14 @@ describe("before_prompt_build hook", () => {
     expect(recallSpy).toHaveBeenCalledOnce();
   });
 
-  it("skips recall when before_dispatch detects a provider mismatch for the session", async () => {
+  it("skips recall when message_received detects a provider mismatch for the session", async () => {
     if (!apiReachable) return;
     recallSpy.mockResolvedValue(EMPTY_RECALL);
 
     await triggerHook(
-      "before_dispatch",
-      {
-        sessionKey: "agent:main:telegram:direct:U021",
-        channel: "discord",
-        senderId: "U021",
-      },
-      { sessionKey: "agent:main:telegram:direct:U021" }
+      "message_received",
+      { sessionKey: "agent:main:telegram:direct:U021", senderId: "U021" },
+      { sessionKey: "agent:main:telegram:direct:U021", channelId: "discord" }
     );
 
     const result = await triggerHook(
@@ -551,22 +545,20 @@ describe("agent_end hook", () => {
     expect(options?.metadata?.channel_type).toBe("telegram");
     expect(options?.metadata?.channel_id).toBe("chat-999");
     expect(options?.metadata?.sender_id).toBe("U015");
-    expect(options?.metadata?.retained_at).toBeDefined();
-    expect(options?.metadata?.message_count).toBe("1");
+    // An append re-stamps every earlier memory of the session document, so per-call values stay out (#6241).
+    expect(options?.updateMode).toBe("append");
+    expect(options?.metadata).not.toHaveProperty("retained_at");
+    expect(options?.metadata).not.toHaveProperty("message_count");
   });
 
-  it("uses identity cached in before_dispatch for retain metadata when agent_end ctx is sparse", async () => {
+  it("uses identity cached in message_received for retain metadata when agent_end ctx is sparse", async () => {
     if (!apiReachable) return;
     retainSpy.mockResolvedValue(OK_RETAIN);
 
     await triggerHook(
-      "before_dispatch",
-      {
-        sessionKey: "agent:main:telegram:direct:U015B",
-        channel: "telegram",
-        senderId: "U015B",
-      },
-      { sessionKey: "agent:main:telegram:direct:U015B" }
+      "message_received",
+      { sessionKey: "agent:main:telegram:direct:U015B", senderId: "U015B" },
+      { sessionKey: "agent:main:telegram:direct:U015B", channelId: "telegram" }
     );
 
     await triggerHook(
@@ -708,7 +700,7 @@ describe("agent_end hook", () => {
       { role: "assistant", content: [{ type: "text", text: "That's a fascinating career!" }] },
     ]);
     expect(content).not.toContain("My name is Carol.");
-    expect(options?.metadata?.message_count).toBe("2");
+    expect(options?.metadata).not.toHaveProperty("message_count"); // an append (#6241)
   });
 });
 

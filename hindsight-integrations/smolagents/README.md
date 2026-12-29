@@ -18,7 +18,7 @@ pip install hindsight-smolagents
 
 ## Quick Start
 
-> ✨ **Recommended: [Hindsight Cloud](https://ui.hindsight.vectorize.io/signup)** — free tier, no self-hosting required. Sign up and grab an API key in under a minute.
+> ✨ **Recommended: [Hindsight Cloud](https://ui.hindsight.ai)** — free tier, no self-hosting required. Sign up and grab an API key in under a minute.
 
 ```python
 from smolagents import CodeAgent, HfApiModel
@@ -26,7 +26,7 @@ from hindsight_smolagents import create_hindsight_tools
 
 tools = create_hindsight_tools(
     bank_id="user-123",
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
     api_key="hsk_...",  # or set HINDSIGHT_API_KEY env var
 )
 
@@ -52,11 +52,11 @@ If you're running Hindsight locally with `./scripts/dev/start-api.sh`, point at 
 ```python
 tools = create_hindsight_tools(
     bank_id="user-123",
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
 )
 ```
 
-See the [Hindsight installation guide](https://hindsight.vectorize.io/developer/installation) for self-hosting setup.
+See the [Hindsight installation guide](https://hindsight.ai/oss/developer/installation) for self-hosting setup.
 
 ## With Memory Instructions
 
@@ -67,12 +67,12 @@ from hindsight_smolagents import create_hindsight_tools, memory_instructions
 
 tools = create_hindsight_tools(
     bank_id="user-123",
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
 )
 
 memories = memory_instructions(
     bank_id="user-123",
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
 )
 
 agent = CodeAgent(
@@ -93,11 +93,11 @@ agent = CodeAgent(
     tools=[
         HindsightRetainTool(
             bank_id="user-123",
-            hindsight_api_url="https://api.hindsight.vectorize.io",
+            hindsight_api_url="https://api.hindsight.ai",
         ),
         HindsightRecallTool(
             bank_id="user-123",
-            hindsight_api_url="https://api.hindsight.vectorize.io",
+            hindsight_api_url="https://api.hindsight.ai",
         ),
     ],
     model=HfApiModel(),
@@ -111,7 +111,7 @@ Include only the tools you need via the factory:
 ```python
 tools = create_hindsight_tools(
     bank_id="user-123",
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
     enable_retain=True,
     enable_recall=True,
     enable_reflect=False,  # Omit reflect
@@ -126,7 +126,7 @@ Instead of passing connection details to every tool, configure once:
 from hindsight_smolagents import configure, create_hindsight_tools
 
 configure(
-    hindsight_api_url="https://api.hindsight.vectorize.io",  # Hindsight Cloud (default)
+    hindsight_api_url="https://api.hindsight.ai",  # Hindsight Cloud (default)
     api_key="your-api-key",       # Or set HINDSIGHT_API_KEY env var
     budget="mid",                  # Recall budget: low/mid/high
     max_tokens=4096,               # Max tokens for recall results
@@ -149,11 +149,11 @@ tools = create_hindsight_tools(bank_id="user-123")
 | `client` | `None` | Pre-configured Hindsight client |
 | `hindsight_api_url` | `None` | API URL (used if no client provided) |
 | `api_key` | `None` | API key (used if no client provided) |
-| `budget` | `"mid"` | Recall/reflect budget level (low/mid/high) |
-| `max_tokens` | `4096` | Maximum tokens for recall results |
+| `budget` | `None` | Uses configured budget, or `"mid"` when unconfigured; an explicit value overrides configuration |
+| `max_tokens` | `None` | Uses configured token limit, or `4096` when unconfigured; an explicit value overrides configuration |
 | `tags` | `None` | Tags applied when storing memories |
 | `recall_tags` | `None` | Tags to filter when searching |
-| `recall_tags_match` | `"any"` | Tag matching mode |
+| `recall_tags_match` | `None` | Uses configured matching mode, or `"any"` when unconfigured; an explicit value overrides configuration |
 | `enable_retain` | `True` | Include the retain (store) tool |
 | `enable_recall` | `True` | Include the recall (search) tool |
 | `enable_reflect` | `True` | Include the reflect (synthesize) tool |
@@ -178,7 +178,7 @@ tools = create_hindsight_tools(bank_id="user-123")
 
 | Parameter | Default | Description |
 |---|---|---|
-| `hindsight_api_url` | Hindsight Cloud (`https://api.hindsight.vectorize.io`) | Hindsight API URL |
+| `hindsight_api_url` | Hindsight Cloud (`https://api.hindsight.ai`) | Hindsight API URL |
 | `api_key` | `HINDSIGHT_API_KEY` env | API key for authentication |
 | `budget` | `"mid"` | Default recall budget level |
 | `max_tokens` | `4096` | Default max tokens for recall |

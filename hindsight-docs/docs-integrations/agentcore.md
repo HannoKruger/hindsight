@@ -10,6 +10,8 @@ Persistent memory for [Amazon Bedrock AgentCore Runtime](https://docs.aws.amazon
 
 AgentCore Runtime sessions are explicitly ephemeral — they terminate on inactivity and reprovision fresh environments. `hindsight-agentcore` adds durable cross-session memory so agents remember users, decisions, and learned patterns across any number of Runtime sessions.
 
+[View Changelog →](/changelog/integrations/agentcore)
+
 ## How It Works
 
 ```
@@ -41,7 +43,7 @@ pip install hindsight-agentcore
 ## Quick Start
 
 :::tip Recommended: Hindsight Cloud
-[Sign up free](https://ui.hindsight.vectorize.io/signup) and grab an API key — no self-hosting required.
+[Sign up free](https://ui.hindsight.ai) and grab an API key — no self-hosting required.
 :::
 
 ```python
@@ -49,7 +51,7 @@ import os
 from hindsight_agentcore import HindsightRuntimeAdapter, TurnContext, configure
 
 configure(
-    hindsight_api_url="https://api.hindsight.vectorize.io",
+    hindsight_api_url="https://api.hindsight.ai",
     api_key=os.environ["HINDSIGHT_API_KEY"],
 )
 

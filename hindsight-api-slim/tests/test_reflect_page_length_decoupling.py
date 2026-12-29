@@ -13,14 +13,16 @@ truncates the visible answer mid-word. These tests pin the decoupled contract:
   text.
 """
 
+from hindsight_api.engine.response_models import LLMCallResult
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from hindsight_api.config import HindsightConfig, clear_config_cache
+from hindsight_api.engine.llm_interface import LLMToolChoice
 from hindsight_api.engine.reflect.agent import run_reflect_agent
-from hindsight_api.engine.reflect.prompts import build_final_prompt
+from hindsight_api.engine.reflect.prompts import build_done_request_prompt, build_final_prompt, build_reduce_prompt
 
 BANK = {"name": "TestBank", "mission": "Testing"}
 
@@ -31,7 +33,9 @@ BANK = {"name": "TestBank", "mission": "Testing"}
 def test_build_final_prompt_includes_length_directive():
     prompt = build_final_prompt("q", [], BANK, max_tokens=3072)
     assert "## Length" in prompt
-    assert "approximately 3072 tokens" in prompt
+    # A reflect answer's max_tokens is the API's maximum, not a length to aim for (#7307).
+    assert "under 3072 tokens" in prompt
+    assert "approximately" not in prompt
     # The whole point: steer toward a clean stop, never a hard mid-word cut.
     assert "NEVER stop" in prompt
 
@@ -39,6 +43,17 @@ def test_build_final_prompt_includes_length_directive():
 def test_build_final_prompt_omits_length_directive_when_unset():
     prompt = build_final_prompt("q", [], BANK)
     assert "## Length" not in prompt
+
+
+def test_a_page_aims_for_its_budget_and_an_answer_stays_under_it():
+    """A page's max_tokens is its length budget; a reflect answer's is a ceiling (#7307)."""
+    answer = build_done_request_prompt("What Rust version is pinned?", 4096)
+    page = build_done_request_prompt("Rust toolchain", 4096, as_document=True)
+    assert "under 4096 tokens" in answer and "approximately" not in answer
+    assert "approximately 4096 tokens" in page
+    # The fallback answer prompts follow the same rule.
+    assert "approximately 4096 tokens" in build_final_prompt("q", [], BANK, max_tokens=4096, as_document=True)
+    assert "approximately 4096 tokens" in build_reduce_prompt("q", ["- a"], BANK, max_tokens=4096, as_document=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -65,12 +80,17 @@ def _mock_llm(final_answer: str = "Synthesized final answer."):
     llm = MagicMock()
     llm.provider = "gemini"
     llm.model = "gemini-2.5-flash"
-    llm.call = AsyncMock(return_value=(final_answer, TokenUsage(input_tokens=40, output_tokens=12, total_tokens=52)))
+    llm.call = AsyncMock(
+        return_value=LLMCallResult(
+            content=final_answer, usage=TokenUsage(input_tokens=40, output_tokens=12, total_tokens=52)
+        )
+    )
     return llm
 
 
 def _mock_functions():
     return {
+        "read_mental_models_fn": AsyncMock(return_value={"mental_models": []}),
         "search_mental_models_fn": AsyncMock(
             return_value={"mental_models": [{"id": "mm-1", "name": "Prefs", "content": "Fresh.", "is_stale": False}]}
         ),
@@ -115,7 +135,7 @@ async def test_forced_synthesis_uncapped_by_default(monkeypatch):
         assert result.text == "Synthesized final answer."
         # Uncapped transport; page length reached the model via the prompt.
         assert llm.call.await_args.kwargs["max_completion_tokens"] is None
-        assert "approximately 64 tokens" in llm.call.await_args.kwargs["messages"][1]["content"]
+        assert "under 64 tokens" in llm.call.await_args.kwargs["messages"][1]["content"]
     finally:
         clear_config_cache()
 
@@ -144,6 +164,45 @@ async def test_forced_synthesis_uses_config_cap_when_set(monkeypatch):
         clear_config_cache()
 
 
+@pytest.mark.asyncio
+async def test_tool_call_loop_uses_config_cap(monkeypatch):
+    """Every turn, closing ``done`` and loop turns alike, gets the configured cap.
+
+    Left unset the closing call fell through to the provider's own default, which on
+    Anthropic is a fixed number (the Messages API requires ``max_tokens``) — truncating a
+    long ``done`` payload before the answer field was written (#4437). Clamping loop turns
+    to 1024 under a configured cap starved reasoning models, whose thinking spends the
+    budget before the reply starts (#6560).
+    """
+    monkeypatch.setenv("HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS", "12345")
+    clear_config_cache()
+    try:
+        llm = _mock_llm()
+        _stop_after_evidence(llm)
+        await run_reflect_agent(
+            llm_config=llm,
+            bank_id="b",
+            query="q",
+            bank_profile=BANK,
+            has_mental_models=True,
+            budget="low",
+            max_tokens=64,
+            **_mock_functions(),
+        )
+        calls = llm.call_with_tools.await_args_list
+        closing = [c for c in calls if c.kwargs["tool_choice"] == LLMToolChoice.named("done")]
+        assert closing and all(c.kwargs["max_completion_tokens"] == 12345 for c in closing)
+        assert all(c.kwargs["max_completion_tokens"] == 12345 for c in calls)
+        # A loop turn cannot pick done (the closing step writes the answer); it is still declared,
+        # so every turn's prompt prefix is the same.
+        for c in calls:
+            if c not in closing:
+                assert "done" not in {t["function"]["name"] for t in c.kwargs["tools"]}
+            assert "done" in {t["function"]["name"] for t in c.kwargs["declared_tools"]}
+    finally:
+        clear_config_cache()
+
+
 # --------------------------------------------------------------------------- #
 # Gemini surfaces MAX_TOKENS truncation instead of a silent success
 # --------------------------------------------------------------------------- #
@@ -166,7 +225,9 @@ async def test_gemini_warns_on_max_tokens_truncation(caplog):
     llm._provider_impl._client.aio.models.generate_content = AsyncMock(return_value=response)
 
     with caplog.at_level(logging.WARNING):
-        out = await llm._provider_impl.call([{"role": "user", "content": "write a page"}], max_completion_tokens=500)
+        out = (
+            await llm._provider_impl.call([{"role": "user", "content": "write a page"}], max_completion_tokens=500)
+        ).content
 
     assert out == "A page that was cut off mid-wor"
     assert any("truncated at max_output_tokens" in r.message for r in caplog.records)

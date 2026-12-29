@@ -14,23 +14,42 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Callable, Self
 
-from .response_models import LLMToolCallResult
+from .response_models import BatchRequest, BatchResult, BatchStatus, BatchSubmission, LLMCallResult
 
 logger = logging.getLogger(__name__)
 
 
+def merge_extra_body(params: dict[str, Any], extra_body: dict[str, Any]) -> dict[str, Any]:
+    """Return ``extra_body`` with each key that is a dict on both sides deep-merged into ``params``' value.
+
+    Operator extra-body params override the request, but only key by key: a configured
+    ``{"output_config": {"effort": "low"}}`` must add ``effort`` next to the
+    ``output_config.format`` schema Hindsight set, not replace the whole object and drop the
+    schema (#6640). On a conflicting leaf the operator's value still wins. The result can be
+    sent as the SDK's ``extra_body`` (which replaces top-level keys) or ``update``-ed into a raw body.
+    """
+    merged: dict[str, Any] = {}
+    for key, value in extra_body.items():
+        base = params.get(key)
+        if isinstance(base, dict) and isinstance(value, dict):
+            merged[key] = {**base, **merge_extra_body(base, value)}
+        else:
+            merged[key] = value
+    return merged
+
+
 class LLMToolChoiceMode(StrEnum):
-    """Canonical tool-selection modes shared by every LLM provider."""
+    """What a tool-calling turn may call: one function of the model's choosing (``auto`` and
+    ``required`` both mean exactly one, see ``LLMProvider.call_with_tools``), or a named one."""
 
     AUTO = "auto"
-    NONE = "none"
     REQUIRED = "required"
     NAMED = "named"
 
 
 @dataclass(frozen=True, slots=True)
 class LLMToolChoice:
-    """Typed internal tool selection serialized only at provider boundaries."""
+    """A turn's tool selection; it shapes the turn's response schema and is never sent to a provider."""
 
     mode: LLMToolChoiceMode
     function_name: str | None = None
@@ -53,8 +72,24 @@ class LLMToolChoice:
         return self.function_name
 
 
+@dataclass(frozen=True, slots=True)
+class PromptCachePrefix:
+    """The reusable prompt prefix a caller wants cached, passed to ``LLMProvider.call``.
+
+    The caller says WHAT is cacheable; the provider that serves the call builds
+    its own handle from it. In a multi-LLM chain that is whichever member runs,
+    so a fallback member caches against its own account instead of being handed
+    the primary's handle, or none at all (#5123). Callers used to resolve the
+    handle themselves via ``llm_config._provider_impl``, which in a chain is the
+    primary only.
+    """
+
+    system_instruction: str
+    # Part of the cache key only; ``None`` keeps one cache across schema variants.
+    response_schema: Any | None = None
+
+
 LLM_TOOL_CHOICE_AUTO = LLMToolChoice(mode=LLMToolChoiceMode.AUTO)
-LLM_TOOL_CHOICE_NONE = LLMToolChoice(mode=LLMToolChoiceMode.NONE)
 LLM_TOOL_CHOICE_REQUIRED = LLMToolChoice(mode=LLMToolChoiceMode.REQUIRED)
 
 
@@ -73,6 +108,7 @@ class LLMInterface(ABC):
         base_url: str,
         model: str,
         reasoning_effort: str | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ):
         """
@@ -86,6 +122,10 @@ class LLMInterface(ABC):
             reasoning_effort: Reasoning effort level, or None when the operator
                 configured none — in which case no provider sends the parameter and
                 every model runs at its own default effort.
+            timeout: Per-request timeout in seconds, already resolved by the caller
+                from the per-operation/global config (``consolidation_llm_timeout``
+                falling back to ``llm_timeout``, etc.). ``None`` means unconfigured
+                and lets each provider apply its own default.
             **kwargs: Additional provider-specific parameters.
         """
         self.provider = provider.lower()
@@ -99,6 +139,11 @@ class LLMInterface(ABC):
         # issue #3449) and presumptuous (an unconfigured one was still transmitted).
         # An empty string is an unset environment variable, not a level.
         self.reasoning_effort: str | None = reasoning_effort or None
+        # Every provider gets the resolved per-request timeout, even the ones that
+        # do not use it: a provider that silently drops it (issue #3898 — Codex
+        # never had the attribute at all, so a runaway response was read until the
+        # backend gave up) is indistinguishable from one that honours it.
+        self.timeout: float | None = timeout
 
     def _warn_reasoning_effort_unsupported(self) -> None:
         """Report, once at startup, that this provider cannot honour a configured effort.
@@ -138,10 +183,9 @@ class LLMInterface(ABC):
         max_backoff: float = 60.0,
         skip_validation: bool = False,
         strict_schema: bool = False,
-        return_usage: bool = False,
         cached_prefix: str | None = None,
         attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> Any:
+    ) -> LLMCallResult:
         """
         Make an LLM API call with retry logic.
 
@@ -158,7 +202,6 @@ class LLMInterface(ABC):
             strict_schema: Grammar-enforce structured output via json_schema strict
                 (OpenAI-compatible, LiteLLM) instead of the soft json_object path. Gemini
                 enforces its response_schema natively; providers without a strict mode ignore it.
-            return_usage: If True, return tuple (result, TokenUsage) instead of just result.
             cached_prefix: Opaque handle from ``get_or_create_cached_prefix`` for the
                 cacheable system prefix, or None. Providers without explicit prompt
                 caching ignore it (and the wrapper only forwards it when set).
@@ -169,49 +212,10 @@ class LLMInterface(ABC):
                 occupies a permit.
 
         Returns:
-            If return_usage=False: Parsed response if response_format is provided, otherwise text content.
-            If return_usage=True: Tuple of (result, TokenUsage) with token counts.
 
         Raises:
             OutputTooLongError: If output exceeds token limits.
             Exception: Re-raises API errors after retries exhausted.
-        """
-        pass
-
-    @abstractmethod
-    async def call_with_tools(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        max_completion_tokens: int | None = None,
-        temperature: float | None = None,
-        scope: str = "tools",
-        max_retries: int = 5,
-        initial_backoff: float = 1.0,
-        max_backoff: float = 30.0,
-        tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_AUTO,
-        cached_prefix: str | None = None,
-        cached_prefix_message_count: int = 0,
-        attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> LLMToolCallResult:
-        """
-        Make an LLM API call with tool/function calling support.
-
-        Args:
-            messages: List of message dicts. Can include tool results with role='tool'.
-            tools: List of tool definitions in OpenAI format.
-            max_completion_tokens: Maximum tokens in response.
-            temperature: Sampling temperature (0.0-2.0).
-            scope: Scope identifier for tracking.
-            max_retries: Maximum retry attempts.
-            initial_backoff: Initial backoff time in seconds.
-            max_backoff: Maximum backoff time in seconds.
-            tool_choice: Canonical tool-selection policy.
-            attempt_context: Factory for an async context manager holding the shared
-                concurrency permits — see ``call``.
-
-        Returns:
-            LLMToolCallResult with content and/or tool_calls.
         """
         pass
 
@@ -256,14 +260,54 @@ class LLMInterface(ABC):
         """Whether retries can acquire concurrency permits per upstream attempt."""
         return False
 
+    def supports_request_overrides(self) -> bool:
+        """Whether a call can be sent with the credentials an LLM request extension chose.
+
+        A provider that returns True must apply ``current_llm_request_overrides()``
+        (from ``hindsight_api.extensions.llm_request``) to every request it sends: the
+        ``api_key`` in place of its own, and the ``headers`` added. One that cannot —
+        OAuth/CLI-session providers, a router whose keys live per deployment — keeps
+        False, and an overridden call to it is refused instead of going out on the
+        server's credentials.
+        """
+        return False
+
+    def supports_vision(self) -> bool | None:
+        """Whether this provider can accept image parts in a user message.
+
+        Three-valued on purpose. ``True``/``False`` mean the provider knows;
+        ``None`` — the default — means it cannot tell, which is the honest answer
+        for a gateway (LiteLLM, Ollama, LM Studio, an OpenAI-compatible proxy)
+        that will happily forward whatever model name it is given.
+
+        Retain treats ``None`` as "refuse": an item carrying images is rejected
+        rather than sent to a model that would ignore them, because silently
+        dropping an image is exactly the lossy behaviour inline images exist to
+        remove. Operators running a vision model behind a gateway say so with
+        ``HINDSIGHT_API_LLM_VISION=true``, which overrides this.
+        """
+        return None
+
     # ── Prompt prefix caching (optional, per-provider) ─────────────────────────
+
+    def caches_marked_prefix(self) -> bool:
+        """Whether this provider caches the prompt up to a ``cache_control`` marker on a
+        content part, and keeps that cache only while the response schema stays the same.
+
+        Claude does both (Anthropic API, and Bedrock or Vertex through LiteLLM). For such a
+        provider a tool conversation holds every turn to one reply shape and marks the end of
+        what the next turn will resend (see ``LLMProvider.call_with_tools``): a reflect's
+        turns then read the conversation so far back from the cache instead of resending it at
+        the full input rate.
+        """
+        return False
 
     def supports_prompt_caching(self) -> bool:
         """Whether this provider can cache a reusable prompt prefix.
 
         Default False. Providers that return True must implement
         ``get_or_create_cached_prefix`` and honour the ``cached_prefix`` argument
-        of ``call`` / ``call_with_tools``.
+        of ``call``.
         """
         return False
 
@@ -272,12 +316,11 @@ class LLMInterface(ABC):
         *,
         system_instruction: str,
         response_schema: Any | None = None,
-        tools: list[dict[str, Any]] | None = None,
     ) -> str | None:
         """Cache a reusable prompt prefix and return an opaque handle, or None.
 
         The engine has already decided WHAT is cacheable: it puts the stable,
-        bank-agnostic instructions in ``system_instruction`` (plus ``tools``) and
+        bank-agnostic instructions in ``system_instruction`` and
         keeps all per-request / per-bank data (documents, facts, the bank mission)
         in the user message. A provider only chooses HOW to cache that prefix:
 
@@ -296,94 +339,32 @@ class LLMInterface(ABC):
         """
         return None
 
-    # ── Step-by-step incremental prompt caching (optional) ─────────────────────
-    #
-    # For agentic loops (reflect) the dominant cost is the conversation prefix
-    # re-sent every turn, not the static system prefix. Providers that can cache
-    # a *growing* prefix implement these: the caller rolls one cache per step
-    # (each covering the previous step's full input), passes its handle plus the
-    # message count it covers to ``call_with_tools`` so only the new turns are
-    # sent fresh, and tears the caches down when the loop ends. Default no-ops so
-    # non-supporting providers transparently run uncached.
+    async def submit_batch(self, requests: list[BatchRequest]) -> BatchSubmission:
+        """Submit requests to the provider's batch API.
 
-    def supports_incremental_prompt_cache(self) -> bool:
-        """Whether this provider can cache a growing multi-turn conversation prefix."""
-        return False
-
-    async def create_incremental_cache(
-        self,
-        *,
-        session_id: str,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-    ) -> str | None:
-        """Cache ``system + tools + messages`` and return an opaque handle, or None.
-
-        The handle is passed back to ``call_with_tools(cached_prefix=...,
-        cached_prefix_message_count=len(messages))``. Caches are grouped under
-        ``session_id`` for teardown via ``delete_cache_session``. Returns None
-        when caching is unavailable or the prefix is too small — caller falls
-        back to an uncached call.
-        """
-        return None
-
-    async def delete_cached_prefix(self, name: str) -> None:
-        """Best-effort delete of a single cache handle (a superseded step)."""
-        return None
-
-    async def delete_cache_session(self, session_id: str) -> None:
-        """Best-effort teardown of every cache created under ``session_id``."""
-        return None
-
-    async def submit_batch(
-        self,
-        requests: list[dict[str, Any]],
-        endpoint: str = "/v1/chat/completions",
-        completion_window: str = "24h",
-    ) -> dict[str, Any]:
-        """
-        Submit a batch of requests to the provider's batch API.
-
-        Args:
-            requests: List of request dicts in JSONL format (custom_id, method, url, body)
-            endpoint: API endpoint for the batch (e.g., "/v1/chat/completions")
-            completion_window: Completion window (e.g., "24h")
-
-        Returns:
-            Dict with batch metadata: {"batch_id": str, "status": str, ...}
+        Called only when ``supports_batch_api()`` is True. Each request's ``body`` is an
+        OpenAI chat-completions body; a provider with another wire format translates it.
 
         Raises:
-            NotImplementedError: If provider doesn't support batch API
+            NotImplementedError: If the provider has no batch API.
         """
         raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
 
-    async def get_batch_status(self, batch_id: str) -> dict[str, Any]:
-        """
-        Get the status of a batch job.
-
-        Args:
-            batch_id: Batch identifier returned from submit_batch
-
-        Returns:
-            Dict with status info: {"batch_id": str, "status": str, "completed_at": str, ...}
+    async def get_batch_status(self, batch_id: str) -> BatchStatus:
+        """Report where a submitted batch is (see ``BatchStatus.status`` for the values).
 
         Raises:
-            NotImplementedError: If provider doesn't support batch API
+            NotImplementedError: If the provider has no batch API.
         """
         raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
 
-    async def retrieve_batch_results(self, batch_id: str) -> list[dict[str, Any]]:
-        """
-        Retrieve completed batch results.
+    async def retrieve_batch_results(self, batch_id: str) -> list[BatchResult]:
+        """Download the results of a completed batch, one per request (matched by custom_id).
 
-        Args:
-            batch_id: Batch identifier returned from submit_batch
-
-        Returns:
-            List of result dicts (one per request, matched by custom_id)
+        A request that failed is returned with ``error`` set, not dropped.
 
         Raises:
-            NotImplementedError: If provider doesn't support batch API
+            NotImplementedError: If the provider has no batch API.
         """
         raise NotImplementedError(f"Batch API not supported for provider: {self.provider}")
 
@@ -417,6 +398,27 @@ class ProviderContentPolicyError(RuntimeError):
 
     A ``RuntimeError`` subclass so existing ``except RuntimeError`` handlers
     around LLM calls keep behaving as they did before the class existed.
+    """
+
+
+class ProviderAuthError(RuntimeError):
+    """Raised when the provider rejected the request's credentials (HTTP 401/403).
+
+    A rejection is a property of the configured credential, not of the moment or
+    the content: every replay sends the same key and earns the same rejection
+    (issue #5644). The providers already refuse to retry it; this type carries
+    that permanence through ``extract_facts_from_text`` to the worker, so the
+    retain fails once instead of replaying every chunk through the retry schedule.
+    """
+
+
+class ProviderUnavailableError(RuntimeError):
+    """Raised while building a provider whose sign-in is missing or revoked.
+
+    It means "this member cannot serve until someone logs in again", not "the
+    configuration is wrong": ``LLMProvider`` turns it into a member that fails
+    every call, so a failover chain moves on to its next member and the server
+    still starts (issue #6095). Any other construction error stays fatal.
     """
 
 

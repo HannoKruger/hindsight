@@ -1,13 +1,19 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, type ReactNode } from "react";
 import { useTranslations, useLocale } from "next-intl";
 import { toast } from "sonner";
-import { client, LLMRequestEntry } from "@/lib/api";
+import { client, DocumentTimeField } from "@/lib/api";
+import {
+  DateRangePreset,
+  resolveCustomRange,
+  resolveDateRangePreset,
+} from "@/lib/date-range-preset";
 import { useBank } from "@/lib/bank-context";
 import { useFeatures } from "@/lib/features-context";
 import { DataView } from "./data-view";
-import { TraceDialog } from "./llm-requests-view";
+import { TraceRuns } from "./llm-requests-view";
+import { DocumentHistory } from "./document-history";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -64,53 +70,36 @@ import {
   Check,
   RefreshCw,
   MoreVertical,
-  FileText,
-  Settings,
-  Layers,
   ChevronDown,
-  Network,
   Eye,
-  Activity,
   Download,
   Upload,
   Lock,
   RotateCcw,
   Search,
+  AlignLeft,
 } from "lucide-react";
 import { TagFilterInput } from "./tag-filter-input";
 import { FacetLegend, MetadataChip, TagChip } from "@/components/ui/facet-chip";
 import { Spinner } from "@/components/ui/spinner";
 import { HarnessLogo } from "@/components/ui/harness-logo";
+import { InlineAttachmentText, countMatches } from "@/components/ui/inline-attachment-text";
 import { documentHarness, resolveHarnessLogo } from "@/lib/harness-logo";
+import { pendingUploadsFromOperations, type PendingUpload } from "@/lib/pending-uploads";
+import { editedRetainItem } from "@/lib/edited-retain-item";
+import { tagChange } from "@/lib/tag-change";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 const ITEMS_PER_PAGE = 50;
 
-// Show in-flight/failed uploads that don't have a real document row yet. The
-// source of truth is the server's file_convert_retain operations, not any
-// client-side store — so the status survives reloads, tabs and devices.
-const PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PENDING_POLL_INTERVAL_MS = 4000;
 // Idle cadence for auto-refreshing the whole table (new/updated docs, counts,
 // "Updating" badges) so it stays live without a manual reload. Gentler than the
 // active poll above — a quiet table shouldn't hammer the API.
 const DOCUMENTS_AUTO_REFRESH_MS = 8000;
-// A file_convert_retain operation flips to "completed" a couple of seconds
-// before the document becomes visible in listDocuments. Keep showing the
-// pending row for recently-completed operations so it stays on screen until
-// the real document row takes over (dedup by document_id) — no flicker.
-const PENDING_BRIDGE_MS = 30000;
 const DOCUMENTS_REFRESH_EVENT = "hindsight:documents-refresh";
 // Debounce between a filter edit (search text, tags) and the list request.
 const FILTER_DEBOUNCE_MS = 250;
-
-type PendingUpload = {
-  operationId: string;
-  id: string;
-  filename: string | null;
-  status: "processing" | "failed";
-  error?: string | null;
-  createdAt: string;
-};
 
 function formatRelativeTime(dateStr: string): string {
   const now = Date.now();
@@ -278,7 +267,7 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
   );
 }
 
-function InfoCard({
+export function InfoCard({
   title,
   icon,
   children,
@@ -298,104 +287,28 @@ function InfoCard({
   );
 }
 
-interface RetainRun {
-  traceId: string;
-  entry: LLMRequestEntry;
-  calls: number;
-  tokens: number;
-  status: string;
-  start: string | null;
-}
-
 // Lists the retain traces that processed this document (one per retain/
 // re-retain run) and opens the trace dialog. Renders nothing when tracing was
 // off at retain time (no rows) — so it's invisible unless there's data.
 function DocumentRetainTraces({ bankId, documentId }: { bankId: string; documentId: string }) {
   const t = useTranslations("documentsView");
-  const [runs, setRuns] = useState<RetainRun[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [dialogEntry, setDialogEntry] = useState<LLMRequestEntry | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const data = await client.listLLMRequests(bankId, {
-          document_id: documentId,
-          group: true,
-          limit: 50,
-        });
-        if (cancelled) return;
-        const byTrace = new Map<string, LLMRequestEntry[]>();
-        for (const it of data.items || []) {
-          const key = it.trace_id || it.id;
-          if (!byTrace.has(key)) byTrace.set(key, []);
-          byTrace.get(key)!.push(it);
-        }
-        const list: RetainRun[] = [...byTrace.entries()].map(([traceId, rows]) => ({
-          traceId,
-          entry: rows[0],
-          calls: rows.length,
-          tokens: rows.reduce((s, r) => s + (r.total_tokens ?? 0), 0),
-          status: rows.some((r) => r.status === "error") ? "error" : "success",
-          start:
-            rows
-              .map((r) => r.started_at)
-              .filter(Boolean)
-              .sort()[0] ?? null,
-        }));
-        list.sort((a, b) => (b.start || "").localeCompare(a.start || ""));
-        setRuns(list);
-      } catch {
-        // Tracing may be disabled or the endpoint unavailable — stay hidden.
-      } finally {
-        if (!cancelled) setLoaded(true);
-      }
-    };
-    load();
-    return () => {
-      cancelled = true;
-    };
-  }, [bankId, documentId]);
-
-  if (!loaded || runs.length === 0) return null;
-
   return (
-    <InfoCard title={t("retainTracesTitle")} icon={<Activity className="w-3.5 h-3.5" />}>
-      <div className="space-y-1">
-        {runs.map((run) => (
-          <button
-            key={run.traceId}
-            type="button"
-            onClick={() => setDialogEntry(run.entry)}
-            className="w-full flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-sm text-left hover:bg-muted/50"
-          >
-            <span className="inline-flex items-center gap-2 min-w-0">
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${run.status === "error" ? "bg-red-500" : "bg-green-500"}`}
-              />
-              <span className="font-mono text-xs">{run.entry.operation || "retain"}</span>
-              <span className="text-muted-foreground text-xs truncate">
-                {run.start ? new Date(run.start).toLocaleString() : ""}
-              </span>
-            </span>
-            <span className="text-muted-foreground text-xs font-mono shrink-0">
-              {t("retainTracesSummary", { calls: run.calls, tokens: run.tokens.toLocaleString() })}
-            </span>
-          </button>
-        ))}
-      </div>
-      <TraceDialog
-        bankId={bankId}
-        entry={dialogEntry}
-        open={!!dialogEntry}
-        onOpenChange={(o) => !o && setDialogEntry(null)}
-      />
-    </InfoCard>
+    <TraceRuns
+      bankId={bankId}
+      filter={{ document_id: documentId }}
+      wrap={(list) => (
+        <InfoCard
+          title={t("retainTracesTitle")}
+          icon={<FEATURE_ICONS.retainTraces className="w-3.5 h-3.5" />}
+        >
+          {list}
+        </InfoCard>
+      )}
+    />
   );
 }
 
-function MetadataRow({ label, value }: { label: string; value: React.ReactNode }) {
+export function MetadataRow({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div>
       <SectionLabel>{label}</SectionLabel>
@@ -634,7 +547,7 @@ function InvalidatedFactsSection({ bankId, documentId }: { bankId: string; docum
   );
 }
 
-function ChunkRow({ chunk }: { chunk: any }) {
+function ChunkRow({ chunk, bankId }: { chunk: any; bankId: string }) {
   const [expanded, setExpanded] = useState(false);
   const [memoriesExpanded, setMemoriesExpanded] = useState(false);
   const [chunkFactType, setChunkFactType] = useState<ChunkFactType>("world");
@@ -691,9 +604,12 @@ function ChunkRow({ chunk }: { chunk: any }) {
           /* Split view: left text, right compact memories */
           <div className="grid grid-cols-2 divide-x divide-border" style={{ height: "350px" }}>
             <div className="overflow-y-auto">
-              <pre className="px-4 py-3 text-[11px] leading-5 text-foreground/80 whitespace-pre-wrap font-mono">
-                {text}
-              </pre>
+              <InlineAttachmentText
+                text={text}
+                bankId={bankId}
+                attachments={chunk.attachments}
+                className="px-4 py-3 text-[11px] leading-5 text-foreground/80 whitespace-pre-wrap font-mono"
+              />
             </div>
             <div className="flex flex-col overflow-hidden">
               <ChunkMemoriesHeader
@@ -716,7 +632,18 @@ function ChunkRow({ chunk }: { chunk: any }) {
   );
 }
 
-export function DocumentsView() {
+/**
+ * `tabs`: the Documents | Sessions row, shown under the header with its Actions menu.
+ * `openDocumentId`: a document to open in the detail dialog on arrival (`?document=`), so
+ * other pages (a session's "Open document") link to this dialog instead of a copy of it.
+ */
+export function DocumentsView({
+  tabs,
+  openDocumentId,
+}: {
+  tabs?: ReactNode;
+  openDocumentId?: string | null;
+}) {
   const t = useTranslations("documentsView");
   const tCommon = useTranslations("common");
   const tBank = useTranslations("bank");
@@ -742,13 +669,24 @@ export function DocumentsView() {
   // The UI exposes the two useful modes; both map to their *_strict variant so
   // that filtering by a tag never surfaces untagged documents.
   const [tagsMatch, setTagsMatch] = useState<"any" | "all">("any");
+  // The time window. `timeField` picks the axis the server filters AND orders
+  // on, so it only means anything once a range is chosen — see the note on the
+  // axis Select below.
+  const [dateRange, setDateRange] = useState<DateRangePreset>("all");
+  const [timeField, setTimeField] = useState<DocumentTimeField>("updated_at");
+  // Explicit bounds for dateRange === "custom", as `datetime-local` strings.
+  const [customFrom, setCustomFrom] = useState("");
+  const [customTo, setCustomTo] = useState("");
   const [total, setTotal] = useState(0);
+  // A capped search: `total` is a lower bound, shown as "N+".
+  const [totalIsEstimate, setTotalIsEstimate] = useState(false);
 
   // Document transfer (export/import) state
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportIncludeObservations, setExportIncludeObservations] = useState(false);
+  const [exportIncludePages, setExportIncludePages] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importOnConflict, setImportOnConflict] = useState<"skip" | "replace" | "new-id">("skip");
@@ -763,6 +701,7 @@ export function DocumentsView() {
   const [loadingDocument, setLoadingDocument] = useState(false);
   const [deletingDocumentId, setDeletingDocumentId] = useState<string | null>(null);
   const [deletingUploadOperationId, setDeletingUploadOperationId] = useState<string | null>(null);
+  const [retryingUploadOperationId, setRetryingUploadOperationId] = useState<string | null>(null);
 
   // Tag editing state
   const [editingTags, setEditingTags] = useState(false);
@@ -773,6 +712,8 @@ export function DocumentsView() {
   const [editingContent, setEditingContent] = useState(false);
   const [contentInput, setContentInput] = useState("");
   const [savingContent, setSavingContent] = useState(false);
+  // Find-in-text for the open document: local only, highlights matches in the content card.
+  const [contentSearch, setContentSearch] = useState("");
 
   // Chunks state
   const [chunks, setChunks] = useState<any[]>([]);
@@ -803,16 +744,29 @@ export function DocumentsView() {
       setLoading(true);
       try {
         const pageOffset = (page - 1) * ITEMS_PER_PAGE;
+        // Not named `window`: this file reaches for the global elsewhere
+        // (setInterval, addEventListener), and shadowing it here is a trap.
+        const timeWindow =
+          dateRange === "custom"
+            ? resolveCustomRange(customFrom, customTo).bounds
+            : resolveDateRangePreset(dateRange);
+        const hasWindow = Boolean(timeWindow.start_date || timeWindow.end_date);
         const data: any = await client.listDocuments({
           bank_id: currentBank,
           q: searchQuery,
           tags: selectedTags,
           tags_match: tagsMatch === "all" ? "all_strict" : "any_strict",
+          // Send the axis only with a window: on its own it would re-sort the
+          // list for no visible reason.
+          time_field: hasWindow ? timeField : undefined,
+          start_date: timeWindow.start_date,
+          end_date: timeWindow.end_date,
           limit: ITEMS_PER_PAGE,
           offset: pageOffset,
         });
         setDocuments(data.items || []);
         setTotal(data.total || 0);
+        setTotalIsEstimate(Boolean(data.total_is_estimate));
       } catch (error) {
         // Error toast is shown automatically by the API client interceptor
       } finally {
@@ -821,50 +775,29 @@ export function DocumentsView() {
         setLastRefreshedAt(Date.now());
       }
     },
-    [currentBank, searchQuery, selectedTags, tagsMatch]
+    [currentBank, searchQuery, selectedTags, tagsMatch, dateRange, timeField, customFrom, customTo]
   );
 
-  // Pull in-flight/failed file uploads straight from the server's
-  // file_convert_retain operations. Completed operations drop off here and
-  // reappear as real document rows once listDocuments returns them.
+  // Pull in-flight/failed file uploads straight from the server's operations.
+  // Completed ones drop off here and reappear as real document rows once
+  // listDocuments returns them.
   const loadPendingUploads = useCallback(async () => {
     if (!currentBank) {
       setPendingUploads([]);
       return;
     }
     try {
-      const data = await client.listOperations(currentBank, {
-        type: "file_convert_retain",
-        limit: 100,
-      });
-      const now = Date.now();
-      const cutoff = now - PENDING_MAX_AGE_MS;
-      const uploads: PendingUpload[] = (data.operations || [])
-        .filter((op) => {
-          const created = Date.parse(op.created_at);
-          if (!Number.isFinite(created) || created < cutoff) return false;
-          if (op.status === "pending" || op.status === "processing" || op.status === "failed") {
-            return true;
-          }
-          // Bridge the window between completion and the document appearing in
-          // the list. After PENDING_BRIDGE_MS we stop bridging so older
-          // completed uploads (whose row simply sits on another page) don't
-          // resurface as phantom "Processing" rows.
-          if (op.status === "completed") {
-            const settled = Date.parse(op.updated_at || op.created_at);
-            return Number.isFinite(settled) && now - settled < PENDING_BRIDGE_MS;
-          }
-          return false;
-        })
-        .map((op) => ({
-          operationId: op.id,
-          id: op.document_id || op.id,
-          filename: op.filename ?? null,
-          status: op.status === "failed" ? "failed" : "processing",
-          error: op.error_message,
-          createdAt: op.created_at,
-        }));
-      setPendingUploads(uploads);
+      const [conversions, retains] = await Promise.all([
+        client.listOperations(currentBank, { type: "file_convert_retain", limit: 100 }),
+        client.listOperations(currentBank, { type: "retain", limit: 100 }),
+      ]);
+      setPendingUploads(
+        pendingUploadsFromOperations(
+          conversions.operations || [],
+          retains.operations || [],
+          Date.now()
+        )
+      );
     } catch {
       // Keep whatever we had; the Operations tab remains the detailed source of truth.
     }
@@ -902,11 +835,23 @@ export function DocumentsView() {
   }, [inFlightDocIds, documents]);
   const hasUpdatingDocs = updatingDocIds.size > 0;
 
+  const customRange = resolveCustomRange(customFrom, customTo);
+  // Whether a window is actually being sent. "Custom range" with both fields
+  // blank — or half-typed — selects a preset but filters nothing yet, so it must
+  // not count as one.
+  const hasTimeWindow =
+    dateRange === "custom"
+      ? Boolean(customRange.bounds.start_date || customRange.bounds.end_date)
+      : dateRange !== "all";
+
   // Pending rows: in-flight/failed uploads that aren't yet in the real list.
   // A tag filter hides them entirely — their tags only exist on the document
   // row the conversion hasn't produced yet, so we can't honestly match them.
+  // A time window hides them for the same reason: the timestamps it filters on
+  // belong to that same unwritten row, so a pending upload left in the table
+  // would be claiming to fall inside a window nothing has placed it in.
   const pendingRows = useMemo<PendingUpload[]>(() => {
-    if (selectedTags.length > 0) return [];
+    if (selectedTags.length > 0 || hasTimeWindow) return [];
     const realIds = new Set(documents.map((doc) => doc.id));
     const q = searchQuery.trim().toLowerCase();
     return pendingUploads
@@ -918,13 +863,22 @@ export function DocumentsView() {
           (upload.filename?.toLowerCase().includes(q) ?? false)
         );
       });
-  }, [documents, pendingUploads, searchQuery, selectedTags]);
+  }, [documents, pendingUploads, searchQuery, selectedTags, hasTimeWindow]);
 
-  const hasActiveFilters = searchQuery.trim().length > 0 || selectedTags.length > 0;
+  const contentMatchCount = countMatches(selectedDocument?.original_text ?? "", contentSearch);
+
+  const hasActiveFilters =
+    searchQuery.trim().length > 0 || selectedTags.length > 0 || dateRange !== "all";
 
   const clearFilters = () => {
     setSearchQuery("");
     setSelectedTags([]);
+    // The axis goes back to the default too — left behind, it would keep
+    // re-sorting a list the user thinks they have unfiltered.
+    setDateRange("all");
+    setTimeField("updated_at");
+    setCustomFrom("");
+    setCustomTo("");
   };
 
   // Clicking a tag chip in the table toggles it in the filter.
@@ -941,7 +895,7 @@ export function DocumentsView() {
     () => pendingRows.some((upload) => upload.status === "processing"),
     [pendingRows]
   );
-  const displayTotal = total + pendingRows.length;
+  const displayTotal = `${(total + pendingRows.length).toLocaleString()}${totalIsEstimate ? "+" : ""}`;
 
   // The detail response nests the document's metadata under `retain_params`,
   // where the list response returns it flat as `document_metadata` — same map,
@@ -963,6 +917,8 @@ export function DocumentsView() {
 
     setLoadingDocument(true);
     setSelectedDocument({ id: documentId }); // Set placeholder to show loading
+    // Carry the list search into the dialog so a "Match in text" row opens with the match highlighted.
+    setContentSearch(searchQuery.trim());
     setEditingTags(false);
     setTagInput("");
     setEditingContent(false);
@@ -981,6 +937,12 @@ export function DocumentsView() {
       setLoadingDocument(false);
     }
   };
+
+  useEffect(() => {
+    if (openDocumentId && currentBank) viewDocumentText(openDocumentId);
+    // Only when the linked id (or bank) changes, not on every re-render's new function.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openDocumentId, currentBank]);
 
   const loadChunks = async (documentId: string) => {
     if (!currentBank) return;
@@ -1077,6 +1039,22 @@ export function DocumentsView() {
     }
   };
 
+  const retryFailedUpload = async (operationId: string) => {
+    if (!currentBank) return;
+
+    setRetryingUploadOperationId(operationId);
+    try {
+      // The stored file is kept on failure, so re-queuing the operation
+      // re-runs the upload from the saved input.
+      await client.retryOperation(currentBank, operationId);
+      await loadPendingUploads();
+    } catch {
+      // Error toast is shown automatically by the API client interceptor
+    } finally {
+      setRetryingUploadOperationId(null);
+    }
+  };
+
   const startEditTags = () => {
     setTagInput((selectedDocument?.tags ?? []).join(", "));
     setEditingTags(true);
@@ -1103,19 +1081,7 @@ export function DocumentsView() {
     const newContent = contentInput;
     if (!newContent.trim()) return;
 
-    const retainParams = selectedDocument.retain_params ?? {};
-    const item: Parameters<typeof client.retain>[0]["items"][number] = {
-      content: newContent,
-      document_id: selectedDocument.id,
-    };
-    if (retainParams.context) item.context = retainParams.context;
-    if (retainParams.event_date) item.timestamp = retainParams.event_date;
-    if (retainParams.metadata && Object.keys(retainParams.metadata).length > 0) {
-      item.metadata = retainParams.metadata;
-    }
-    if (selectedDocument.tags && selectedDocument.tags.length > 0) {
-      item.tags = selectedDocument.tags;
-    }
+    const item = editedRetainItem(newContent, selectedDocument);
 
     setSavingContent(true);
     try {
@@ -1147,11 +1113,19 @@ export function DocumentsView() {
 
     setSavingTags(true);
     try {
-      await client.updateDocument(selectedDocument.id, currentBank, newTags);
-      setSelectedDocument({ ...selectedDocument, tags: newTags });
+      const change = tagChange(selectedDocument.tags ?? [], newTags);
+      if (change.add_tags.length || change.remove_tags.length) {
+        await client.updateDocument(selectedDocument.id, currentBank, change);
+      }
+      // Read the result back: a tag added elsewhere meanwhile is kept, so it may differ from
+      // newTags. The save already succeeded, so a failed read-back falls back to newTags.
+      const doc: any = await client
+        .getDocument(selectedDocument.id, currentBank)
+        .catch(() => ({ ...selectedDocument, tags: newTags }));
+      setSelectedDocument(doc);
       // Update tags in the documents list too
       setDocuments((prev) =>
-        prev.map((d) => (d.id === selectedDocument.id ? { ...d, tags: newTags } : d))
+        prev.map((d) => (d.id === selectedDocument.id ? { ...d, tags: doc.tags } : d))
       );
       setEditingTags(false);
       setTagInput("");
@@ -1235,11 +1209,20 @@ export function DocumentsView() {
     URL.revokeObjectURL(url);
   };
 
-  const exportDocuments = async (documentIds?: string[], includeObservations = false) => {
+  const exportDocuments = async (
+    documentIds?: string[],
+    includeObservations = false,
+    includePages = false
+  ) => {
     if (!currentBank || exporting) return;
     setExporting(true);
     try {
-      const blob = await client.exportDocuments(currentBank, documentIds, includeObservations);
+      const blob = await client.exportDocuments(
+        currentBank,
+        documentIds,
+        includeObservations,
+        includePages
+      );
       const suffix = documentIds && documentIds.length === 1 ? `-${documentIds[0]}` : "-documents";
       triggerDownload(blob, `${currentBank}${suffix}.zip`);
       toast.success(t("exportSuccess"));
@@ -1341,8 +1324,9 @@ export function DocumentsView() {
           </DropdownMenu>
         )}
       </div>
+      {tabs}
 
-      {/* Export dialog: explains the action and offers the observations choice. */}
+      {/* Export dialog: offers opt-in inclusion of derived/bank-level knowledge. */}
       <Dialog open={exportDialogOpen} onOpenChange={setExportDialogOpen}>
         <DialogContent>
           <DialogHeader>
@@ -1362,6 +1346,17 @@ export function DocumentsView() {
               <p className="text-xs text-muted-foreground">{t("exportIncludeObservationsHint")}</p>
             </div>
           </div>
+          <div className="flex items-start gap-2 py-2">
+            <Checkbox
+              id="export-include-pages"
+              checked={exportIncludePages}
+              onCheckedChange={(v) => setExportIncludePages(v === true)}
+            />
+            <div className="grid gap-1 leading-none">
+              <Label htmlFor="export-include-pages">{t("exportIncludePagesLabel")}</Label>
+              <p className="text-xs text-muted-foreground">{t("exportIncludePagesHint")}</p>
+            </div>
+          </div>
           <DialogFooter>
             <Button
               variant="outline"
@@ -1373,7 +1368,9 @@ export function DocumentsView() {
             </Button>
             <Button
               size="sm"
-              onClick={() => exportDocuments(undefined, exportIncludeObservations)}
+              onClick={() =>
+                exportDocuments(undefined, exportIncludeObservations, exportIncludePages)
+              }
               disabled={exporting}
             >
               <Download className="h-4 w-4 mr-2" />
@@ -1483,6 +1480,82 @@ export function DocumentsView() {
           onMatchModeChange={setTagsMatch}
           className="flex-1 min-w-[260px]"
         />
+        <Select
+          value={dateRange}
+          onValueChange={(v) => {
+            const next = v as DateRangePreset;
+            setDateRange(next);
+            // Going back to "all" hides the axis Select, so a non-default axis
+            // would survive unseen and reappear on the next range the user picks.
+            if (next === "all") {
+              setTimeField("updated_at");
+              setCustomFrom("");
+              setCustomTo("");
+            }
+          }}
+        >
+          <SelectTrigger className="w-[150px] h-9" aria-label={t("dateRangeAriaLabel")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent position="popper">
+            <SelectItem value="all">{t("dateRangeAll")}</SelectItem>
+            <SelectItem value="1h">{t("dateRangeLastHour")}</SelectItem>
+            <SelectItem value="1d">{t("dateRangeLast24Hours")}</SelectItem>
+            <SelectItem value="7d">{t("dateRangeLast7Days")}</SelectItem>
+            <SelectItem value="30d">{t("dateRangeLast30Days")}</SelectItem>
+            <SelectItem value="custom">{t("dateRangeCustom")}</SelectItem>
+          </SelectContent>
+        </Select>
+        {dateRange === "custom" && (
+          <div className="flex items-center gap-2">
+            {/* A real <label> rather than a span plus aria-label: the two together
+                name the field once but read it twice in a screen reader's browse
+                mode, and the label also makes the text click into the field. */}
+            <label htmlFor="documents-range-from" className="text-xs text-muted-foreground">
+              {t("dateRangeFrom")}
+            </label>
+            <Input
+              id="documents-range-from"
+              type="datetime-local"
+              value={customFrom}
+              onChange={(e) => setCustomFrom(e.target.value)}
+              className="h-9 w-[240px]"
+            />
+            <label htmlFor="documents-range-to" className="text-xs text-muted-foreground">
+              {t("dateRangeTo")}
+            </label>
+            <Input
+              id="documents-range-to"
+              type="datetime-local"
+              value={customTo}
+              onChange={(e) => setCustomTo(e.target.value)}
+              className="h-9 w-[240px]"
+            />
+            {/* A reversed range sends no bounds at all, so without this the list
+                would quietly show everything and look like the filter was ignored. */}
+            {customRange.reversed && (
+              <span className="text-xs text-destructive">{t("dateRangeReversed")}</span>
+            )}
+          </div>
+        )}
+        {/* Shown as soon as a range is picked, not once bounds are actually sent:
+            under "Custom range" it belongs to the form being filled in, and making
+            it appear only on the keystroke that completes a date would make the
+            toolbar jump. With no range at all it is hidden, because it is the
+            window it applies to and there is nothing to apply it to. (Both
+            document timestamps are always set, so unlike the memories axes it
+            never drops rows — the re-sort is the whole of its effect.) */}
+        {dateRange !== "all" && (
+          <Select value={timeField} onValueChange={(v) => setTimeField(v as DocumentTimeField)}>
+            <SelectTrigger className="w-[150px] h-9" aria-label={t("timeFieldAriaLabel")}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent position="popper">
+              <SelectItem value="updated_at">{t("timeFieldUpdated")}</SelectItem>
+              <SelectItem value="created_at">{t("timeFieldCreated")}</SelectItem>
+            </SelectContent>
+          </Select>
+        )}
         {hasActiveFilters && (
           <Button
             variant="ghost"
@@ -1583,6 +1656,22 @@ export function DocumentsView() {
                             <Button
                               variant="ghost"
                               size="sm"
+                              className="h-7 text-xs text-muted-foreground hover:text-blue-600 dark:hover:text-blue-400"
+                              onClick={() => retryFailedUpload(upload.operationId)}
+                              disabled={retryingUploadOperationId === upload.operationId}
+                            >
+                              {retryingUploadOperationId === upload.operationId ? (
+                                <Spinner size="xs" />
+                              ) : (
+                                <RotateCcw className="w-3 h-3 mr-1" />
+                              )}
+                              {retryingUploadOperationId === upload.operationId
+                                ? ""
+                                : tOperations("action.retry")}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               className="h-7 text-xs text-muted-foreground hover:text-red-600 dark:hover:text-red-400"
                               onClick={() => deleteFailedUpload(upload.operationId)}
                               disabled={deletingUploadOperationId === upload.operationId}
@@ -1615,6 +1704,10 @@ export function DocumentsView() {
                     documents.map((doc) => {
                       const harness = documentHarness(doc.document_metadata, doc.tags);
                       const harnessLogo = resolveHarnessLogo(harness);
+                      // Which fields the search matched; highlights the matching cells.
+                      const matchedFields: string[] = doc.matched_fields ?? [];
+                      const idMatched = matchedFields.includes("id");
+                      const textMatched = matchedFields.includes("original_text");
                       return (
                         <TableRow
                           key={doc.id}
@@ -1624,10 +1717,18 @@ export function DocumentsView() {
                           {/* Identity block: the ID reads first, with when it was
                               last touched underneath. Created-at was dropped —
                               for almost every document it repeated updated-at. */}
-                          <TableCell className="text-card-foreground">
+                          <TableCell
+                            className={`text-card-foreground ${idMatched ? "bg-amber-500/10" : ""}`}
+                          >
                             <div className="min-w-0">
                               <div className="font-mono text-sm truncate" title={doc.id}>
-                                {doc.id}
+                                {idMatched ? (
+                                  <mark className="rounded-sm bg-amber-300/60 px-0.5 text-inherit dark:bg-amber-400/30">
+                                    {doc.id}
+                                  </mark>
+                                ) : (
+                                  doc.id
+                                )}
                               </div>
                               {/* The harness logo trails the timestamp rather
                                   than leading the ID: as a leading mark it only
@@ -1648,6 +1749,11 @@ export function DocumentsView() {
                                   size={14}
                                   titlePrefix={tCommon("harness")}
                                 />
+                                {textMatched && (
+                                  <span className="rounded-full bg-amber-300/60 px-2 py-0.5 text-[11px] font-medium text-foreground dark:bg-amber-400/30">
+                                    {t("matchedInText")}
+                                  </span>
+                                )}
                                 {updatingDocIds.has(doc.id) && (
                                   <span
                                     className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
@@ -1669,7 +1775,10 @@ export function DocumentsView() {
                               harnessShownAsLogo={!!harnessLogo}
                             />
                           </TableCell>
-                          <TableCell className="text-card-foreground text-right tabular-nums whitespace-nowrap font-medium">
+                          <TableCell
+                            className={`text-card-foreground text-right tabular-nums whitespace-nowrap font-medium ${textMatched ? "bg-amber-500/10" : ""}`}
+                            title={textMatched ? t("matchedInText") : undefined}
+                          >
                             {formatBytes(doc.text_length || 0)}
                           </TableCell>
                           <TableCell className="text-right tabular-nums font-semibold text-foreground">
@@ -1693,7 +1802,9 @@ export function DocumentsView() {
             {totalPages > 1 && (
               <div className="flex items-center justify-between mt-3 pt-3 border-t">
                 <div className="text-xs text-muted-foreground">
-                  {offset + 1}-{Math.min(offset + ITEMS_PER_PAGE, total)} of {total}
+                  {offset + 1}-{Math.min(offset + ITEMS_PER_PAGE, total)} of{" "}
+                  {total.toLocaleString()}
+                  {totalIsEstimate ? "+" : ""}
                 </div>
                 <div className="flex items-center gap-1">
                   <Button
@@ -1743,7 +1854,7 @@ export function DocumentsView() {
       ) : (
         <div className="flex items-center justify-center py-20">
           <div className="text-center">
-            <FileText className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
+            <FEATURE_ICONS.documents className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
             <div className="text-sm text-muted-foreground">
               {hasActiveFilters ? t("noDocumentsMatchSearch") : t("noDocumentsFound")}
             </div>
@@ -1779,13 +1890,13 @@ export function DocumentsView() {
           ) : selectedDocument ? (
             <Tabs defaultValue="general" className="flex-1 flex flex-col overflow-hidden">
               <div className="flex items-center justify-between gap-2">
-                <TabsList className="grid grid-cols-3 w-full max-w-md">
+                <TabsList className="grid grid-cols-4 w-full max-w-lg">
                   <TabsTrigger value="general" className="flex items-center gap-1.5">
-                    <Settings className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.general className="w-3.5 h-3.5" />
                     General
                   </TabsTrigger>
                   <TabsTrigger value="memories" className="flex items-center gap-1.5">
-                    <Network className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.memories className="w-3.5 h-3.5" />
                     Memories
                   </TabsTrigger>
                   <TabsTrigger
@@ -1797,8 +1908,12 @@ export function DocumentsView() {
                       }
                     }}
                   >
-                    <Layers className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.chunks className="w-3.5 h-3.5" />
                     Chunks{chunksLoaded ? ` (${chunksTotal})` : ""}
+                  </TabsTrigger>
+                  <TabsTrigger value="history" className="flex items-center gap-1.5">
+                    <FEATURE_ICONS.history className="w-3.5 h-3.5" />
+                    {t("historyTab")}
                   </TabsTrigger>
                 </TabsList>
                 <DropdownMenu>
@@ -1888,7 +2003,10 @@ export function DocumentsView() {
                   <div className="space-y-4">
                     {/* Info cards */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <InfoCard title="Document" icon={<FileText className="w-3.5 h-3.5" />}>
+                      <InfoCard
+                        title="Document"
+                        icon={<FEATURE_ICONS.documents className="w-3.5 h-3.5" />}
+                      >
                         {selectedDocument.created_at && (
                           <MetadataRow
                             label={t("labelCreated")}
@@ -2020,7 +2138,7 @@ export function DocumentsView() {
 
                       <InfoCard
                         title={t("memoryCompositionTitle")}
-                        icon={<Network className="w-3.5 h-3.5" />}
+                        icon={<FEATURE_ICONS.memoryComposition className="w-3.5 h-3.5" />}
                       >
                         <MemoryComposition nodesByFactType={selectedDocument.nodes_by_fact_type} />
                       </InfoCard>
@@ -2076,18 +2194,56 @@ export function DocumentsView() {
                             autoFocus
                           />
                           <p className="text-xs text-muted-foreground">{t("saveHint")}</p>
+                          {/* Attachments appear in the raw text as ⟦hs-att:…⟧
+                              tokens. Keeping a token keeps the attachment where
+                              it is; deleting one removes it from the document.
+                              Say so, rather than letting an editor delete a
+                              screenshot by tidying up something that looks like
+                              noise. */}
+                          {(selectedDocument.attachments?.length ?? 0) > 0 && (
+                            <p className="text-xs text-muted-foreground">
+                              {t("attachmentEditHint", {
+                                count: selectedDocument.attachments.length,
+                              })}
+                            </p>
+                          )}
                         </div>
                       ) : (
                         <div className="rounded-lg border border-border bg-muted/30 overflow-hidden">
                           <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-border bg-muted/50 text-xs text-muted-foreground">
                             <div className="flex items-center gap-1.5">
-                              <FileText className="w-3.5 h-3.5" />
+                              <AlignLeft className="w-3.5 h-3.5" />
                               <span className="font-semibold uppercase tracking-wide">Content</span>
                               <span className="text-muted-foreground/70">
                                 &middot;{" "}
                                 {selectedDocument.original_text?.length?.toLocaleString() ?? 0}{" "}
                                 chars
                               </span>
+                              <div className="relative ml-2 w-48">
+                                <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-muted-foreground pointer-events-none" />
+                                <Input
+                                  type="text"
+                                  value={contentSearch}
+                                  onChange={(e) => setContentSearch(e.target.value)}
+                                  placeholder={t("contentSearchPlaceholder")}
+                                  className="h-6 pl-6 pr-6 text-xs"
+                                />
+                                {contentSearch && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setContentSearch("")}
+                                    aria-label={t("clearSearch")}
+                                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                              {contentMatchCount !== null && (
+                                <span className="whitespace-nowrap text-muted-foreground/70">
+                                  {t("contentSearchMatches", { count: contentMatchCount })}
+                                </span>
+                              )}
                             </div>
                             <Button
                               variant="ghost"
@@ -2099,9 +2255,13 @@ export function DocumentsView() {
                               {t("editButton")}
                             </Button>
                           </div>
-                          <pre className="p-4 text-[11px] leading-5 text-foreground/80 whitespace-pre-wrap font-mono">
-                            {selectedDocument.original_text}
-                          </pre>
+                          <InlineAttachmentText
+                            text={selectedDocument.original_text}
+                            bankId={currentBank ?? ""}
+                            attachments={selectedDocument.attachments}
+                            highlight={contentSearch}
+                            className="p-4 text-[11px] leading-5 text-foreground/80 whitespace-pre-wrap font-mono"
+                          />
                         </div>
                       )
                     ) : null}
@@ -2126,13 +2286,13 @@ export function DocumentsView() {
                   ) : chunks.length > 0 ? (
                     <div className="rounded-lg border border-border overflow-hidden divide-y divide-border">
                       {chunks.map((chunk) => (
-                        <ChunkRow key={chunk.chunk_id} chunk={chunk} />
+                        <ChunkRow key={chunk.chunk_id} chunk={chunk} bankId={currentBank ?? ""} />
                       ))}
                     </div>
                   ) : chunksLoaded ? (
                     <div className="flex items-center justify-center py-20">
                       <div className="text-center">
-                        <FileText className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
+                        <FEATURE_ICONS.chunks className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
                         <div className="text-sm text-muted-foreground">{t("noChunksFound")}</div>
                       </div>
                     </div>
@@ -2145,6 +2305,11 @@ export function DocumentsView() {
                       </div>
                     </div>
                   )}
+                </TabsContent>
+
+                {/* History Tab — what each change did to facts and observations */}
+                <TabsContent value="history" className="mt-0">
+                  <DocumentHistory bankId={currentBank ?? ""} documentId={selectedDocument.id} />
                 </TabsContent>
               </div>
             </Tabs>

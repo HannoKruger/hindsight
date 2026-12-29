@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from hindsight_api.engine.entity_resolver import EntityResolver
+from hindsight_api.engine.memories.pg.entity_resolver import EntityResolver
 
 
 def _make_conn(pg_trgm_available: bool) -> MagicMock:
@@ -174,13 +174,13 @@ class TestPgTrgmAutoDetection:
 
     @pytest.mark.asyncio
     async def test_trigram_candidate_lookup_batches_entity_texts(self):
-        """The trigram candidate query is split into bounded batches."""
+        """The exact lookup and the trigram candidate query are each split into bounded batches."""
         resolver = _make_resolver(entity_lookup="trigram", entity_resolution_batch_size=2)
         conn = _make_conn(pg_trgm_available=True)
         entities_data = [{"text": f"Entity {idx}"} for idx in range(5)]
 
         with (
-            patch("hindsight_api.engine.entity_resolver.fq_table", side_effect=lambda table: table),
+            patch("hindsight_api.engine.memories.pg.entity_resolver.fq_table", side_effect=lambda table: table),
             patch.object(resolver, "_resolve_from_candidates", new=AsyncMock(return_value=[])),
         ):
             await resolver._resolve_entities_batch_trigram(
@@ -190,10 +190,11 @@ class TestPgTrgmAutoDetection:
                 unit_event_date=None,
             )
 
-        assert conn.fetch.call_count == 3
-        batches = [call.args[2] for call in conn.fetch.call_args_list]
-        assert sorted(len(batch) for batch in batches) == [1, 2, 2]
-        assert {entity for batch in batches for entity in batch} == {f"Entity {idx}" for idx in range(5)}
+        # No exact hits (the mock returns no rows), so every text is probed too.
+        for marker in ("= LOWER(q.query_text)", "% LOWER(q.query_text)"):
+            batches = [call.args[2] for call in conn.fetch.call_args_list if marker in call.args[0]]
+            assert sorted(len(batch) for batch in batches) == [1, 2, 2]
+            assert {entity for batch in batches for entity in batch} == {f"Entity {idx}" for idx in range(5)}
         # The similarity threshold is applied at pool-connection setup, not per query,
         # so the resolver must not toggle it here.
         set_calls = [
@@ -203,7 +204,7 @@ class TestPgTrgmAutoDetection:
 
     @pytest.mark.asyncio
     async def test_label_texts_use_exact_lookup_not_trigram(self):
-        """Label entities go through an exact-match query; only non-label texts hit the % probe."""
+        """Every text goes through the exact-match query; only non-label misses hit the % probe."""
         resolver = _make_resolver(entity_lookup="trigram")
         conn = _make_conn(pg_trgm_available=True)
 
@@ -225,7 +226,7 @@ class TestPgTrgmAutoDetection:
         ]
 
         with (
-            patch("hindsight_api.engine.entity_resolver.fq_table", side_effect=lambda table: table),
+            patch("hindsight_api.engine.memories.pg.entity_resolver.fq_table", side_effect=lambda table: table),
             patch.object(resolver, "_resolve_from_candidates", new=AsyncMock(return_value=[])),
         ):
             await resolver._resolve_entities_batch_trigram(
@@ -240,11 +241,11 @@ class TestPgTrgmAutoDetection:
         exact_calls = [(sql, args) for sql, args in captured if "= LOWER(q.query_text)" in sql]
         trigram_calls = [(sql, args) for sql, args in captured if "% LOWER(q.query_text)" in sql]
 
-        # Label texts are resolved by a single exact-match query — never fuzzy-probed.
+        # One exact-match query covers every text, labels included.
         assert len(exact_calls) == 1
-        assert sorted(exact_calls[0][1][1]) == ["use:use-001", "use:use-002"]
+        assert sorted(exact_calls[0][1][1]) == ["Alice", "use:use-001", "use:use-002"]
 
-        # Only the non-label text reaches the trigram probe.
+        # Label texts are never fuzzy-probed; the non-label text, found by no exact match, is.
         assert len(trigram_calls) == 1
         assert trigram_calls[0][1][1] == ["Alice"]
 
@@ -254,8 +255,8 @@ class TestPgTrgmAutoDetection:
 
         The clause must textually match the partial index's WHERE
         (``entity_kind != 'label'``) or the planner falls back to a seq scan;
-        the exact-match label lookup must NOT carry it (label rows are exactly
-        what it resolves).
+        the exact-match lookup must NOT filter on it in SQL (label rows are exactly
+        what it resolves for label texts).
         """
         resolver = _make_resolver(entity_lookup="trigram")
         conn = _make_conn(pg_trgm_available=True)
@@ -274,7 +275,7 @@ class TestPgTrgmAutoDetection:
         entities_data = [{"text": "use:use-001"}, {"text": "Alice"}]
 
         with (
-            patch("hindsight_api.engine.entity_resolver.fq_table", side_effect=lambda table: table),
+            patch("hindsight_api.engine.memories.pg.entity_resolver.fq_table", side_effect=lambda table: table),
             patch.object(resolver, "_resolve_from_candidates", new=AsyncMock(return_value=[])),
         ):
             await resolver._resolve_entities_batch_trigram(
@@ -289,4 +290,4 @@ class TestPgTrgmAutoDetection:
         fuzzy_sqls = [sql for sql in captured if "% LOWER(q.query_text)" in sql]
         exact_sqls = [sql for sql in captured if "= LOWER(q.query_text)" in sql]
         assert fuzzy_sqls and all("entity_kind != 'label'" in sql for sql in fuzzy_sqls)
-        assert exact_sqls and all("entity_kind" not in sql for sql in exact_sqls)
+        assert exact_sqls and all("entity_kind != 'label'" not in sql for sql in exact_sqls)

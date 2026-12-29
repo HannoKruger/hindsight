@@ -59,7 +59,8 @@ Memory is what makes that possible.
 The shortest setup path is:
 
 ~~~bash
-hermes memory setup
+hermes plugins install hindsight
+hermes memory setup           # select "hindsight"
 ~~~
 
 Choose **Hindsight**. Once connected, Hermes can retain and recall context across sessions instead of treating every chat as a fresh start.
@@ -146,4 +147,4 @@ Yes, when the workflow benefits from a shared bank.
 
 - Read [stateless agents vs memory-powered agents](/guides/2026/04/23/guide-stateless-agents-vs-memory-powered-agents)
 - Review [Hermes memory modes with Hindsight](/guides/2026/04/14/guide-hermes-memory-modes-with-hindsight-hybrid-context-tools)
-- Start with [the Hermes integration docs](https://hindsight.vectorize.io/sdks/integrations/hermes)
+- Start with [the Hermes integration docs](https://hindsight.ai/oss/sdks/integrations/hermes)

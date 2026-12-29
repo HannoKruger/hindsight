@@ -7,39 +7,20 @@ avoiding Python-level wrapping overhead (~570K __getitem__ calls per
 20-query benchmark → measurable regression when wrapped).
 """
 
+import asyncio
+import importlib
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
-import asyncpg  # noqa: F401
+import asyncpg
 
 from .base import DatabaseBackend, DatabaseConnection
 from .pool_instrumentation import PoolStats, instrument_acquire
 
 logger = logging.getLogger(__name__)
-
-
-class PooledConnection(asyncpg.Connection):
-    """A connection whose socket closes even when ``close()`` itself is cancelled.
-
-    asyncpg's ``close()`` marks the protocol as closing before it waits. A second
-    cancellation during that wait makes it call ``abort()``, which returns early on a
-    protocol that is already closing. The pool then forgets the connection while the
-    server keeps it open, until the server has none left for anyone.
-    """
-
-    __slots__ = ()
-
-    async def close(self, *, timeout: float | None = None) -> None:
-        transport = self._transport
-        try:
-            await super().close(timeout=timeout)
-        except BaseException:
-            transport.abort()
-            raise
-
 
 # GUC names this server rejected as unknown. Process-wide and never cleared: the
 # server's extension set does not change under a running process, and re-probing
@@ -93,15 +74,22 @@ async def apply_session_settings(conn: asyncpg.Connection, settings: list[tuple[
     for name, value in settings:
         try:
             await conn.execute("SELECT set_config($1, $2, false)", name, value)
-        except asyncpg.exceptions.UndefinedObjectError:
+        except (asyncpg.exceptions.UndefinedObjectError, asyncpg.exceptions.InvalidNameError):
             # The server does not define this GUC — an extension we tune for is absent
-            # or predates it (hnsw.iterative_scan needs pgvector 0.8+, and pgvector
-            # reserves the "hnsw." prefix, so an older one rejects it rather than
-            # accepting a placeholder). Remember it: otherwise every acquire from here
-            # on re-pays a failed batch plus one statement per setting, which behind a
-            # transaction-mode pooler is a server-side transaction each — the burn
-            # #3499 removed. Narrow to UndefinedObjectError so a transient failure
-            # does not disable a setting the server does support.
+            # or predates it (hnsw.iterative_scan needs pgvector 0.8+). Which error
+            # that raises depends on the extension: a plain unknown name is 42704
+            # UndefinedObjectError ("unrecognized configuration parameter"), while a
+            # name under a prefix the loaded extension has reserved is 42602
+            # InvalidNameError ("invalid configuration parameter name") — pgvector
+            # 0.6.0 answers the latter for hnsw.iterative_scan. Both verdicts are
+            # permanent for this server, so remember either: otherwise every acquire
+            # from here on re-pays a failed batch plus one statement per setting,
+            # which behind a transaction-mode pooler is a server-side transaction
+            # each — the burn #3499 removed — and, worse, setting_rejected_by_server
+            # keeps answering False, so retain's link probing SET LOCALs the GUC
+            # inside its own transaction and aborts the whole link computation.
+            # Still narrow (no bare PostgresError) so a transient failure does not
+            # disable a setting the server does support.
             logger.info("Server does not know %s — not sending it again on this process", name)
             _unsupported_settings.add(name)
         except asyncpg.exceptions.PostgresError:
@@ -114,18 +102,31 @@ class PostgresConnection(DatabaseConnection):
     __slots__ = ("_conn",)
 
     def __init__(self, conn: asyncpg.Connection) -> None:
+        super().__init__()
         self._conn = conn
+
+    def _commit_is_ahead(self) -> bool:
+        return self._conn.is_in_transaction()
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator["PostgresConnection"]:
-        async with self._conn.transaction():
-            yield self
+        outermost = not self._conn.is_in_transaction()
+        try:
+            async with self._conn.transaction():
+                yield self
+                if outermost:
+                    await self._run_before_commit()
+        finally:
+            if outermost:
+                self._before_commit.clear()
 
     async def execute(self, query: str, *args: Any, timeout: float | None = None) -> str:
-        return await self._conn.execute(query, *args, timeout=timeout)
+        # asyncpg's stubs declare `timeout: float`; None is its documented "no timeout", and
+        # every method on this class passes it straight through.
+        return await self._conn.execute(query, *args, timeout=cast(float, timeout))
 
     async def executemany(self, query: str, args: list[tuple[Any, ...]], *, timeout: float | None = None) -> None:
-        await self._conn.executemany(query, args, timeout=timeout)
+        await self._conn.executemany(query, args, timeout=cast(float, timeout))
 
     async def fetch(self, query: str, *args: Any, timeout: float | None = None) -> list:
         # Return raw asyncpg.Record objects — they satisfy the ResultRow
@@ -190,6 +191,11 @@ def _application_name_setup(app_name: str, init_callback: Any | None) -> Callabl
     Re-asserting it on every acquire fixes both topologies. ``set_config``
     rather than ``SET`` because the name is operator-supplied and ``SET`` does
     not accept bind parameters.
+
+    The pool no longer sends that ``RESET ALL`` at all (see _NoResetConnection),
+    so on a direct connection the startup value now survives. The hook stays
+    because pgbouncer still applies its own ``SET`` when it links a client to a
+    server connection, and that is the topology this was added for.
     """
 
     async def _setup(conn: Any) -> None:
@@ -198,6 +204,102 @@ def _application_name_setup(app_name: str, init_callback: Any | None) -> Callabl
             await init_callback(conn)
 
     return _setup
+
+
+class _NoResetConnection(asyncpg.Connection):
+    """Connection whose release skips asyncpg's reset query.
+
+    asyncpg sends ``SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *;
+    RESET ALL;`` on every release. Returning an empty reset query makes
+    ``Connection.reset()`` skip it entirely (``if reset_query: await
+    self.execute(reset_query)``), saving a round trip per acquire/release cycle.
+
+    This is the only lever that works: passing ``reset=`` to ``create_pool`` does
+    NOT replace the default — asyncpg runs ``_con._reset()`` and *then* the
+    callback, so that knob only adds work.
+
+    ``_reset()`` still runs, so an open transaction is still rolled back and
+    listener callbacks are still dropped; only the SQL statement is skipped.
+
+    Two things do NOT get undone any more, and both are asserted or documented in
+    tests/test_db_pool_reset.py: session state set with a plain ``SET`` (the
+    codebase creates none — everything is ``SET LOCAL``), and a GUC the pool's own
+    session setup *stops* sending. The second is why the setup must keep deriving
+    its settings from process-static config: a connection opened while a GUC was
+    being sent keeps it until the connection is replaced.
+    """
+
+    # Set when a query was cancelled (an asyncio.wait_for timeout, a cancelled
+    # task). asyncpg prepares with Parse/Describe/Flush and no Sync, so a cancel
+    # landing right after the prepare returns leaves the server in an implicit
+    # transaction — holding the statement's table locks — that asyncpg does not
+    # know about, and _reset() sees no transaction to roll back. Parked in the
+    # pool, that session blocked every DROP/CREATE INDEX CONCURRENTLY on the
+    # tables it read, and with them every bank create/delete on the server, until
+    # the process exited (#6613). Any simple query ends that transaction.
+    _cancelled_mid_query = False
+
+    async def _do_execute(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await super()._do_execute(*args, **kwargs)
+        except asyncio.CancelledError:
+            self._cancelled_mid_query = True
+            raise
+
+    def get_reset_query(self) -> str:
+        if self._cancelled_mid_query:
+            self._cancelled_mid_query = False
+            return "SELECT 1"
+        return ""
+
+    async def close(self, *, timeout: float | None = None) -> None:
+        """Close the socket even when closing is itself cancelled.
+
+        asyncpg marks the protocol as closing before it waits. A second cancellation
+        during that wait makes it call ``abort()``, which returns early on a protocol
+        that is already closing. The pool then forgets the connection while the server
+        keeps it open, until the server has none left for anyone.
+        """
+        transport = self._transport
+        try:
+            await super().close(timeout=timeout)
+        except BaseException:
+            transport.abort()
+            raise
+
+
+ConnectFn = Callable[..., Awaitable[asyncpg.Connection]]
+
+
+def resolve_connect_hook() -> ConnectFn | None:
+    """The HINDSIGHT_API_DATABASE_CONNECT_HOOK callable, or None when unset.
+
+    asyncpg reuses the pool's DSN for every new physical connection, so a
+    rotated or short-lived password breaks pool growth and reconnects. The hook
+    (``module.path:function``, same signature as ``asyncpg.connect``) runs on
+    every new connection instead, and can fetch the current credential (#6163).
+    """
+    from ...config import ENV_DATABASE_CONNECT_HOOK, get_config
+
+    path = get_config().database_connect_hook
+    if not path:
+        return None
+    module_path, sep, attr = path.rpartition(":")
+    if not sep or not module_path or not attr:
+        raise ValueError(f"{ENV_DATABASE_CONNECT_HOOK}='{path}' must be 'module.path:function'")
+    try:
+        hook = getattr(importlib.import_module(module_path), attr)
+    except (ImportError, AttributeError) as e:
+        raise ValueError(f"{ENV_DATABASE_CONNECT_HOOK}='{path}' could not be loaded: {e}") from e
+    if not callable(hook):
+        raise ValueError(f"{ENV_DATABASE_CONNECT_HOOK}='{path}' is not callable")
+    return cast(ConnectFn, hook)
+
+
+async def connect_direct(dsn: str, **kwargs: Any) -> asyncpg.Connection:
+    """Open a standalone connection, through the connect hook when one is set."""
+    hook = resolve_connect_hook()
+    return await (hook or asyncpg.connect)(dsn, **kwargs)
 
 
 class PostgreSQLBackend(DatabaseBackend):
@@ -257,8 +359,12 @@ class PostgreSQLBackend(DatabaseBackend):
         app_name = application_name_from_dsn(dsn)
         pool_init = _application_name_setup(app_name, init_callback) if app_name else init_callback
 
-        # init runs once per new connection; setup runs on every acquire, after
-        # asyncpg's release-time RESET ALL. Re-running the session GUCs
+        # init runs once per new connection; setup runs on every acquire. The
+        # release-time RESET ALL that used to wipe the GUCs between the two is
+        # gone (see _NoResetConnection), so on a direct connection this re-apply
+        # is redundant — but behind a transaction-mode pooler each acquire may
+        # land on a different server connection, so it is not.
+        # Re-running the session GUCs
         # (hnsw.ef_search, statement_timeout, …) there is what keeps a *reused*
         # connection from silently falling back to server defaults, so it is the
         # default. Deployments that pin those GUCs server-side (ALTER ROLE /
@@ -275,6 +381,11 @@ class PostgreSQLBackend(DatabaseBackend):
         else:
             pool_setup = _application_name_setup(app_name, None) if app_name else None
 
+        # Skipping asyncpg's release-time reset removes one Postgres round trip
+        # per acquire/release cycle (and, behind a transaction-mode pooler, one
+        # server-side transaction): measured as 1 of ~5 round trips on a
+        # single-lookup endpoint, in both topologies. See _NoResetConnection for
+        # the invariants that make it safe here.
         self._pool = await asyncpg.create_pool(
             dsn,
             min_size=min_size,
@@ -284,7 +395,8 @@ class PostgreSQLBackend(DatabaseBackend):
             timeout=acquire_timeout,
             init=pool_init,
             setup=pool_setup,
-            connection_class=PooledConnection,
+            connection_class=_NoResetConnection,
+            connect=resolve_connect_hook(),
         )
         logger.info(
             f"PostgreSQL pool created (min={min_size}, max={max_size}, "
@@ -332,8 +444,8 @@ class PostgreSQLBackend(DatabaseBackend):
             pool_stats=self._pool_stats,
             warn_threshold_s=self._acquire_warn_threshold_s,
         ) as conn:
-            async with conn.transaction():
-                yield PostgresConnection(conn)
+            async with PostgresConnection(conn).transaction() as tx:
+                yield tx
 
     def get_pool(self) -> asyncpg.Pool:
         return self._ensure_pool()

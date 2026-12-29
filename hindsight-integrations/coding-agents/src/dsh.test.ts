@@ -1,7 +1,23 @@
-import { describe, expect, it, vi } from "vitest";
-import { createDshHooks, toDshParameters, type Workspace } from "./dsh";
-import type { ToolSpec } from "./core/knowledge-tools";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { RuntimeCore } from "./core/runtime";
+import {
+  apply,
+  createDshHooks,
+  hasMemory,
+  readStoredSession,
+  dshSessionEvents,
+  ownEvents,
+  readPastSession,
+  toDshParameters,
+  type Workspace,
+} from "./dsh";
+import { readDshEvents } from "./core/transcript-dsh";
+import { buildLiveTools, buildPageTools, type ToolSpec } from "./core/page-tools";
 import { z } from "zod";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const session = (id: string, extra: Record<string, unknown> = {}) => ({
   header: { id, cwd: "/repo", ...extra },
@@ -51,9 +67,50 @@ describe("dsh pre-step injection", () => {
     expect(appended).toMatchObject({
       role: "user",
       content: [{ type: "text", text: "<hindsight_memory>past decision</hindsight_memory>" }],
-      source: { kind: "plugin", plugin: "hindsight", form: "recall" },
     });
+    // Exact, not a partial match: dsh 0.1.7 (session format V4) aborts the turn on the retired
+    // `kind: "plugin"` wrapper, so no `plugin` field may ride along either.
+    expect(appended.source).toEqual({ kind: "plugin:hindsight", form: "recall" });
     expect(appended.id).toEqual(expect.any(String));
+  });
+
+  it("does not re-append a block identical to the last one the history carries", async () => {
+    // dsh keeps every injected message in the history it sends, so the same roster appended on
+    // every turn stacked up as N identical copies (#5026).
+    let block = "<hindsight_page_refresh>roster</hindsight_page_refresh>";
+    const core = {
+      onPrompt: vi.fn(async () => {}),
+      getInjection: vi.fn(() => block),
+      seedIfCold: vi.fn(async () => {}),
+    };
+    let hooks = createDshHooks(() => fakeWorkspace(core));
+    // The host logs every message a step enters, so later steps see the injected block.
+    const agents = new Map<string, { session: ReturnType<typeof session> }>();
+    const step = async (id: string, text: string, events?: unknown[]) => {
+      const agent = agents.get(id) ?? { session: session(id) };
+      if (events) agent.session.events = events;
+      agents.set(id, agent);
+      const decision = (await hooks.preStep(
+        { agent: agent as never, signal: new AbortController().signal },
+        enter([userMessage(text)])
+      )) as { messages: unknown[] };
+      for (const data of decision.messages)
+        agent.session.events.push({ type: "user/message", data });
+      return decision.messages;
+    };
+
+    expect(await step("s-1", "first")).toHaveLength(2);
+    expect(await step("s-1", "second")).toHaveLength(1);
+    // Another session gets its own copy.
+    expect(await step("s-2", "first")).toHaveLength(2);
+    // A fork inherits the parent's history, block included, under a NEW session id (#5940).
+    expect(await step("s-fork", "first", [...agents.get("s-1")!.session.events])).toHaveLength(1);
+    // A restart rebuilds the plugin with nothing in memory, but the history still has the block.
+    hooks = createDshHooks(() => fakeWorkspace(core));
+    expect(await step("s-1", "after restart")).toHaveLength(1);
+    // A changed block is injected again.
+    block = "<hindsight_page_refresh>new page</hindsight_page_refresh>";
+    expect(await step("s-1", "third")).toHaveLength(2);
   });
 
   it("does not recall again on a tool continuation that claimed no new input", async () => {
@@ -71,6 +128,74 @@ describe("dsh pre-step injection", () => {
 
     expect(core.onPrompt).not.toHaveBeenCalled();
     expect((decision as { messages: unknown[] }).messages).toHaveLength(1);
+  });
+
+  it("recalls on a goal round's objective, not on its template (#7033)", async () => {
+    const core = {
+      onPrompt: vi.fn(async () => {}),
+      getInjection: vi.fn(() => "<hindsight_memory>past decision</hindsight_memory>"),
+      seedIfCold: vi.fn(async () => {}),
+    };
+    const hooks = createDshHooks(() => fakeWorkspace(core));
+    // The message @deepseek-ai/dsh-goal-round-driver appends for an autonomous round.
+    const goalRound = {
+      id: "g-1",
+      role: "user" as const,
+      content: [
+        {
+          type: "text",
+          text:
+            "<goal_round>\nObjective: " +
+            JSON.stringify('migrate the "retry" helper to the new client') +
+            "\nRound: 2/8\n\nContinue working toward the objective in this same session.\n</goal_round>",
+        },
+      ],
+      source: { kind: "goal", goalId: "goal-1", revision: 1, round: 2 },
+    };
+
+    const decision = await hooks.preStep(
+      { agent: agentWith("s-1"), signal: new AbortController().signal },
+      enter([goalRound])
+    );
+
+    expect(core.onPrompt).toHaveBeenCalledWith(
+      "s-1",
+      'migrate the "retry" helper to the new client'
+    );
+    expect((decision as { messages: unknown[] }).messages).toHaveLength(2);
+  });
+
+  it("logs a step whose messages carry no prompt, once per session and kinds (#7033)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-dsh-diag-"));
+    vi.stubEnv("HINDSIGHT_DIAG_FILE", join(dir, "diag.jsonl"));
+    try {
+      const core = { onPrompt: vi.fn(async () => {}), getInjection: vi.fn(() => "memory") };
+      const hooks = createDshHooks(() => fakeWorkspace(core));
+      const step = (id: string, messages: unknown[]) =>
+        hooks.preStep(
+          { agent: agentWith(id), signal: new AbortController().signal },
+          enter(messages)
+        );
+      const unknownKind = { ...userMessage("x"), source: { kind: "some-new-round" } };
+
+      await step("s-1", [unknownKind]);
+      await step("s-1", [unknownKind]); // same kinds again: already said
+      await step("s-1", []); // a plain tool continuation: nothing to say
+      await step("s-2", [unknownKind]);
+
+      expect(core.onPrompt).not.toHaveBeenCalled();
+      const lines = readFileSync(join(dir, "diag.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      expect(lines.map((l) => [l.event, l.session, l.reason, l.kinds])).toEqual([
+        ["inject_skipped", "s-1", "no-user-message", "some-new-round"],
+        ["inject_skipped", "s-2", "no-user-message", "some-new-round"],
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("leaves a rejected step and an aborted step untouched", async () => {
@@ -148,11 +273,115 @@ describe("dsh session start", () => {
   });
 });
 
+describe("dshSessionEvents (alpha.4+ transcript source)", () => {
+  const sampleEvents = [
+    {
+      type: "user/message",
+      time: Date.parse("2026-09-05T08:00:00Z"),
+      data: {
+        id: "m-1",
+        role: "user",
+        content: [{ type: "text", text: "why is chatDocs zero?" }],
+        source: { kind: "user" },
+      },
+    },
+    {
+      type: "assistant/message",
+      time: Date.parse("2026-09-05T08:00:01Z"),
+      data: {
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "session.events was removed." }],
+          source: { kind: "model" },
+        },
+      },
+    },
+  ];
+
+  it("reads snapshotEvents when the legacy events property is absent", () => {
+    const session = { snapshotEvents: () => sampleEvents };
+    expect(dshSessionEvents(session)).toEqual(sampleEvents);
+    expect(readDshEvents(dshSessionEvents(session))).toEqual([
+      {
+        role: "user",
+        content: "why is chatDocs zero?",
+        timestamp: "2026-09-05T08:00:00.000Z",
+      },
+      {
+        role: "assistant",
+        content: "session.events was removed.",
+        timestamp: "2026-09-05T08:00:01.000Z",
+      },
+    ]);
+  });
+
+  it("falls back to the legacy events property when snapshotEvents is missing", () => {
+    const session = { events: sampleEvents };
+    expect(dshSessionEvents(session)).toBe(sampleEvents);
+    expect(readDshEvents(dshSessionEvents(session))).toHaveLength(2);
+  });
+
+  it("returns an empty log when neither accessor exists (pre-fix alpha.4 breakage)", () => {
+    const session = {};
+    expect(dshSessionEvents(session)).toEqual([]);
+    expect(readDshEvents(dshSessionEvents(session))).toEqual([]);
+  });
+
+  it("prefers snapshotEvents over a stale events property", () => {
+    const session = { events: [], snapshotEvents: () => sampleEvents };
+    expect(dshSessionEvents(session)).toBe(sampleEvents);
+  });
+
+  it("saves only a fork's own turns, not the prefix it inherited (#5940)", () => {
+    const childTurn = {
+      type: "user/message",
+      data: {
+        role: "user",
+        content: [{ type: "text", text: "now on the fork" }],
+        source: { kind: "user" },
+      },
+    };
+    const fork = { snapshotEvents: () => [...sampleEvents, childTurn], inheritedEventCount: 2 };
+    expect(readDshEvents(ownEvents(fork))).toEqual([{ role: "user", content: "now on the fork" }]);
+    // The model still sees the whole history; an unforked session saves all of it.
+    expect(dshSessionEvents(fork)).toHaveLength(3);
+    expect(ownEvents({ snapshotEvents: () => sampleEvents })).toEqual(sampleEvents);
+  });
+
+  it("reads a past session's own turns from the host store, and releases the handle (#6559)", async () => {
+    const childTurn = {
+      type: "user/message",
+      data: {
+        role: "user",
+        content: [{ type: "text", text: "after restart" }],
+        source: { kind: "user" },
+      },
+    };
+    const close = vi.fn(async () => {});
+    const open = vi.fn(async () => ({
+      inheritedEventCount: 2,
+      read: async () => ({ events: [...sampleEvents, childTurn] }),
+      close,
+    }));
+    expect(await readPastSession({ open }, "s-old")).toEqual([
+      { role: "user", content: "after restart" },
+    ]);
+    expect(open).toHaveBeenCalledWith("s-old", "read");
+    expect(close).toHaveBeenCalledOnce();
+  });
+});
+
 describe("toDshParameters", () => {
   const spec = (inputSchema: ToolSpec["inputSchema"]): ToolSpec => ({
     name: "hindsight_capture_initiative",
     description: "…",
     inputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     handler: async () => ({ content: [] }),
   });
 
@@ -162,7 +391,7 @@ describe("toDshParameters", () => {
         spec({
           title: z.string(),
           summary: z.string().describe("what and why"),
-          relates_to_page_id: z.string().optional(),
+          page_id: z.string().optional(),
         })
       )
     ).toEqual({
@@ -170,23 +399,189 @@ describe("toDshParameters", () => {
       properties: {
         title: { type: "string" },
         summary: { type: "string", description: "what and why" },
-        relates_to_page_id: { type: "string" },
+        page_id: { type: "string" },
       },
       required: ["title", "summary"],
     });
+  });
+
+  // Every existing tool's string parameters must project byte for byte as before #7271 widened
+  // the projection: `mainProjection` is the hand-written string projection as it stood on main.
+  it("projects every real tool's string parameters exactly as before", () => {
+    const mainProjection = (s: ToolSpec) => {
+      const properties: Record<string, unknown> = {};
+      const required: string[] = [];
+      for (const [key, schema] of Object.entries(s.inputSchema)) {
+        const zod = schema as { description?: string; isOptional?: () => boolean };
+        properties[key] = {
+          type: "string",
+          ...(zod.description ? { description: zod.description } : {}),
+        };
+        if (typeof zod.isOptional !== "function" || !zod.isOptional()) required.push(key);
+      }
+      return { type: "object", properties, ...(required.length ? { required } : {}) };
+    };
+    const tools = [
+      ...buildPageTools({} as never, "b", { reflectIncludeSources: true }),
+      ...buildLiveTools({} as never),
+    ];
+    const structured: string[] = [];
+    for (const tool of tools) {
+      const strings = Object.fromEntries(
+        Object.entries(tool.inputSchema).filter(([key]) => {
+          const def = (
+            tool.inputSchema[key] as {
+              def?: { type?: string; innerType?: { def?: { type?: string } } };
+            }
+          ).def;
+          const inner = def?.type === "optional" ? def.innerType?.def?.type : def?.type;
+          if (inner === "string") return true;
+          structured.push(`${tool.name}.${key}`);
+          return false;
+        })
+      );
+      const only = { ...tool, inputSchema: strings };
+      expect(JSON.stringify(toDshParameters(only))).toBe(JSON.stringify(mainProjection(only)));
+    }
+    expect(structured).toEqual(["hindsight_ingest_document.entities"]);
   });
 
   it("omits `required` for a tool that takes no arguments", () => {
     expect(toDshParameters(spec({}))).toEqual({ type: "object", properties: {} });
   });
 
-  it("refuses a parameter shape the projection cannot express", () => {
-    expect(() => toDshParameters(spec({ limit: z.number() as never }))).toThrow(
-      /string parameters only/
-    );
-    // The guard must see THROUGH `.optional()`, not treat every optional as a string.
-    expect(() => toDshParameters(spec({ limit: z.number().optional() as never }))).toThrow(
-      /string parameters only/
-    );
+  it("projects a non-string parameter through its JSON Schema, seeing through `.optional()`", () => {
+    expect(
+      toDshParameters(
+        spec({
+          title: z.string(),
+          entities: z
+            .array(z.object({ text: z.string() }))
+            .optional()
+            .describe("named"),
+        })
+      )
+    ).toEqual({
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        entities: {
+          type: "array",
+          description: "named",
+          items: {
+            type: "object",
+            properties: { text: { type: "string" } },
+            required: ["text"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["title"],
+    });
+  });
+});
+
+// A session whose write-back failed before the app quit has no live agent after a restart: a
+// workspace core reads it back through the host's session store, while the host provides one.
+describe("apply: the host's session store (#6559)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("gives every workspace core the injected store, and drops it on dispose", async () => {
+    vi.stubEnv("HINDSIGHT_API_TOKEN", "test-key"); // Cloud without a token counts as disabled
+    const setPast = vi.spyOn(RuntimeCore.prototype, "setPastSessionSource");
+    const turn = {
+      type: "user/message",
+      data: { role: "user", content: [{ type: "text", text: "lost" }], source: { kind: "user" } },
+    };
+    const store = {
+      open: vi.fn(async () => ({ read: async () => ({ events: [turn] }), close: async () => {} })),
+    };
+    let dispose = () => {};
+    apply({
+      on: () => {},
+      inject: (names: string[], callback: (ctx: unknown) => void) =>
+        names[0] === "tools"
+          ? callback({ tools: { register: () => {} } }) // builds the launch directory's core
+          : callback({
+              sessionPersistence: store,
+              on: (_: string, l: () => void) => (dispose = l),
+            }),
+    } as never);
+
+    expect(setPast).toHaveBeenCalledWith(readStoredSession);
+    expect(await readStoredSession("s-old")).toEqual([{ role: "user", content: "lost" }]);
+    expect(store.open).toHaveBeenCalledWith("s-old", "read");
+    dispose();
+    expect(await readStoredSession("s-old")).toEqual([]);
+  });
+});
+
+// The suite is registered once, on the host plane, so every session would see it. Under optInOnly a
+// session whose workspace is not opted in must see none of it: 8 schemas it pays for and can only
+// get "memory is disabled" from (#7032).
+describe("apply: tools only for sessions whose workspace has memory (#7032)", () => {
+  let root: string;
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const agentIn = (cwd: string, origin?: string) =>
+    ({ session: { header: { id: `s-${cwd}`, cwd, ...(origin ? { origin } : {}) } } }) as never;
+
+  it("registers every tool with a condition that admits only an opted-in workspace", () => {
+    root = mkdtempSync(join(tmpdir(), "hs-dsh-tools-"));
+    const optedIn = join(root, "app");
+    const other = join(root, "scratch");
+    execFileSync("git", ["init", "-q", optedIn]);
+    execFileSync("git", ["init", "-q", other]);
+    vi.stubEnv("HINDSIGHT_API_TOKEN", "test-key"); // Cloud without a token counts as disabled
+    vi.stubEnv("HINDSIGHT_OPT_IN_ONLY", "true");
+    vi.stubEnv("HINDSIGHT_OPT_IN_PATHS", optedIn);
+
+    const registered: {
+      definition: { name: string };
+      options?: { when?: (c: object) => boolean };
+    }[] = [];
+    apply({
+      on: () => {},
+      inject: (names: string[], callback: (ctx: unknown) => void) => {
+        if (names[0] !== "tools") return;
+        callback({
+          tools: {
+            register: (definition: { name: string }, options?: { when?: () => boolean }) =>
+              registered.push({ definition, options }),
+          },
+        });
+      },
+    } as never);
+
+    // The host process starts outside the opted-in repo (#5817): the suite is still registered.
+    expect(registered.length).toBeGreaterThan(0);
+    for (const { definition, options } of registered) {
+      expect(definition.name).toMatch(/^hindsight_/);
+      const when = options?.when;
+      expect(when, definition.name).toBeTypeOf("function");
+      expect(when!({ agent: agentIn(optedIn) })).toBe(true);
+      expect(when!({ agent: agentIn(join(optedIn, "src")) })).toBe(true);
+      expect(when!({ agent: agentIn(other) })).toBe(false);
+      // A subagent's calls already answered "disabled"; now it does not see the tools either.
+      expect(when!({ agent: agentIn(optedIn, "subagent") })).toBe(false);
+    }
+  });
+
+  // A condition that throws fails the whole model step in dsh (TOOL_ACTIVATION_FAILED).
+  it("hides the tools instead of throwing when the agent cannot be resolved", () => {
+    root = mkdtempSync(join(tmpdir(), "hs-dsh-tools-"));
+    const broken = {
+      get session(): never {
+        throw new Error("no session");
+      },
+    };
+    expect(hasMemory(broken as never)).toBe(false);
+    expect(hasMemory(undefined)).toBe(false);
   });
 });

@@ -11,15 +11,12 @@ The Responses API models the chain-of-thought as a first-class reasoning item, s
 reasoning and function tools coexist. This provider issues requests against
 ``responses.create``, translating the engine's chat-shaped inputs:
 
-- chat messages → Responses ``input`` items (assistant ``tool_calls`` →
-  ``function_call`` items, ``role="tool"`` results → ``function_call_output``),
-- nested ``{"type":"function","function":{...}}`` tools → flattened
-  ``{"type":"function","name":...,"parameters":...}``,
+- chat messages → Responses ``input`` message items,
 - the flat ``reasoning_effort`` scalar → a ``reasoning={"effort": ...}`` object,
 - ``response_format`` → ``text={"format": {...}}``,
 
-and reads ``response.output_text`` plus ``function_call`` items out of
-``response.output``.
+and reads the reply message (``_reply_text``). No request carries tools: reflect's tool calls
+are replies to a response schema (see ``tools_via_schema``).
 
 It is OpenAI-only (unlike the multi-vendor ``OpenAICompatibleLLM``, it carries no
 groq/ollama/deepseek special-casing) and stands alone on ``LLMInterface`` so the
@@ -34,111 +31,130 @@ possible future optimization.
 import asyncio
 import json
 import logging
-import os
 import time
 from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse, urlunparse
 
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, Timeout
 
-from hindsight_api.config import DEFAULT_LLM_TIMEOUT, ENV_LLM_TIMEOUT
+from hindsight_api.config import get_config
+from hindsight_api.engine.azure_entra import openai_api_key
 from hindsight_api.engine.bank_attribution import apply_bank_attribution
+from hindsight_api.engine.cache_affinity import (
+    CacheAffinityMode,
+    apply_cache_affinity,
+    apply_opencode_session,
+    parse_cache_affinity,
+    resolve_cache_affinity,
+)
 from hindsight_api.engine.llm_interface import (
-    LLM_TOOL_CHOICE_AUTO,
     LLMInterface,
-    LLMToolChoice,
-    LLMToolChoiceMode,
     OutputTooLongError,
+    ProviderContentPolicyError,
+    merge_extra_body,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
+from hindsight_api.engine.llm_transport import build_sdk_timeout, describe_llm_error
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
+from hindsight_api.engine.providers.openai_compatible_headers import with_openai_compatible_user_agent
 
 # Provider-agnostic pure helpers (text cleanup, quota-defer parsing, json-mode
 # hint). These are module-level utilities, not chat/completions behavior.
 from hindsight_api.engine.providers.openai_compatible_llm import (
     _ensure_json_word_in_user_message,
     _raise_provider_quota_defer,
-    _strip_code_fences,
     _strip_reasoning_tags,
+    parse_json_reply,
+    record_retried_attempt,
 )
-from hindsight_api.engine.response_models import LLMToolCall, LLMToolCallResult, TokenUsage
-from hindsight_api.engine.structured_output import strict_json_schema
+from hindsight_api.engine.remote_retry import jittered_backoff
+from hindsight_api.engine.response_models import TokenUsage
+from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
 from hindsight_api.metrics import get_metrics_collector
 from hindsight_api.worker.stage import set_stage
+
+from ..response_models import LLMCallResult
+from .tools_via_schema import with_schema_on_turn
 
 logger = logging.getLogger(__name__)
 
 
-def _tools_to_responses(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Convert chat/completions tool schemas to the flattened Responses shape.
+class RetryableResponsesError(Exception):
+    """A transient failure a subclass detected outside an HTTP status (e.g. mid-stream).
 
-    Chat nests the function under a ``function`` key; Responses lifts ``name`` /
-    ``description`` / ``parameters`` to the top level. Anything already flattened
-    (or a built-in tool) is passed through unchanged.
+    ``_run_with_retries`` backs off and retries it like a connection error.
     """
-    converted: list[dict[str, Any]] = []
-    for tool in tools:
-        function = tool.get("function") if isinstance(tool, dict) else None
-        if tool.get("type") == "function" and isinstance(function, dict):
-            item: dict[str, Any] = {
-                "type": "function",
-                "name": function.get("name"),
-                "parameters": function.get("parameters", {}),
-            }
-            if function.get("description") is not None:
-                item["description"] = function["description"]
-            if "strict" in function:
-                item["strict"] = function["strict"]
-            converted.append(item)
+
+
+def _reply_message_index(phases: list[str | None]) -> int:
+    """Which of a response's assistant messages (at least one) is the reply, given each
+    one's ``phase``.
+
+    Codex-family models stream a ``commentary`` preamble before the ``final_answer``
+    message (#6347). Under a strict schema both are JSON, so joining them, as the SDK's
+    ``output_text`` does, is not a reply. Without phase labels the last message answers.
+    """
+    finals = [i for i, phase in enumerate(phases) if phase == "final_answer"]
+    return finals[-1] if finals else len(phases) - 1
+
+
+def _reply_text(response: Any) -> str:
+    """The text of the response's reply message (see ``_reply_message_index``)."""
+    messages = [item for item in (response.output or []) if getattr(item, "type", None) == "message"]
+    if len(messages) < 2:
+        # One message is the whole reply, and ``output_text`` is exactly its text.
+        return response.output_text or ""
+    reply = messages[_reply_message_index([getattr(m, "phase", None) for m in messages])]
+    return "".join(part.text for part in reply.content if getattr(part, "type", None) == "output_text")
+
+
+def _to_responses_content(content: Any, role: str | None) -> Any:
+    """Translate an OpenAI chat content-part list into Responses input parts.
+
+    Retain assembles multimodal messages in the chat part vocabulary (``text`` /
+    ``image_url`` / ``file``, see ``attachment_content._prompt_part``), which the
+    Responses API rejects with HTTP 400. Text becomes ``input_text``
+    (``output_text`` on an assistant turn), ``image_url`` becomes ``input_image``
+    with the URL as a plain string, and ``file`` becomes ``input_file`` with its
+    fields lifted to the top level.
+
+    A plain string, which is what every text-only call sends, passes straight
+    through; parts of any other type (including ones already in Responses shape)
+    are left untouched.
+    """
+    if not isinstance(content, list):
+        return content
+
+    text_type = "output_text" if role == "assistant" else "input_text"
+    parts: list[Any] = []
+    for part in content:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "text":
+            parts.append({"type": text_type, "text": part.get("text", "")})
+        elif kind == "image_url":
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else image
+            detail = (image.get("detail") if isinstance(image, dict) else None) or "auto"
+            parts.append({"type": "input_image", "image_url": url, "detail": detail})
+        elif kind == "file":
+            file = part.get("file") or {}
+            fields = {key: file[key] for key in ("file_id", "file_data", "filename") if key in file}
+            parts.append({"type": "input_file", **fields})
         else:
-            converted.append(tool)
-    return converted
+            parts.append(part)
+    return parts
 
 
 def _messages_to_responses_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Convert chat/completions messages to Responses ``input`` items.
-
-    - ``role="tool"`` result → ``function_call_output`` keyed by ``call_id``,
-    - assistant ``tool_calls`` → ``function_call`` items (plus a message item when
-      the assistant turn also carried text),
-    - every other message → a role/content message item.
-    """
-    items: list[dict[str, Any]] = []
-    for message in messages:
-        role = message.get("role")
-
-        if role == "tool":
-            content = message.get("content")
-            items.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": message.get("tool_call_id"),
-                    "output": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
-                }
-            )
-            continue
-
-        if role == "assistant" and message.get("tool_calls"):
-            text = message.get("content")
-            if isinstance(text, str) and text:
-                items.append({"role": "assistant", "content": text})
-            for tool_call in message["tool_calls"]:
-                function = tool_call.get("function", {})
-                arguments = function.get("arguments")
-                items.append(
-                    {
-                        "type": "function_call",
-                        "call_id": tool_call.get("id"),
-                        "name": function.get("name"),
-                        "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
-                    }
-                )
-            continue
-
-        content = message.get("content")
-        items.append({"role": role, "content": content if content is not None else ""})
-    return items
+    """Convert chat/completions messages to Responses ``input`` message items."""
+    return [
+        {
+            "role": m.get("role"),
+            "content": _to_responses_content(m.get("content"), m.get("role")) if m.get("content") is not None else "",
+        }
+        for m in messages
+    ]
 
 
 def _inject_schema_into_input(input_items: list[dict[str, Any]], schema: dict[str, Any]) -> list[dict[str, Any]]:
@@ -149,8 +165,11 @@ def _inject_schema_into_input(input_items: list[dict[str, Any]], schema: dict[st
     """
     schema_msg = (
         f"\n\nYou must respond with valid JSON matching this schema:\n"
-        f"{json.dumps(schema, indent=2, ensure_ascii=False)}"
+        f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
     )
+    on_turn = with_schema_on_turn(input_items, schema_msg)
+    if on_turn is not None:
+        return on_turn
     items = [dict(item) for item in input_items]
     for item in items:
         if not isinstance(item.get("content"), str):
@@ -180,6 +199,7 @@ class OpenAIResponsesLLM(LLMInterface):
         timeout: float | None = None,
         extra_body: dict[str, Any] | None = None,
         default_headers: dict[str, str] | None = None,
+        cache_affinity: str | None = None,
         **kwargs: Any,
     ):
         """Initialize the Responses provider.
@@ -196,6 +216,9 @@ class OpenAIResponsesLLM(LLMInterface):
             extra_body: Extra body params merged into every request.
             default_headers: Custom headers passed to the OpenAI SDK client (for
                 operators routing through proxies / request-tracing middleware).
+            cache_affinity: Backend prompt-cache pinning mode — "none" (default),
+                "openai_prompt_cache_key", "xai_conv_id" or "auto". See
+                ``engine/cache_affinity.py``.
             **kwargs: Additional provider-specific parameters (e.g. ``openai_service_tier``).
         """
         super().__init__(provider, api_key, base_url, model, reasoning_effort, **kwargs)
@@ -208,13 +231,20 @@ class OpenAIResponsesLLM(LLMInterface):
         self.openai_service_tier = kwargs.get("openai_service_tier")
         self._config_extra_body = extra_body or {}
         self.default_headers = default_headers
-        self.timeout = timeout or float(os.getenv(ENV_LLM_TIMEOUT, str(DEFAULT_LLM_TIMEOUT)))
+        self.timeout = timeout or get_config().llm_timeout
+        # Resolved once: base_url never changes after construction, and a typo
+        # in the mode should fail at startup, not on the first call.
+        self._cache_affinity: CacheAffinityMode = resolve_cache_affinity(
+            parse_cache_affinity(cache_affinity), self.provider, self.base_url
+        )
 
         # Manual retries (max_retries=0). Extract query params from base_url so an
         # Azure-style ``?api-version=`` is forwarded as a default query param.
-        client_kwargs: dict[str, Any] = {"api_key": self.api_key, "max_retries": 0}
-        if self.default_headers:
-            client_kwargs["default_headers"] = self.default_headers
+        client_kwargs: dict[str, Any] = {
+            "api_key": openai_api_key(self.api_key),
+            "max_retries": 0,
+            "default_headers": with_openai_compatible_user_agent(self.default_headers),
+        }
         if self.base_url:
             parsed = urlparse(self.base_url)
             if parsed.query:
@@ -225,7 +255,9 @@ class OpenAIResponsesLLM(LLMInterface):
             else:
                 client_kwargs["base_url"] = self.base_url
         if self.timeout:
-            client_kwargs["timeout"] = self.timeout
+            # Per-phase so the connect leg is capped independently (issue #3881), built with
+            # openai's own Timeout so it works on openai 3.x (httpx2) and 2.x (httpx) (#7065).
+            client_kwargs["timeout"] = build_sdk_timeout(self.timeout, Timeout)
 
         self._client = AsyncOpenAI(**client_kwargs)
         logger.info(
@@ -234,9 +266,13 @@ class OpenAIResponsesLLM(LLMInterface):
         )
 
     def _supports_reasoning_model(self) -> bool:
-        """Whether the model is an OpenAI reasoning model (gpt-5.x, o1, o3)."""
+        """Whether the model is an OpenAI reasoning model (gpt-5.x, gpt-6, o1, o3)."""
         model_lower = self.model.lower()
-        return any(x in model_lower for x in ["gpt-5", "o1", "o3"])
+        return any(x in model_lower for x in ["gpt-5", "gpt-6", "o1", "o3"])
+
+    def supports_vision(self) -> bool:
+        """OpenAI's own Responses API — every model it serves reads images."""
+        return True
 
     async def verify_connection(self) -> None:
         """Verify configuration with a minimal Responses call."""
@@ -282,15 +318,18 @@ class OpenAIResponsesLLM(LLMInterface):
         )
 
     @staticmethod
-    def _raise_if_truncated(response: Any) -> None:
-        """Map a ``max_output_tokens`` truncation to ``OutputTooLongError``."""
+    def _raise_if_incomplete(response: Any) -> None:
+        """Map an incomplete reply: a token cap to ``OutputTooLongError``, a content block
+        to ``ProviderContentPolicyError`` (permanent, so it is never retried — #6503)."""
         if getattr(response, "status", None) != "incomplete":
             return
-        details = getattr(response, "incomplete_details", None)
-        if getattr(details, "reason", None) == "max_output_tokens":
+        reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        if reason == "max_output_tokens":
             raise OutputTooLongError(
                 "LLM output exceeded token limits. Input may need to be split into smaller chunks."
             )
+        if reason == "content_filter":
+            raise ProviderContentPolicyError("Provider blocked the request (reason=content_filter); not retrying")
 
     def _record_success(
         self,
@@ -301,9 +340,8 @@ class OpenAIResponsesLLM(LLMInterface):
         span_messages: list[dict[str, Any]],
         response_content: Any,
         finish_reason: str,
-        tool_calls_dict: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Record metrics + a trace span for a successful call (shared by both paths)."""
+        """Record metrics + a trace span for a successful call."""
         get_metrics_collector().record_llm_call(
             provider=self.provider,
             model=self.model,
@@ -330,8 +368,16 @@ class OpenAIResponsesLLM(LLMInterface):
             finish_reason=finish_reason,
             error=None,
             cached_tokens=usage.cached_tokens,
-            tool_calls=tool_calls_dict,
+            thoughts_tokens=usage.thoughts_tokens,
         )
+
+    async def _create_response(self, params: dict[str, Any]) -> Any:
+        """Send one Responses request and return the final response object.
+
+        The hook subclasses override to change transport (``chatgpt`` streams
+        and swaps the bearer token per call); everything around it stays shared.
+        """
+        return await self._client.responses.create(**params)
 
     async def _run_with_retries(
         self,
@@ -354,16 +400,21 @@ class OpenAIResponsesLLM(LLMInterface):
         """
         last_exception: Exception | None = None
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             try:
                 async with attempt_context() if attempt_context is not None else nullcontext():
                     set_stage(f"llm.{self.provider}.{scope}.attempt={attempt + 1}/{max_retries + 1}")
-                    response = await self._client.responses.create(**params)
+                    # Wall-clock cap: the SDK's timeout is per phase and its read timeout restarts
+                    # on every byte, so an upstream trickling keep-alive whitespace never trips it
+                    # and the call pins its worker slot forever (#4763).
+                    response = await asyncio.wait_for(self._create_response(params), timeout=self.timeout)
                 usage = self._extract_usage(response)
                 stash_response_usage(
                     LLMResponseUsage(
                         input_tokens=usage.input_tokens,
                         output_tokens=usage.output_tokens,
                         cached_tokens=usage.cached_tokens,
+                        thoughts_tokens=usage.thoughts_tokens,
                     )
                 )
                 return parse(response)
@@ -376,20 +427,36 @@ class OpenAIResponsesLLM(LLMInterface):
                     f"{str(e)[:200]}"
                 )
                 if attempt < max_retries:
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=params["input"],
+                        error=e,
+                        started=attempt_started,
+                    )
                     await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                     continue
                 raise
 
-            except APIConnectionError as e:
+            except (APIConnectionError, TimeoutError, RetryableResponsesError) as e:
                 last_exception = e
                 status_code = getattr(e, "status_code", None) or getattr(
                     getattr(e, "response", None), "status_code", None
                 )
                 logger.warning(
-                    f"APIConnectionError ({self.provider}/{self.model}, scope={scope}, HTTP {status_code}, "
-                    f"attempt {attempt + 1}/{max_retries + 1}): {str(e)[:200]}"
+                    f"Connection error ({self.provider}/{self.model}, scope={scope}, HTTP {status_code}, "
+                    f"attempt {attempt + 1}/{max_retries + 1}): {describe_llm_error(e)}"
                 )
                 if attempt < max_retries:
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=params["input"],
+                        error=e,
+                        started=attempt_started,
+                    )
                     await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                     continue
                 raise
@@ -410,9 +477,15 @@ class OpenAIResponsesLLM(LLMInterface):
                         f"APIStatusError ({self.provider}/{self.model}, scope={scope}, "
                         f"attempt {attempt + 1}/{max_retries + 1}): HTTP {e.status_code}"
                     )
-                    backoff = min(initial_backoff * (2**attempt), max_backoff)
-                    jitter = backoff * 0.2 * (2 * (time.time() % 1) - 1)
-                    await asyncio.sleep(backoff + jitter)
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=params["input"],
+                        error=e,
+                        started=attempt_started,
+                    )
+                    await asyncio.sleep(jittered_backoff(attempt, initial_backoff, max_backoff))
                     continue
                 logger.error(
                     f"API error after {max_retries + 1} attempts "
@@ -436,12 +509,10 @@ class OpenAIResponsesLLM(LLMInterface):
         max_backoff: float = 60.0,
         skip_validation: bool = False,
         strict_schema: bool = False,
-        return_usage: bool = False,
-        cached_prefix: str | None = None,
         attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> Any:
+    ) -> LLMCallResult:
         """Make a Responses API call with retry logic (see ``LLMInterface.call``)."""
-        start_time = time.time()
+        start_time = time.perf_counter()
         is_reasoning_model = self._supports_reasoning_model()
 
         input_items = _messages_to_responses_input(messages)
@@ -461,9 +532,6 @@ class OpenAIResponsesLLM(LLMInterface):
             params["reasoning"] = {"effort": self.reasoning_effort}
         if self.openai_service_tier:
             params["service_tier"] = self.openai_service_tier
-        if self._config_extra_body:
-            params["extra_body"] = {**self._config_extra_body}
-
         # Structured output: strict grammar-enforced schema, or the soft
         # schema-in-prompt + json_object fallback.
         if response_format is not None and hasattr(response_format, "model_json_schema"):
@@ -477,21 +545,34 @@ class OpenAIResponsesLLM(LLMInterface):
                     }
                 }
             else:
-                schema = response_format.model_json_schema()
+                schema = provider_json_schema(response_format)
                 params["input"] = _ensure_json_word_in_user_message(_inject_schema_into_input(input_items, schema))
                 params["text"] = {"format": {"type": "json_object"}}
 
+        # After the schema is set: a configured {"text": {"verbosity": ...}} or
+        # {"reasoning": {"summary": ...}} adds to Hindsight's object instead of replacing it (#6640).
+        if self._config_extra_body:
+            params["extra_body"] = merge_extra_body(params, self._config_extra_body)
+
         apply_bank_attribution(params)
+        # Per-operation prompt_cache_key (#7459), after the extra_body merge so an
+        # operator-set key there still wins. Built once before the retry loop, so
+        # every attempt of a call carries the same key, as on chat/completions.
+        apply_cache_affinity(params, self._cache_affinity)
+        # opencode-go's /v1/responses requires x-opencode-session the same way
+        # /v1/chat/completions does (#4071); the host check inside decides.
+        apply_opencode_session(params, base_url=self.base_url)
 
         def parse(response: Any) -> Any:
-            self._raise_if_truncated(response)
+            self._raise_if_incomplete(response)
             usage = self._extract_usage(response)
-            duration = time.time() - start_time
-            content = _strip_reasoning_tags(response.output_text or "")
+            duration = time.perf_counter() - start_time
+            content = _strip_reasoning_tags(_reply_text(response))
 
             if response_format is not None:
-                json_data = json.loads(_strip_code_fences(content))
-                result: Any = json_data if skip_validation else response_format.model_validate(json_data)
+                # _raise_if_incomplete above already failed a cut-off reply, so this one is whole
+                # and a small slip in it is repaired rather than retried (#7231).
+                result: Any = parse_json_reply(content, response_format, skip_validation=skip_validation)
             else:
                 result = content
 
@@ -508,126 +589,7 @@ class OpenAIResponsesLLM(LLMInterface):
                     f"slow llm call: scope={scope}, model={self.provider}/{self.model}, "
                     f"input_tokens={usage.input_tokens}, output_tokens={usage.output_tokens}, time={duration:.3f}s"
                 )
-            return (result, usage) if return_usage else result
-
-        return await self._run_with_retries(
-            params,
-            scope=scope,
-            parse=parse,
-            max_retries=max_retries,
-            initial_backoff=initial_backoff,
-            max_backoff=max_backoff,
-            attempt_context=attempt_context,
-        )
-
-    async def call_with_tools(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        max_completion_tokens: int | None = None,
-        temperature: float | None = None,
-        scope: str = "tools",
-        max_retries: int = 5,
-        initial_backoff: float = 1.0,
-        max_backoff: float = 30.0,
-        tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_AUTO,
-        cached_prefix: str | None = None,
-        cached_prefix_message_count: int = 0,
-        attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> LLMToolCallResult:
-        """Make a Responses API call with tools (see ``LLMInterface.call_with_tools``).
-
-        Unlike chat/completions, ``reasoning`` and ``tools`` are sent together —
-        the reason this provider exists.
-        """
-        start_time = time.time()
-        is_reasoning_model = self._supports_reasoning_model()
-
-        responses_tools = _tools_to_responses(tools)
-
-        request_tool_choice: str | dict[str, Any] | None
-        if tool_choice.mode is LLMToolChoiceMode.NAMED:
-            forced_name = tool_choice.selected_function_name
-            filtered = [tool for tool in responses_tools if tool.get("name") == forced_name]
-            if len(filtered) != 1:
-                raise ValueError(
-                    f"Named tool_choice must reference exactly one declared tool; "
-                    f"found {len(filtered)} definitions for {forced_name!r}"
-                )
-            responses_tools = filtered
-            request_tool_choice = {"type": "function", "name": forced_name}
-        elif tool_choice.mode is LLMToolChoiceMode.AUTO:
-            request_tool_choice = None
-        else:
-            request_tool_choice = tool_choice.mode.value
-
-        params: dict[str, Any] = {
-            "model": self.model,
-            "input": _messages_to_responses_input(messages),
-            "tools": responses_tools,
-            "store": False,
-        }
-        if request_tool_choice is not None:
-            params["tool_choice"] = request_tool_choice
-        if max_completion_tokens is not None:
-            params["max_output_tokens"] = max_completion_tokens
-        if temperature is not None and not is_reasoning_model:
-            params["temperature"] = temperature
-        # Only when the operator configured a level: unset means the model runs at the
-        # Responses API's own default effort rather than one Hindsight picked.
-        if is_reasoning_model and self.reasoning_effort is not None:
-            params["reasoning"] = {"effort": self.reasoning_effort}
-        if self.openai_service_tier:
-            params["service_tier"] = self.openai_service_tier
-        if self._config_extra_body:
-            params["extra_body"] = {**self._config_extra_body}
-
-        apply_bank_attribution(params)
-
-        def parse(response: Any) -> LLMToolCallResult:
-            self._raise_if_truncated(response)
-            usage = self._extract_usage(response)
-            duration = time.time() - start_time
-
-            tool_calls: list[LLMToolCall] = []
-            for item in getattr(response, "output", None) or []:
-                if getattr(item, "type", None) != "function_call":
-                    continue
-                raw_args = getattr(item, "arguments", "") or ""
-                try:
-                    arguments = json.loads(raw_args) if raw_args else {}
-                except json.JSONDecodeError:
-                    arguments = {"_raw": raw_args}
-                tool_calls.append(
-                    LLMToolCall(id=getattr(item, "call_id", None), name=getattr(item, "name", ""), arguments=arguments)
-                )
-
-            content = response.output_text or None
-            finish_reason = "tool_calls" if tool_calls else getattr(response, "status", "completed")
-
-            self._record_success(
-                scope=scope,
-                usage=usage,
-                duration=duration,
-                span_messages=params["input"],
-                response_content=content,
-                finish_reason=finish_reason,
-                tool_calls_dict=(
-                    [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls]
-                    if tool_calls
-                    else None
-                ),
-            )
-
-            return LLMToolCallResult(
-                content=content,
-                tool_calls=tool_calls,
-                finish_reason=finish_reason,
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cached_tokens=usage.cached_tokens,
-                thoughts_tokens=usage.thoughts_tokens,
-            )
+            return LLMCallResult(content=result, usage=usage)
 
         return await self._run_with_retries(
             params,

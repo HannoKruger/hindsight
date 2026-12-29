@@ -1,13 +1,17 @@
-"""Tests for cooperative recall/reflect cancellation on client disconnect (#2122).
+"""Tests for cancelling an abandoned request on client disconnect (#2122, #4526).
 
 Layers covered:
 - the ``CancellationToken`` primitive,
 - ``RequestContext`` integration (the carrier the engine checks at boundaries),
 - ``run_cancellable_on_disconnect`` (reads the scope token, maps cancel -> 499),
+- ``run_task_cancellable_on_disconnect``, the hard variant the sync retain uses
+  because its wall time sits inside one await where no checkpoint gets a turn,
 - ``ClientDisconnectCancellationMiddleware``, including the critical regression
   test that it still fires **behind a BaseHTTPMiddleware** — the exact condition
   under which ``Request.is_disconnected()`` silently never fires and the original
-  #2127 implementation did nothing.
+  #2127 implementation did nothing,
+- the retain route end to end at the ASGI layer, the only level where a disconnect
+  can actually be delivered.
 """
 
 import asyncio
@@ -21,8 +25,13 @@ from hindsight_api.api.disconnect import (
     _should_monitor,
     get_scope_cancellation_token,
 )
-from hindsight_api.api.http import _CLIENT_CLOSED_REQUEST_STATUS_CODE, run_cancellable_on_disconnect
+from hindsight_api.api.http import (
+    _CLIENT_CLOSED_REQUEST_STATUS_CODE,
+    run_cancellable_on_disconnect,
+    run_task_cancellable_on_disconnect,
+)
 from hindsight_api.cancellation import CancellationToken, OperationCancelledError
+from hindsight_api.metrics import OperationOutcome, _outcome_of_error
 from hindsight_api.models import RequestContext
 
 _TEST_TIMEOUT_SECONDS = 3.0
@@ -86,12 +95,33 @@ def test_request_context_raises_when_token_fired():
 # --- _should_monitor path gating ------------------------------------------------
 
 
-def test_should_monitor_only_recall_and_reflect():
-    assert _should_monitor("/v1/default/banks/b/memories/recall") is True
-    assert _should_monitor("/v1/default/banks/b/reflect") is True
-    assert _should_monitor("/v1/default/banks/b/memories") is False
-    assert _should_monitor("/health") is False
-    assert _should_monitor("/v1/default/banks/b/memories/recall/extra") is False
+def _scope(path: str, method: str = "POST") -> dict:
+    return {"type": "http", "path": path, "method": method}
+
+
+def test_should_monitor_recall_reflect_and_retain():
+    assert _should_monitor(_scope("/v1/default/banks/b/memories/recall")) is True
+    assert _should_monitor(_scope("/v1/default/banks/b/reflect")) is True
+    # The retain POST: a sync retain runs inline and must be cancellable (#4526).
+    assert _should_monitor(_scope("/v1/default/banks/b/memories")) is True
+    # Same path, different operation: DELETE clears a bank and is not a retain.
+    assert _should_monitor(_scope("/v1/default/banks/b/memories", method="DELETE")) is False
+    assert _should_monitor(_scope("/health", method="GET")) is False
+    assert _should_monitor(_scope("/v1/default/banks/b/memories/recall/extra")) is False
+    # The upload path stays out: its body is streamed, not a small JSON doc.
+    assert _should_monitor(_scope("/v1/default/banks/b/files/retain")) is False
+    # The graph read behind the control plane's Memories tabs, abandoned on every
+    # tab switch.
+    assert _should_monitor(_scope("/v1/default/banks/b/graph", method="GET")) is True
+    # The observation tree behind the Observations tab: every observation of the bank (#7029).
+    assert _should_monitor(_scope("/v1/default/banks/b/observations/tree", method="GET")) is True
+    # Knowledge-bank search, but not a memory bank path that happens to end the same way.
+    assert _should_monitor(_scope("/v1/default/knowledge-banks/b/search")) is True
+    assert _should_monitor(_scope("/v1/default/banks/b/search")) is False
+    # Page and mental-model search, plus the deprecated page-search alias (#7213).
+    assert _should_monitor(_scope("/v1/default/banks/b/pages/search", method="GET")) is True
+    assert _should_monitor(_scope("/v1/default/banks/b/knowledge-base/search", method="GET")) is True
+    assert _should_monitor(_scope("/v1/default/banks/b/mental-models/search", method="GET")) is True
 
 
 # --- run_cancellable_on_disconnect ----------------------------------------------
@@ -144,6 +174,40 @@ async def test_run_cancellable_wires_scope_token_and_maps_to_499():
     assert ctx.cancellation is token
 
 
+async def test_run_cancellable_stops_work_that_reaches_no_checkpoint():
+    """A reflect parked in one long provider call must stop when the client leaves.
+
+    The closing ``done`` call and the provider's retries are awaits with no
+    checkpoint between them; an abandoned reflect sat there ~270s until the wall
+    timeout (#5128). The task must be cancelled outright and its ``finally`` run.
+    """
+    token = CancellationToken()
+    ctx = RequestContext()
+    req = _ScopeRequest({SCOPE_CANCELLATION_TOKEN: token})
+    unwound = asyncio.Event()
+
+    async def work() -> str:
+        try:
+            await asyncio.sleep(3600)  # one long await, no checkpoints
+            return "answer"
+        finally:
+            unwound.set()
+
+    async def fire_soon():
+        await asyncio.sleep(0.02)
+        token.cancel("client disconnected")
+
+    asyncio.create_task(fire_soon())
+    with pytest.raises(HTTPException) as exc:
+        await asyncio.wait_for(
+            run_cancellable_on_disconnect(req, ctx, work(), operation="reflect", bank_id="b1"),
+            timeout=_TEST_TIMEOUT_SECONDS,
+        )
+    assert exc.value.status_code == _CLIENT_CLOSED_REQUEST_STATUS_CODE
+    assert exc.value.detail == "client disconnected"
+    assert unwound.is_set(), "the cancelled task was abandoned instead of awaited"
+
+
 # --- Middleware ASGI integration (the regression that matters) ------------------
 
 
@@ -166,7 +230,9 @@ def _build_app(*, with_base_http_middleware: bool) -> tuple[FastAPI, asyncio.Eve
                 while True:
                     ctx.raise_if_cancelled()
                     await asyncio.sleep(0.005)
-            except OperationCancelledError:
+            except (OperationCancelledError, asyncio.CancelledError):
+                # Either stop counts: the checkpoint, or the task being cancelled
+                # outright, whichever sees the tripped token first.
                 cancelled.set()
                 raise
 
@@ -283,3 +349,245 @@ async def test_middleware_completes_normally_when_no_disconnect():
     # monitored path => token attached, request completed 200
     assert isinstance(token_seen["t"], CancellationToken)
     assert any(m.get("status") == 200 for m in sent if m["type"] == "http.response.start")
+
+
+# --- run_task_cancellable_on_disconnect (sync retain, #4526) --------------------
+
+
+async def test_run_task_cancellable_returns_result_when_no_token():
+    async def work() -> str:
+        return "ok"
+
+    result = await run_task_cancellable_on_disconnect(_ScopeRequest({}), work(), operation="retain", bank_id="b1")
+    assert result == "ok"
+
+
+async def test_run_task_cancellable_stops_work_that_reaches_no_checkpoint():
+    """The point of the hard variant: no checkpoint is reached, yet the work stops.
+
+    A sync retain spends its wall time parked on the LLM semaphore and the provider
+    response, so a cooperative checkpoint never gets a turn. The task must be
+    cancelled outright, and its ``finally`` must still run.
+    """
+    token = CancellationToken()
+    req = _ScopeRequest({SCOPE_CANCELLATION_TOKEN: token})
+    unwound = asyncio.Event()
+
+    async def work() -> str:
+        try:
+            await asyncio.sleep(3600)  # one long await, no checkpoints
+            return "committed"
+        finally:
+            unwound.set()
+
+    async def fire_soon():
+        await asyncio.sleep(0.02)
+        token.cancel("client disconnected")
+
+    asyncio.create_task(fire_soon())
+    with pytest.raises(HTTPException) as exc:
+        await asyncio.wait_for(
+            run_task_cancellable_on_disconnect(req, work(), operation="retain", bank_id="b1"),
+            timeout=_TEST_TIMEOUT_SECONDS,
+        )
+    assert exc.value.status_code == _CLIENT_CLOSED_REQUEST_STATUS_CODE
+    assert exc.value.detail == "client disconnected"
+    # Counted as abandoned, not as a failed operation (#5946).
+    assert _outcome_of_error(exc.value) is OperationOutcome.CANCELLED
+    assert unwound.is_set(), "the cancelled task was abandoned instead of awaited"
+
+
+async def test_run_task_cancellable_does_not_orphan_the_work_when_cancelled_from_above():
+    """Server shutdown (or any deadline above us) must take the retain down with it.
+
+    ``asyncio.wait`` does not propagate its own cancellation to what it waits on, so
+    without the teardown the work would keep running with nobody left to answer it.
+    """
+    token = CancellationToken()
+    req = _ScopeRequest({SCOPE_CANCELLATION_TOKEN: token})
+    running = asyncio.Event()
+    unwound = asyncio.Event()
+
+    async def work() -> str:
+        running.set()
+        try:
+            await asyncio.sleep(3600)
+            return "committed"
+        finally:
+            unwound.set()
+
+    outer = asyncio.ensure_future(run_task_cancellable_on_disconnect(req, work(), operation="retain", bank_id="b1"))
+    await asyncio.wait_for(running.wait(), timeout=_TEST_TIMEOUT_SECONDS)
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    await asyncio.wait_for(unwound.wait(), timeout=_TEST_TIMEOUT_SECONDS)
+
+
+async def test_run_task_cancellable_propagates_work_errors():
+    token = CancellationToken()
+    req = _ScopeRequest({SCOPE_CANCELLATION_TOKEN: token})
+
+    async def work() -> str:
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        await run_task_cancellable_on_disconnect(req, work(), operation="retain", bank_id="b1")
+
+
+# --- The whole route, end to end (#4526) ----------------------------------------
+
+
+async def _assert_route_answers_499_and_stops(
+    memory,
+    monkeypatch,
+    *,
+    engine_method: str,
+    path: str,
+    body: bytes,
+    method: str = "POST",
+    target: object | None = None,
+    query_string: bytes = b"",
+) -> RequestContext | None:
+    """Drive the real app at the ASGI layer (the only level where a disconnect can be
+    delivered), with the engine call stubbed out as one long await, and hang up.
+
+    Returns the ``request_context`` the stubbed engine call received, if any."""
+    from hindsight_api.api import create_app
+
+    app = create_app(memory, initialize_memory=False)
+    started = asyncio.Event()
+    unwound = asyncio.Event()
+
+    seen_context: list[RequestContext] = []
+
+    async def never_finishes(*args, **kwargs):
+        if isinstance(kwargs.get("request_context"), RequestContext):
+            seen_context.append(kwargs["request_context"])
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            unwound.set()
+
+    monkeypatch.setattr(target or memory, engine_method, never_finishes)
+
+    body_sent = False
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": method,
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": query_string,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+    }
+    await asyncio.wait_for(app(scope, receive, send), timeout=10.0)
+
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    assert start["status"] == _CLIENT_CLOSED_REQUEST_STATUS_CODE
+    assert unwound.is_set(), "the abandoned operation kept running after the client left"
+    return seen_context[0] if seen_context else None
+
+
+async def test_sync_retain_route_answers_499_and_stops_the_work(memory, monkeypatch):
+    """A sync retain whose client hangs up must stop, not run to completion.
+
+    The stub is the shape of a retain parked on the LLM semaphore, which is where
+    the 1880s run in #4526 sat.
+    """
+    await _assert_route_answers_499_and_stops(
+        memory,
+        monkeypatch,
+        engine_method="retain_batch_async",
+        path="/v1/default/banks/disconnect-probe/memories",
+        body=b'{"items": [{"content": "Alice works at Google"}], "async": false}',
+    )
+
+
+async def test_reflect_route_answers_499_and_stops_the_work(memory, monkeypatch):
+    """A reflect whose client hangs up must stop, even inside one long await.
+
+    The stub is the shape of a reflect stuck in its closing call and the
+    provider's retries, which ran ~270s past the disconnect in #5128.
+    """
+    await _assert_route_answers_499_and_stops(
+        memory,
+        monkeypatch,
+        engine_method="reflect_async",
+        path="/v1/default/banks/disconnect-probe/reflect",
+        body=b'{"query": "Where does Alice work?"}',
+    )
+
+
+async def test_graph_route_answers_499_and_stops_the_work(memory, monkeypatch):
+    """A graph read whose client hangs up must stop, not build a multi-MB answer for nobody.
+
+    The control plane cancels it on every Memories tab switch; left running, it competes
+    with the read for the tab the user switched to.
+    """
+    await _assert_route_answers_499_and_stops(
+        memory,
+        monkeypatch,
+        engine_method="get_graph_data",
+        path="/v1/default/banks/disconnect-probe/graph",
+        body=b"",
+        method="GET",
+    )
+
+
+async def test_kb_search_route_answers_499_and_stops_the_work(memory, monkeypatch):
+    """A knowledge-bank search whose client hangs up must stop, not finish for nobody."""
+    from hindsight_api.knowledge.service import get_knowledge_service
+
+    await _assert_route_answers_499_and_stops(
+        memory,
+        monkeypatch,
+        engine_method="search",
+        path="/v1/default/knowledge-banks/disconnect-probe/search",
+        body=b'{"query": "anything"}',
+        target=get_knowledge_service(memory),
+    )
+
+
+@pytest.mark.parametrize(
+    ("engine_method", "path"),
+    [
+        ("search_pages", "/v1/default/banks/disconnect-probe/pages/search"),
+        ("search_pages", "/v1/default/banks/disconnect-probe/knowledge-base/search"),
+        ("search_mental_models", "/v1/default/banks/disconnect-probe/mental-models/search"),
+    ],
+)
+async def test_page_search_route_answers_499_and_stops_the_work(memory, monkeypatch, engine_method, path):
+    """A page or mental-model search whose client hangs up must stop, not finish for nobody (#7213)."""
+    request_context = await _assert_route_answers_499_and_stops(
+        memory,
+        monkeypatch,
+        engine_method=engine_method,
+        path=path,
+        body=b"",
+        method="GET",
+        query_string=b"q=anything",
+    )
+    # The token also reaches the request context, so engine work run under it (an extension
+    # wrapping the search with a recall, say) stops at its own checkpoints.
+    assert request_context is not None
+    token = request_context.cancellation
+    assert token is not None and token.cancelled

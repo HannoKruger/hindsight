@@ -14,20 +14,26 @@
  *   4. progressively DEEPEN: ingest the next batch of not-yet-ingested commits individually with
  *      their full diffs, NEWEST first (recent decisions matter most), up to DIFF_BATCH per run and
  *      DEEPEN_DIFF_TARGET total — full precision arrives across sessions without a big-bang ingest
- *   5. drain this run's extractions, then create the knowledge pages if the bank has none —
+ *   5. drain this run's extractions, then create the pages if the bank has none —
  *      pages-last makes `syncStatus().synced` a real completion marker
  *
- * A per-bank lock file makes concurrent session starts a no-op (stale locks expire).
+ * A per-bank heartbeat lease makes concurrent session starts a no-op. It is released once this
+ * run's own work drains, before the bounded wait for the whole bank to settle (#7237).
  */
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deriveBankId } from "./core/bank";
+import { bankProjectName, deriveBankIdOrSkip } from "./core/bank";
 import { ingestChats } from "./core/chat";
 import { applyBankConfig, loadConfig } from "./core/config";
-import { commitsSince, gitHeadSha, ingestGitLog, repoNameOf, retainCommit } from "./core/git";
+import { commitsSince, repoNameOf, retainCommit, syncGitLog } from "./core/git";
 import { SURVEY_DOC_IDS } from "./core/survey";
+import {
+  acquireLease,
+  heartbeatLease,
+  LEASE_HEARTBEAT_MS,
+  releaseLease,
+} from "./core/survey-lease";
 import { buildPageTrigger } from "./core/missions";
 import { HindsightClient } from "./core/hindsight";
 import { DEEPEN_DIFF_TARGET } from "./core/status";
@@ -37,9 +43,9 @@ import { getHarness, HARNESS_NAMES } from "./harness/registry";
 import { diag } from "./core/diag";
 import { buildRetainStamp } from "./core/retain-stamp";
 import { describeError, log as plog, setLogLevel } from "./core/log";
+import { commandHeaders } from "./core/header-command";
 
 const DIFF_BATCH = 50; // per-run cap on per-commit diff ingestion (bounded session cost)
-const LOCK_STALE_MS = 30 * 60 * 1000;
 
 function arg(name: string, def?: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -48,9 +54,16 @@ function arg(name: string, def?: string): string | undefined {
 }
 
 const REPO = arg("repo");
-const cfg0 = loadConfig({ harness: arg("harness") ?? undefined, path: arg("config") });
+// The flags fold in BEFORE bank resolution so the keyless-Cloud gate sees the server actually used.
+const cfg0 = {
+  ...loadConfig({ harness: arg("harness") ?? undefined, path: arg("config") }),
+  ...(arg("api-url") ? { apiUrl: arg("api-url")! } : {}),
+  ...(arg("api-token") ? { apiToken: arg("api-token")! } : {}),
+};
 const BANK =
-  arg("bank") ?? (REPO ? deriveBankId(cfg0, REPO, arg("harness") ?? cfg0.harness) : cfg0.bankId);
+  arg("bank") ??
+  (REPO ? deriveBankIdOrSkip(cfg0, REPO, arg("harness") ?? cfg0.harness) : cfg0.bankId) ??
+  undefined;
 const resolved0 = BANK
   ? applyBankConfig(cfg0, BANK, REPO ?? undefined)
   : { cfg: cfg0, bankId: BANK };
@@ -61,6 +74,11 @@ if (cfg.disabled) {
   process.exit(0);
 }
 const HARNESS = arg("harness") ?? cfg0.harness;
+// The repository name the seeded pages are scoped to — see the `project` option below.
+// `resolved0.bankId !== BANK` means a `banks.<id>.bank` rename redirected this run, and several
+// repos may be renamed onto one destination, so the repo cannot claim to name it.
+const PAGE_PROJECT =
+  REPO && resolved0.bankId === BANK ? bankProjectName(cfg, REPO, undefined, HARNESS) : undefined;
 const API_URL = arg("api-url") ?? cfg.apiUrl;
 const API_TOKEN = arg("api-token") ?? cfg.apiToken;
 const CONV = arg("conversations");
@@ -86,44 +104,24 @@ const log = (m: string) => {
   plog.info("deepen", m);
 };
 
-// ── per-bank lock: concurrent session starts must not double-ingest ─────────────
-// Scratch, not state: the lock only guards against concurrent double-ingest cost. In the OS
-// temp dir so ~/.hindsight holds ONLY the config file (a reboot clearing it is harmless).
-const LOCK_DIR = join(tmpdir(), "hindsight-coding-agent");
-const LOCK = join(LOCK_DIR, `deepen-${encodeURIComponent(FINAL_BANK ?? "")}.lock`);
-
-function acquireLock(): boolean {
-  try {
-    const held = JSON.parse(readFileSync(LOCK, "utf8")) as { pid?: number; ts?: number };
-    if (held.ts && Date.now() - held.ts < LOCK_STALE_MS) {
-      // TTL alone is not enough: a killed run would block its bank for LOCK_STALE_MS. The lock
-      // already records the holder's pid — if that process is gone, the lock is stale NOW.
-      let holderAlive = false;
-      if (held.pid) {
-        try {
-          process.kill(held.pid, 0);
-          holderAlive = true;
-        } catch {
-          /* ESRCH: holder is dead — treat as stale */
-        }
-      }
-      if (holderAlive) return false; // live run in progress
-    }
-  } catch {
-    /* no/invalid lock — free */
-  }
-  try {
-    mkdirSync(LOCK_DIR, { recursive: true });
-    writeFileSync(LOCK, JSON.stringify({ pid: process.pid, ts: Date.now() }));
-    return true;
-  } catch {
-    return false;
-  }
-}
+// ── per-bank lease: concurrent session starts must not double-ingest ─────────────
+// Scratch, not state: in the OS temp dir so ~/.hindsight holds ONLY the config file. A heartbeat
+// keeps the lease live for however long the run takes; a dead run's lease goes stale in seconds.
+// Previously a pid + 30-minute TTL file: a run longer than 30 minutes lost it to the next session
+// start and two runs ingested the same bank at once (#4569). Same lease as the survey's.
+const LEASE_ROOT = join(tmpdir(), "hindsight-coding-agent", "deepen");
+const lease = acquireLease(LEASE_ROOT, encodeURIComponent(FINAL_BANK ?? ""));
+const heartbeat = lease
+  ? setInterval(() => {
+      // Lost the lease (the machine slept past the stale window and another run took it): stop
+      // here — deepen is resumable, the new holder finishes the work.
+      if (!heartbeatLease(lease)) process.exit(0);
+    }, LEASE_HEARTBEAT_MS).unref()
+  : undefined;
 
 async function main() {
-  if (!acquireLock()) {
-    log(`deepen: another run holds the lock for ${FINAL_BANK} — nothing to do`);
+  if (!lease) {
+    log(`deepen: another run holds the lease for ${FINAL_BANK} — nothing to do`);
     return;
   }
   const t0 = Date.now();
@@ -133,13 +131,24 @@ async function main() {
     const client = new HindsightClient({
       apiUrl: API_URL,
       apiToken: API_TOKEN,
+      headers: cfg.apiHeaders,
+      headersProvider: commandHeaders(cfg.apiHeadersCommand),
       bank: FINAL_BANK!,
       // Names the repository in every seeded page's query, so page synthesis can tell this
-      // project's decisions from those of a dependency it merely discusses (#3476). Same
-      // worktree-aware name the gitlog document id uses, so all worktrees agree on it.
-      project: repoNameOf(REPO!),
+      // project's decisions from those of a dependency it merely discusses (#3476).
+      //
+      // A property of the BANK, not of this run's cwd: the query is PATCHed onto pages that
+      // outlive the session, so a bank several repos share must not be told it is whichever one
+      // ran last (#4146). `bankProjectName` answers only when the bank IS this repo's; the
+      // `banks.<id>.bank` rename below it can point many repos at one destination, so a renamed
+      // bank is not this repo's either. Undefined gives the shared-bank scope (#4490).
+      project: PAGE_PROJECT,
+      pageScope: cfg.pageScope,
       maxParallelRetains: cfg.maxParallelRetains,
       observationScopes: cfg.observationScopes,
+      // Nobody waits on a background seed, and a 429 it gives up on is history missing from the
+      // bank until some later session happens to re-run it.
+      rateLimitPatienceMs: 10 * 60 * 1000,
       log,
     });
     log(`deepen -> ${client.apiUrl} bank=${FINAL_BANK} harness=${harness.name}`);
@@ -149,30 +158,41 @@ async function main() {
         harness: HARNESS,
         bankId: FINAL_BANK!,
         sessionId,
+        // Imported history: today's checkout is not where those sessions ran.
+        stampBranch: false,
       });
 
-    await client.configureBank({ pageTrigger: buildPageTrigger(cfg) });
-    if (client.knowledgePagesSupported === false) {
-      diag(harness.name, "knowledge_pages_unavailable", {
+    await client.configureBank({
+      pageTrigger: buildPageTrigger(cfg),
+      pages: cfg.pages,
+      customPages: cfg.customPages,
+      manage: cfg.manageBankConfig,
+      extractionMode: cfg.retainExtractionMode,
+      defaults: cfg.defaultBankConfig,
+    });
+    if (client.pagesSupported === false) {
+      diag(harness.name, "pages_unavailable", {
         bank: FINAL_BANK,
         apiUrl: client.apiUrl,
       });
     }
 
-    const gitIds = await client.listDocumentIds("source:git");
+    const gitIds = await client.listDocumentIds("source:git", "all_strict");
 
     // chats FIRST: few, and they carry the decisions that make memory necessary — never starved
     // behind the git flood. Dedup against what's already in the bank (chat:<id>).
     //
     // `retainSessions: false` covers THIS door too, not just the live write-back (#3596): history
     // import puts the very same conversations in the bank, one session later, so honoring the flag
-    // in only one of the two places would leave the opt-out cosmetic. Git ingest, knowledge pages
+    // in only one of the two places would leave the opt-out cosmetic. Git ingest, pages
     // and bank configuration below are untouched by it.
     let sessions: ChatSession[] = [];
     if (!cfg.retainSessions) {
       log("[chat] retainSessions: false — skipping conversation import");
     } else {
-      const chatIds = await client.listDocumentIds("source:chat").catch(() => new Set<string>());
+      const chatIds = await client
+        .listDocumentIds("source:chat", "all_strict")
+        .catch(() => new Set<string>());
       const all = await harness.chatReader.read({ conversations: CONV, repo: REPO });
       sessions = all.filter((s, i) => !chatIds.has(`chat:${s.id || `s${i}`}`));
       if (all.length !== sessions.length)
@@ -189,38 +209,16 @@ async function main() {
     // ── git: seeding and syncing are the SAME code — this idempotent pass runs every session,
     // so "keep the bank current" is just "run it again". cfg.gitIngest picks the depth:
     //   none    → git contributes nothing
-    //   message → ONE aggregated commit-message doc, re-upserted when HEAD moves (same doc id, so
-    //             it replaces — the gitlog-head:<sha> tag makes freshness a single tag query)
+    //   message → ONE aggregated commit-message doc, re-upserted when HEAD moves past the commit
+    //             it was written at (same doc id, so it replaces — the gitlog-head:<sha> tag
+    //             names that commit; see gitLogIsCurrent)
     //   full    → message doc + progressive per-commit full diffs, newest first (new commits land
     //             at the top of rev-list, so the next run ingests them: that IS the sync)
     let gitFails = 0;
     if (GIT_INGEST === "none") {
       log("[git] gitIngest=none — git ingestion disabled");
     } else {
-      const head = gitHeadSha(REPO!);
-      const gitlogCurrent =
-        head !== null &&
-        (await client.listDocumentIds(`gitlog-head:${head}`).catch(() => new Set())).size > 0;
-      if (gitlogCurrent) {
-        log("[gitlog] current with HEAD — skipping");
-      } else {
-        gitFails += await ingestGitLog(client, REPO!, { limit: GITLOG_LIMIT, log, stampFor });
-      }
-      // Self-cleanup: earlier versions named the gitlog doc per WORKTREE (gitlog:my-repo-wt2 …),
-      // duplicating the history in the shared bank. Delete any gitlog doc that isn't the
-      // canonical (worktree-aware) id.
-      try {
-        const canonical = `gitlog:${repoNameOf(REPO!)}`;
-        const logDocs = await client.listDocumentIds("source:git-log");
-        for (const id of logDocs) {
-          if (id !== canonical) {
-            await client.deleteDocument(id);
-            log(`[gitlog] removed stale duplicate ${id} (canonical: ${canonical})`);
-          }
-        }
-      } catch {
-        /* cleanup is best-effort */
-      }
+      gitFails += await syncGitLog(client, REPO!, { limit: GITLOG_LIMIT, log, stampFor });
 
       if (GIT_INGEST === "full") {
         // progressive depth: next batch of un-ingested commits, newest first, full message + diff.
@@ -228,7 +226,8 @@ async function main() {
           const shas = execFileSync(
             "git",
             ["-C", REPO!, "rev-list", `-n`, String(DEEPEN_DIFF_TARGET), "HEAD"],
-            { encoding: "utf8" }
+            // `install` runs this with inherited stdio: an empty repo's HEAD error must not print.
+            { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
           )
             .trim()
             .split("\n")
@@ -259,11 +258,13 @@ async function main() {
     // baseline marker from "researching…" to "completed" (lazy — the detached survey agent can't
     // reliably do it itself). The `survey-state:done` tag makes this a one-time upsert.
     try {
-      const uploads = await client.listDocumentIds("source:upload").catch(() => new Set<string>());
+      const uploads = await client
+        .listDocumentIds("source:upload", "all_strict")
+        .catch(() => new Set<string>());
       if (SURVEY_DOC_IDS.some((id) => uploads.has(id))) {
-        const markers = await client.listDocumentIds("source:survey-baseline");
+        const markers = await client.listDocumentIds("source:survey-baseline", "all_strict");
         const done = await client
-          .listDocumentIds("survey-state:done")
+          .listDocumentIds("survey-state:done", "all_strict")
           .catch(() => new Set<string>());
         let best: { id: string; sha: string; behind: number } | undefined;
         for (const id of markers) {
@@ -298,24 +299,7 @@ async function main() {
 
     await client.drain(client.opIds, "extraction");
 
-    // The drain above only covers operations THIS run enqueued — consolidation and the template's
-    // page refreshes run server-side on their own schedule. `synced` requires ZERO active ops, so
-    // wait (bounded) for the bank to fully settle before declaring the run complete.
-    const settleDeadline = Date.now() + 15 * 60 * 1000;
-    for (;;) {
-      const active = await client.activeOperations().catch(() => 0);
-      if (active === 0) break;
-      if (Date.now() > settleDeadline) {
-        log(`[deepen] ${active} server-side op(s) still active at settle timeout — proceeding`);
-        break;
-      }
-      log(`[deepen] waiting for ${active} server-side op(s) to settle …`);
-      await new Promise((r) => setTimeout(r, 5000));
-    }
-    // (knowledge pages need no separate pass: configureBank seeds them through the knowledge-base
-    // API every run, matched by name — syncStatus's `synced` stays sound because it also requires
-    // the gitlog seed present AND zero active extraction operations.)
-
+    // This run's own work is done: record it now, so `ms` is the run's time and not the wait below.
     const failures = chatFails + gitFails;
     diag("deepen", "deepen_done", {
       bank: FINAL_BANK,
@@ -326,12 +310,37 @@ async function main() {
     log(
       `\n✅ deepen complete in ${((Date.now() - t0) / 1000).toFixed(1)}s${failures ? ` (${failures} items failed to enqueue)` : ""}.`
     );
-  } finally {
-    try {
-      unlinkSync(LOCK);
-    } catch {
-      /* best-effort */
+
+    // The lease only stops a second run doing the same work, and that work ended with the drain
+    // above. Free it before the settle wait: the wait counts EVERY active op on the bank, other
+    // sessions' too, and holding the lease through it blocked each session start on a shared bank
+    // for up to 15 minutes (#7237). Stop the heartbeat first — it exits the process once the lease
+    // file is gone.
+    clearInterval(heartbeat);
+    releaseLease(lease);
+
+    // Consolidation and the template's page refreshes run server-side on their own schedule.
+    // `synced` requires ZERO active ops, so wait (bounded) for the bank to settle: foreground callers
+    // (installer import, e2e harness, benchmark) read "the process ended" as "the bank is quiet".
+    // (pages need no separate pass: configureBank seeds them through the pages API every run,
+    // matched by name — `synced` also requires the gitlog seed present.)
+    const settleDeadline = Date.now() + 15 * 60 * 1000;
+    let logged: number | undefined;
+    for (;;) {
+      const active = await client.activeOperations().catch(() => 0);
+      if (active === 0) break;
+      if (Date.now() > settleDeadline) {
+        log(`[deepen] ${active} server-side op(s) still active at settle timeout — proceeding`);
+        break;
+      }
+      // Once per change, not every poll: on a busy shared bank this line was most of plugin.log.
+      if (active !== logged)
+        log(`[deepen] lease released; waiting for ${active} server-side op(s) to settle …`);
+      logged = active;
+      await new Promise((r) => setTimeout(r, 5000));
     }
+  } finally {
+    releaseLease(lease);
   }
 }
 
@@ -341,10 +350,6 @@ main().catch((e) => {
     error: describeError(e),
   });
   console.error("deepen failed:", (e as Error).message || e);
-  try {
-    unlinkSync(LOCK);
-  } catch {
-    /* best-effort */
-  }
+  if (lease) releaseLease(lease);
   process.exit(1);
 });

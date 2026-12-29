@@ -7,44 +7,141 @@ Configuration via environment variables - see hindsight_api.config for all env v
 """
 
 import asyncio
+import contextvars
 import logging
+import os
+import threading
+import time
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, cast
 
-import httpx
+import aiohttp
+from pydantic import BaseModel
 
+from .._cross_loop import CrossLoopSemaphore
+from .._thread_limits import bound_onnx_session, onnx_intra_op_threads
 from ..config import (
+    DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS,
     DEFAULT_LITELLM_API_BASE,
+    DEFAULT_RERANKER_ALIBABA_BASE_URL,
     DEFAULT_RERANKER_ALIBABA_MODEL,
+    DEFAULT_RERANKER_COHERE_MAX_CONCURRENT,
     DEFAULT_RERANKER_COHERE_MODEL,
+    DEFAULT_RERANKER_COHERE_TIMEOUT,
     DEFAULT_RERANKER_FLASHRANK_BATCH_SIZE,
     DEFAULT_RERANKER_FLASHRANK_CACHE_DIR,
     DEFAULT_RERANKER_FLASHRANK_MODEL,
     DEFAULT_RERANKER_GOOGLE_MODEL,
-    DEFAULT_RERANKER_LITELLM_MAX_TOKENS_PER_DOC,
+    DEFAULT_RERANKER_HINDSIGHT_MODEL,
     DEFAULT_RERANKER_LITELLM_MODEL,
     DEFAULT_RERANKER_LITELLM_SDK_MODEL,
     DEFAULT_RERANKER_LOCAL_BATCH_SIZE,
     DEFAULT_RERANKER_LOCAL_MODEL,
+    DEFAULT_RERANKER_LOCAL_TIMEOUT,
+    DEFAULT_RERANKER_NVIDIA_BASE_URL,
+    DEFAULT_RERANKER_NVIDIA_BATCH_SIZE,
+    DEFAULT_RERANKER_NVIDIA_MAX_CONCURRENT,
+    DEFAULT_RERANKER_NVIDIA_MODEL,
+    DEFAULT_RERANKER_ONNX_BATCH_SIZE,
+    DEFAULT_RERANKER_ONNX_CPU_MEM_ARENA,
+    DEFAULT_RERANKER_ONNX_FILE,
+    DEFAULT_RERANKER_ONNX_MAX_CONCURRENT,
+    DEFAULT_RERANKER_ONNX_MAX_TOKENS,
+    DEFAULT_RERANKER_ONNX_THREADS,
     DEFAULT_RERANKER_SILICONFLOW_BASE_URL,
     DEFAULT_RERANKER_SILICONFLOW_MODEL,
     DEFAULT_RERANKER_TEI_BATCH_SIZE,
     DEFAULT_RERANKER_TEI_MAX_CONCURRENT,
+    DEFAULT_RERANKER_TYPESAFE_BASE_URL,
+    DEFAULT_RERANKER_TYPESAFE_MAX_CONCURRENT,
+    DEFAULT_RERANKER_TYPESAFE_MODEL,
     DEFAULT_RERANKER_ZEROENTROPY_MODEL,
     DEFAULT_ZEROENTROPY_BASE_URL,
+    HINDSIGHT_INFERENCE_URL,
     RerankerMemberConfig,
 )
+from .aiohttp_session import LoopLocal, LoopLocalSession, UpstreamHTTPError, per_phase_timeout, raise_for_status
+from .azure_entra import azure_entra_token, is_azure_entra
 from .bank_attribution import reranker_bank_attribution_headers
+from .decision_model import DecisionModel
+from .llm_trace import RERANK_SCOPE, record_retried_model_attempt, trace_model_call
 from .local_device import (
+    LOCAL_MODEL_BUILD_LOCK,
+    align_local_model_weights,
+    assert_finite_local_output,
+    prefetch_local_model,
     release_local_inference_memory,
     resolve_model_device_type,
     select_local_device,
 )
-from .tei_retry import tei_retry_delay
+from .remote_retry import RetryPolicy, acall_with_retry
+from .tei_retry import TEI_KEEPALIVE_EXPIRY_SECONDS, is_retryable_tei_transport_error, tei_retry_delay
 
 logger = logging.getLogger(__name__)
+
+# Which member produced the scores for the predict() running in this task.
+# MultiCrossEncoder._active is shared by every request on the chain, so reading
+# it after await rerank can observe a neighbour's failover. This is set in the
+# same task that is about to return those scores, and rerank() copies it onto
+# the result before yielding.
+_served_provider: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "hindsight_rerank_served_provider", default=None
+)
+
+# Providers whose score is a candidate's rank position within one pool, not a
+# relevance score for the pair: the top candidate is 1.0 on every recall however
+# weak it is, so a fixed floor just keeps a fixed share of the pool and the value
+# is not comparable between recalls (#4901). Recall rejects min_scores.reranker
+# for these and publishes no reranker score.
+# "decision_model" is recall's decision-model reranker (engine/search/decision_reranker.py).
+RANK_SCORE_PROVIDERS = frozenset({"typesafe", "decision_model"})
+
+# The recall this rerank belongs to, so a failover warning can be joined to the
+# recall's own log lines when several are in flight. Set by recall_async.
+recall_log_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("hindsight_recall_log_id", default=None)
+
+
+class RerankTimeoutError(Exception):
+    """An in-process reranker ran out of wall-clock before scoring every pair.
+
+    Carries the partial result: ``scores[i]`` is the score for ``pairs[i]``, or
+    ``None`` where the budget ran out first. Callers decide what to do with the
+    unscored tail — :class:`~hindsight_api.engine.search.reranking.Reranker`
+    keeps those candidates in their pre-rerank (RRF) order behind the scored ones,
+    so a mis-sized local model degrades the ordering instead of never returning.
+    """
+
+    def __init__(self, scores: list[float | None], timeout: float, model_name: str):
+        self.scores = scores
+        self.timeout = timeout
+        self.model_name = model_name
+        scored = sum(1 for score in scores if score is not None)
+        super().__init__(
+            f"Reranker {model_name!r} exhausted its {timeout:g}s budget after scoring {scored}/{len(scores)} candidates"
+        )
+
+
+async def _run_batches_in_executor(
+    executor: ThreadPoolExecutor | None,
+    predict_sync: Callable[[list[tuple[str, str]], threading.Event], list[float]],
+    pairs: list[tuple[str, str]],
+) -> list[float]:
+    """Run an in-process reranker's batch loop on ``executor``, stopping it on cancel.
+
+    Cancelling the awaiting task cannot interrupt a worker thread, so without this an
+    abandoned rerank kept scoring its remaining batches and the next request queued
+    behind them (#5722). ``predict_sync`` gets an event that is set on cancellation and
+    must check it before each batch; the batch already running still finishes.
+    """
+    cancelled = threading.Event()
+    try:
+        return await asyncio.get_running_loop().run_in_executor(executor, predict_sync, pairs, cancelled)
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
 
 
 class CrossEncoderModel(ABC):
@@ -69,6 +166,11 @@ class CrossEncoderModel(ABC):
         """
         return False
 
+    @property
+    def primary_provider_name(self) -> str:
+        """The provider that serves requests while nothing has failed over."""
+        return self.provider_name
+
     @abstractmethod
     async def initialize(self) -> None:
         """
@@ -79,10 +181,36 @@ class CrossEncoderModel(ABC):
         """
         pass
 
-    @abstractmethod
+    # Bounded retry for this member's remote calls, or None to call straight through.
+    # Set by create_cross_encoder for the remote providers; the in-process backends,
+    # the rrf passthrough, TEI (own retry loop) and MultiCrossEncoder (its members
+    # retry individually) leave it None. Living on the base class rather than in each
+    # provider is deliberate: retry then applies to the one method every backend has
+    # to implement, so a new remote reranker inherits it instead of having to
+    # remember — the omission that let a single Cohere 429 fail an entire recall
+    # (#4134).
+    retry_policy: RetryPolicy | None = None
+
+    # Whether this backend prunes candidates it judges irrelevant, marking each with
+    # a score of exactly 0.0 for the caller to leave out. Ordinary rerankers only
+    # order candidates — they have no calibrated notion of "not relevant", so their
+    # lowest score still means "least bad of these" and must be kept. Leave False
+    # unless the score is a real decision.
+    prunes_candidates: bool = False
+
+    # Cap each candidate at this many tokens before it reaches the backend, or None to
+    # send it whole. Set by create_cross_encoder from the member's config; lives on the
+    # base class for the same reason as retry_policy, so every provider honors it.
+    max_tokens_per_candidate: int | None = None
+
+    # Whether predict() traces itself as one ``rerank`` row. Off for a backend that makes
+    # no model call (rrf), wraps backends that trace themselves (the failover chain), or
+    # traces each decision-model request it makes instead.
+    traces_calls: bool = True
+
     async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
-        Score query-document pairs for relevance.
+        Score query-document pairs for relevance, retrying transient failures.
 
         Args:
             pairs: List of (query, document) tuples to score
@@ -90,7 +218,45 @@ class CrossEncoderModel(ABC):
         Returns:
             List of relevance scores (higher = more relevant)
         """
-        pass
+        if self.max_tokens_per_candidate is not None and pairs:
+            docs = _truncate_docs_to_tokens([doc for _, doc in pairs], self.max_tokens_per_candidate)
+            pairs = [(query, doc) for (query, _), doc in zip(pairs, docs)]
+        if not self.traces_calls:
+            return await self._predict_with_retry(pairs)
+        return await trace_model_call(
+            self,
+            RERANK_SCOPE,
+            len(pairs),
+            lambda: self._predict_with_retry(pairs),
+            request={"queries": list(dict.fromkeys(q for q, _ in pairs)), "documents": [d for _, d in pairs]},
+            output_of=lambda scores: {"scores": [float(score) for score in scores]},
+        )
+
+    async def _predict_with_retry(self, pairs: list[tuple[str, str]]) -> list[float]:
+        if self.retry_policy is None:
+            return await self._predict(pairs)
+        # One budget per predict(): rerank is one logical call on the synchronous
+        # recall path, so the worst-case added latency has to stay bounded.
+        return await acall_with_retry(
+            lambda: self._predict(pairs),
+            policy=self.retry_policy,
+            budget=self.retry_policy.new_budget(),
+            provider=self.provider_name,
+        )
+
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        """Score ``pairs`` without retry — what each backend in this module implements.
+
+        Deliberately not ``@abstractmethod``: ``CrossEncoderModel`` is exported from
+        ``hindsight_api``, and a subclass that overrides ``predict`` directly (the test
+        doubles here, and any downstream implementation) must keep working — it simply
+        opts out of the shared retry. Every backend in this module implements
+        ``_predict`` instead, which ``TestEveryRemoteRerankerRetries`` enforces so the
+        opt-out cannot happen by accident.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement _predict() (or override predict() to opt out of retry)"
+        )
 
 
 class LocalSTCrossEncoder(CrossEncoderModel):
@@ -99,10 +265,10 @@ class LocalSTCrossEncoder(CrossEncoderModel):
 
     Call initialize() during startup to load the model and avoid cold starts.
 
-    Default model is cross-encoder/ms-marco-MiniLM-L-6-v2:
-    - Fast inference (~80ms for 100 pairs on CPU)
-    - Small model (80MB)
-    - Trained for passage re-ranking
+    Default model is hindsight-ai/hs-rerank-1:
+    - Multilingual (en, es, fr, de, pt, ja, ko, zh)
+    - Small model (114M parameters, a 15M-parameter transformer per pass)
+    - Trained for Hindsight memory re-ranking
 
     Uses a dedicated thread pool to limit concurrent CPU-bound work.
     """
@@ -120,14 +286,14 @@ class LocalSTCrossEncoder(CrossEncoderModel):
         fp16: bool = False,
         bucket_batching: bool = False,
         batch_size: int = DEFAULT_RERANKER_LOCAL_BATCH_SIZE,
-        allow_mps: bool = False,
+        timeout: float = DEFAULT_RERANKER_LOCAL_TIMEOUT,
     ):
         """
         Initialize local SentenceTransformers cross-encoder.
 
         Args:
             model_name: Name of the CrossEncoder model to use.
-                       Default: cross-encoder/ms-marco-MiniLM-L-6-v2
+                       Default: hindsight-ai/hs-rerank-1
             max_concurrent: Maximum concurrent reranking calls (default: 2).
                            Higher values may cause CPU thrashing under load.
             force_cpu: Force CPU mode for local inference.
@@ -135,16 +301,16 @@ class LocalSTCrossEncoder(CrossEncoderModel):
             trust_remote_code: Allow loading models with custom code (security risk).
                               Required for some models like jina-reranker-v2-base-multilingual.
                               Default: False (disabled for security)
-            fp16: Use FP16 (half precision) inference. Faster on MPS and CUDA,
-                  may be slower on CPU. Default: False (opt-in via env var).
+            fp16: Use FP16 (half precision) inference. Faster on CUDA; on CPU
+                  it halves memory but may not be faster. Default: False (opt-in via env var).
             bucket_batching: Sort pairs by token length before batching to reduce
                             padding waste. 36-54% speedup, quality-identical.
                             Default: False (opt-in via env var).
             batch_size: Batch size for predict() calls. Optimal values vary by
-                       hardware and model (MPS: 32, CUDA: 128+). Default: 32.
-            allow_mps: Opt in to the Apple Silicon MPS GPU. Disabled by default
-                      because MPS leaks memory under variable-length workloads
-                      (see engine/local_device.py). Default: False
+                       hardware and model (CPU: 32, CUDA: 128+). Default: 32.
+            timeout: Wall-clock ceiling for scoring one call's pairs. On expiry
+                    predict() raises RerankTimeoutError with the partial scores
+                    instead of running to completion. 0 disables. Default: 300.
         """
         self.model_name = model_name or DEFAULT_RERANKER_LOCAL_MODEL
         self.force_cpu = force_cpu
@@ -152,7 +318,7 @@ class LocalSTCrossEncoder(CrossEncoderModel):
         self.fp16 = fp16
         self.bucket_batching = bucket_batching
         self.batch_size = batch_size
-        self.allow_mps = allow_mps
+        self.timeout = timeout
         self._model = None
         self._device_type: str = "cpu"
         LocalSTCrossEncoder._max_concurrent = max_concurrent
@@ -170,73 +336,109 @@ class LocalSTCrossEncoder(CrossEncoderModel):
         if self._model is not None:
             return
 
-        try:
-            from sentence_transformers import CrossEncoder
-        except ImportError:
-            raise ImportError(
-                "sentence-transformers is required for LocalSTCrossEncoder. "
-                "Install it with: pip install sentence-transformers"
-            )
+        # Imports transformers; see LOCAL_MODEL_BUILD_LOCK.
+        with LOCAL_MODEL_BUILD_LOCK:
+            try:
+                from sentence_transformers import CrossEncoder
+            except ImportError:
+                raise ImportError(
+                    "sentence-transformers is required for LocalSTCrossEncoder. "
+                    "Install it with: pip install sentence-transformers"
+                )
 
         logger.info(f"Reranker: initializing local provider with model {self.model_name}")
 
         # Determine device based on hardware availability. We always set
         # low_cpu_mem_usage=False to prevent lazy loading (meta tensors) which can
-        # cause issues when accelerate is installed but no GPU is available.
+        # cause issues when accelerate is installed but no GPU is available. Only
+        # transformers 4.x honours it: 5.x drops the kwarg and always builds on meta.
         # Note: We do NOT use device_map because CrossEncoder internally calls .to(device)
         # after loading, which conflicts with accelerate's device_map handling.
-        # MPS is opt-in (allow_mps) — see engine/local_device.py for why.
-        device = select_local_device(self.force_cpu, self.allow_mps)
+        # MPS is never used — see engine/local_device.py for why.
+        device = select_local_device(self.force_cpu)
 
         # Patch transformers 5.x compatibility for models using XLM-RoBERTa
         # (e.g., jina-reranker-v2-base-multilingual). transformers 5.x removed
         # create_position_ids_from_input_ids as a module-level function; the custom
         # code in these models still references it. This monkey-patch restores it.
-        try:
-            import transformers.models.xlm_roberta.modeling_xlm_roberta as xlm_module
-            from transformers.models.xlm_roberta.modeling_xlm_roberta import XLMRobertaEmbeddings
-
-            if not hasattr(xlm_module, "create_position_ids_from_input_ids"):
-                setattr(
-                    xlm_module,
-                    "create_position_ids_from_input_ids",
-                    XLMRobertaEmbeddings.create_position_ids_from_input_ids,
-                )
-                logger.info("Reranker: applied transformers 5.x compatibility patch for XLM-RoBERTa")
-        except Exception:
-            pass
-
-        # Suppress verbose transformers warnings during model loading
-        # This suppresses the "UNEXPECTED" warnings from CrossEncoder which are harmless
-        # but look alarming to users (e.g., "embeddings.position_ids | UNEXPECTED")
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning)
-            warnings.filterwarnings("ignore", message=".*was not found in model state dict.*")
-            warnings.filterwarnings("ignore", message=".*UNEXPECTED.*")
-
-            # Also suppress transformers library logging temporarily
-            transformers_logger = logging.getLogger("transformers")
-            original_level = transformers_logger.level
-            transformers_logger.setLevel(logging.ERROR)
-
+        # Imports transformers; see LOCAL_MODEL_BUILD_LOCK.
+        with LOCAL_MODEL_BUILD_LOCK:
             try:
-                self._model = CrossEncoder(
-                    self.model_name,
-                    device=device,
-                    model_kwargs={"low_cpu_mem_usage": False},
-                    trust_remote_code=self.trust_remote_code,
-                )
-            finally:
-                # Restore original logging level
-                transformers_logger.setLevel(original_level)
+                import transformers.models.xlm_roberta.modeling_xlm_roberta as xlm_module
+                from transformers.models.xlm_roberta.modeling_xlm_roberta import XLMRobertaEmbeddings
 
-        self._device_type = resolve_model_device_type(self._model)
+                if not hasattr(xlm_module, "create_position_ids_from_input_ids"):
+                    setattr(
+                        xlm_module,
+                        "create_position_ids_from_input_ids",
+                        XLMRobertaEmbeddings.create_position_ids_from_input_ids,
+                    )
+                    logger.info("Reranker: applied transformers 5.x compatibility patch for XLM-RoBERTa")
+            except Exception:
+                pass
 
-        # FP16 inference: convert model weights to half precision.
-        # Empirically validated: 27-36% faster on MPS, quality-identical (20/20 overlap).
-        if self.fp16 and self._device_type != "cpu":
-            self._model.model.half()
-            logger.info("Reranker: FP16 inference enabled")
+        # Download outside the lock; build and smoke-test under it, because a
+        # transformers build flips process-global state (see LOCAL_MODEL_BUILD_LOCK).
+        # sentence-transformers caches under SENTENCE_TRANSFORMERS_HOME when it is set.
+        prefetch_local_model(self.model_name, cache_dir=os.getenv("SENTENCE_TRANSFORMERS_HOME"))
+        with LOCAL_MODEL_BUILD_LOCK:
+            # Suppress verbose transformers warnings during model loading
+            # This suppresses the "UNEXPECTED" warnings from CrossEncoder which are harmless
+            # but look alarming to users (e.g., "embeddings.position_ids | UNEXPECTED")
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=UserWarning)
+                warnings.filterwarnings("ignore", message=".*was not found in model state dict.*")
+                warnings.filterwarnings("ignore", message=".*UNEXPECTED.*")
+
+                # Also suppress transformers library logging temporarily
+                transformers_logger = logging.getLogger("transformers")
+                original_level = transformers_logger.level
+                transformers_logger.setLevel(logging.ERROR)
+
+                try:
+                    import torch
+
+                    # Raw logits, as the other providers return: recall applies the sigmoid.
+                    # sentence-transformers otherwise defaults single-label models to Sigmoid,
+                    # and the second sigmoid squashes every score into 0.5..0.73.
+                    self._model = CrossEncoder(
+                        self.model_name,
+                        device=device,
+                        model_kwargs={"low_cpu_mem_usage": False},
+                        trust_remote_code=self.trust_remote_code,
+                        activation_fn=torch.nn.Identity(),
+                    )
+                finally:
+                    # Restore original logging level
+                    transformers_logger.setLevel(original_level)
+
+            # Safetensors weights are mapped zero-copy and can land on a byte offset that
+            # is not a multiple of the dtype size, which makes torch's vectorized CPU matmul
+            # return corrupt scores. See engine/local_device.py. ms-marco-MiniLM-L-6-v2 is
+            # one of the affected files.
+            align_local_model_weights(self._model.model, label=f"Reranker[{self.model_name}]")
+
+            self._device_type = resolve_model_device_type(self._model)
+
+            # FP16 inference: convert model weights to half precision. On CUDA it is
+            # faster. It used to be skipped on CPU because it is not faster there, but
+            # it still halves the weights' RAM, and #6453 measured identical top-10
+            # rankings for bge-reranker-v2-m3, so the opt-in now applies on CPU too.
+            # The smoke test below catches a CPU that cannot run it.
+            if self.fp16:
+                self._model.model.half()
+                if self._device_type == "cpu":
+                    logger.info("Reranker: FP16 inference enabled on CPU (halves memory, may not be faster)")
+                else:
+                    logger.info("Reranker: FP16 inference enabled")
+
+            # Smoke-test the fully configured model (after any FP16 conversion). NaN logits
+            # are sanitized to 0.0 downstream, so startup is the last point at which a model
+            # that computes garbage is still observable.
+            assert_finite_local_output(
+                self._model.predict([("hindsight startup probe", "hindsight startup probe")]),
+                label=f"Reranker[{self.model_name}]",
+            )
 
         # Initialize shared executor (limited workers naturally limits concurrency)
         if LocalSTCrossEncoder._executor is None:
@@ -244,12 +446,21 @@ class LocalSTCrossEncoder(CrossEncoderModel):
                 max_workers=LocalSTCrossEncoder._max_concurrent,
                 thread_name_prefix="reranker",
             )
-            logger.info(f"Reranker: local provider initialized (max_concurrent={LocalSTCrossEncoder._max_concurrent})")
+            logger.info(
+                f"Reranker: local provider initialized "
+                f"(device: {self._device_type}, max_concurrent={LocalSTCrossEncoder._max_concurrent})"
+            )
         else:
-            logger.info("Reranker: local provider initialized (using existing executor)")
+            logger.info(f"Reranker: local provider initialized (device: {self._device_type}, using existing executor)")
 
-    def _predict_sync(self, pairs: list[tuple[str, str]]) -> list[float]:
+    def _predict_sync(self, pairs: list[tuple[str, str]], cancelled: threading.Event | None = None) -> list[float]:
         """Synchronous prediction wrapper for thread pool execution.
+
+        Scores in explicit batches rather than one `predict()` call so the wall-clock
+        budget can be enforced between them — a blocking call already inside torch
+        cannot be cancelled from the event loop, and abandoning it with `wait_for`
+        would leave it burning the executor's only worker (#4696). ``cancelled`` is
+        checked at the same point (see ``_run_batches_in_executor``).
 
         Supports two optimizations (controlled via .env):
         - bucket_batching: sort pairs by token length to reduce padding waste (36-54% speedup)
@@ -257,29 +468,36 @@ class LocalSTCrossEncoder(CrossEncoderModel):
         """
 
         try:
+            order = list(range(len(pairs)))
             if self.bucket_batching and len(pairs) > 1:
                 # Sort pairs by approximate token length to create homogeneous batches.
                 # This eliminates padding waste — short pairs aren't padded to the length
                 # of the longest pair in the batch. Quality-identical by construction.
-                lengths = [len(pairs[i][0]) + len(pairs[i][1]) for i in range(len(pairs))]
-                sorted_indices = sorted(range(len(pairs)), key=lambda i: lengths[i])
-                sorted_pairs = [pairs[i] for i in sorted_indices]
+                order.sort(key=lambda i: len(pairs[i][0]) + len(pairs[i][1]))
 
-                sorted_scores = self._model.predict(sorted_pairs, batch_size=self.batch_size, show_progress_bar=False)
-                sorted_scores = sorted_scores.tolist() if hasattr(sorted_scores, "tolist") else list(sorted_scores)
+            scores: list[float | None] = [None] * len(pairs)
+            # ponytail: the deadline is checked between batches, so one pathological
+            # batch can overshoot it. Bounded by a single batch, which is the point —
+            # cutting mid-batch would mean reaching inside the model's forward pass.
+            deadline = time.monotonic() + self.timeout if self.timeout > 0 else None
 
-                # Restore original order
-                scores = [0.0] * len(pairs)
-                for new_pos, orig_idx in enumerate(sorted_indices):
-                    scores[orig_idx] = sorted_scores[new_pos]
-                return scores
+            for start in range(0, len(order), self.batch_size):
+                if cancelled is not None and cancelled.is_set():
+                    raise asyncio.CancelledError()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise RerankTimeoutError(scores, self.timeout, self.model_name)
+                batch = order[start : start + self.batch_size]
+                batch_pairs = [pairs[i] for i in batch]
+                batch_scores = self._model.predict(batch_pairs, batch_size=self.batch_size, show_progress_bar=False)
+                batch_scores = batch_scores.tolist() if hasattr(batch_scores, "tolist") else list(batch_scores)
+                for i, score in zip(batch, batch_scores):
+                    scores[i] = float(score)
 
-            scores = self._model.predict(pairs, batch_size=self.batch_size, show_progress_bar=False)
-            return scores.tolist() if hasattr(scores, "tolist") else list(scores)
+            return [0.0 if score is None else score for score in scores]
         finally:
             release_local_inference_memory(self._device_type)
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
         Score query-document pairs for relevance.
 
@@ -295,12 +513,7 @@ class LocalSTCrossEncoder(CrossEncoderModel):
             raise RuntimeError("Reranker not initialized. Call initialize() first.")
 
         # Use dedicated executor - limited workers naturally limits concurrency
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            LocalSTCrossEncoder._executor,
-            self._predict_sync,
-            pairs,
-        )
+        return await _run_batches_in_executor(LocalSTCrossEncoder._executor, self._predict_sync, pairs)
 
 
 class RemoteTEICrossEncoder(CrossEncoderModel):
@@ -317,7 +530,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
     """
 
     # Global semaphore shared across all instances and calls to prevent thundering herd
-    _global_semaphore: asyncio.Semaphore | None = None
+    _global_semaphore: CrossLoopSemaphore | None = None
     _global_max_concurrent: int = DEFAULT_RERANKER_TEI_MAX_CONCURRENT
 
     def __init__(
@@ -347,7 +560,15 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
         self.max_concurrent = max_concurrent
         self.max_retries = max_retries
         self.retry_delay = retry_delay
-        self._async_client: httpx.AsyncClient | None = None
+        # Idle pooled sockets are dropped before TEI (or a proxy in front of it) can
+        # close them under us, which would otherwise surface as a failed request.
+        self._session = LoopLocalSession(
+            timeout=per_phase_timeout(timeout),
+            connector_factory=lambda: aiohttp.TCPConnector(
+                keepalive_timeout=min(timeout, TEI_KEEPALIVE_EXPIRY_SECONDS)
+            ),
+        )
+        # Set by a successful initialize(); None means not initialized.
         self._model_id: str | None = None
 
         # Update global semaphore if max_concurrent changed
@@ -356,7 +577,10 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
             or RemoteTEICrossEncoder._global_max_concurrent != max_concurrent
         ):
             RemoteTEICrossEncoder._global_max_concurrent = max_concurrent
-            RemoteTEICrossEncoder._global_semaphore = asyncio.Semaphore(max_concurrent)
+            # CrossLoopSemaphore, not asyncio.Semaphore: this is a CLASS attribute, so
+            # it is shared by every event loop in the process and an asyncio.Semaphore
+            # would bind to whichever loop first waits on it.
+            RemoteTEICrossEncoder._global_semaphore = CrossLoopSemaphore(max_concurrent)
 
     @property
     def provider_name(self) -> str:
@@ -364,41 +588,67 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
 
     async def _async_request_with_retry(
         self,
-        client: httpx.AsyncClient,
-        semaphore: asyncio.Semaphore,
+        semaphore: asyncio.Semaphore | CrossLoopSemaphore,
         method: str,
         url: str,
-        **kwargs,
-    ) -> httpx.Response:
-        """Make an async HTTP request with automatic retries on transient errors and semaphore for backpressure."""
-        last_error = None
+        **kwargs: Any,
+    ) -> Any:
+        """Make an async HTTP request with automatic retries on transient errors and semaphore for backpressure.
+
+        Returns the decoded JSON body.
+        """
+        last_error: BaseException | None = None
         delay = self.retry_delay
+        session = self._session.get()
 
         async with semaphore:
             for attempt in range(self.max_retries + 1):
+                attempt_started = time.monotonic()
                 try:
-                    if method == "GET":
-                        response = await client.get(url, **kwargs)
-                    else:
-                        response = await client.post(url, **kwargs)
-                    response.raise_for_status()
-                    return response
-                except (httpx.ConnectError, httpx.ReadTimeout, httpx.WriteTimeout) as e:
+                    async with session.request(method, url, **kwargs) as response:
+                        await raise_for_status(response)
+                        return await response.json(content_type=None)
+                except (aiohttp.ClientConnectorError, aiohttp.ServerTimeoutError, TimeoutError) as e:
                     last_error = e
                     if attempt < self.max_retries:
                         logger.warning(
                             f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {delay}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(delay)
                         delay *= 2  # Exponential backoff
-                except httpx.HTTPStatusError as e:
+                except aiohttp.ClientError as e:
+                    if not is_retryable_tei_transport_error(e):
+                        raise
+                    last_error = e
+                    if attempt < self.max_retries:
+                        logger.warning(
+                            f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
+                            f"Retrying in {delay}s..."
+                        )
+                        record_retried_model_attempt(e, attempt_started)
+                        await asyncio.sleep(delay)
+                        delay *= 2  # Exponential backoff
+                except OSError as e:
+                    if not is_retryable_tei_transport_error(e):
+                        raise
+                    last_error = e
+                    if attempt < self.max_retries:
+                        logger.warning(
+                            f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
+                            f"Retrying in {delay}s..."
+                        )
+                        record_retried_model_attempt(e, attempt_started)
+                        await asyncio.sleep(delay)
+                        delay *= 2  # Exponential backoff
+                except UpstreamHTTPError as e:
                     # TEI uses 429 as normal overload backpressure. Retry it with
                     # the same bounded budget as transient server errors.
-                    if (e.response.status_code == 429 or e.response.status_code >= 500) and attempt < self.max_retries:
+                    if (e.status_code == 429 or e.status_code >= 500) and attempt < self.max_retries:
                         last_error = e
                         sleep_delay = tei_retry_delay(
-                            e.response,
+                            e.headers,
                             delay,
                             request_timeout=self.timeout,
                         )
@@ -406,49 +656,47 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                             f"TEI transient error (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {sleep_delay:.2f}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(sleep_delay)
                         delay *= 2
                     else:
                         raise
 
+        assert last_error is not None  # the loop ran at least once and only exits via an error
         raise last_error
 
     async def initialize(self) -> None:
-        """Initialize the HTTP client and verify server connectivity."""
-        if self._async_client is not None:
+        """Verify server connectivity and fetch the model id.
+
+        The HTTP session itself is created lazily per event loop on first use.
+        """
+        if self._model_id is not None:
             return
 
         logger.info(
             f"Reranker: initializing TEI provider at {self.base_url} "
             f"(batch_size={self.batch_size}, max_concurrent={self.max_concurrent})"
         )
-        self._async_client = httpx.AsyncClient(timeout=self.timeout)
 
         # Verify server is reachable and get model info
         # Use a temporary semaphore for initialization
         init_semaphore = asyncio.Semaphore(1)
         try:
-            response = await self._async_request_with_retry(
-                self._async_client, init_semaphore, "GET", f"{self.base_url}/info"
-            )
-            info = response.json()
+            info = await self._async_request_with_retry(init_semaphore, "GET", f"{self.base_url}/info")
             self._model_id = info.get("model_id", "unknown")
             logger.info(f"Reranker: TEI provider initialized (model: {self._model_id})")
-        except httpx.HTTPError as e:
-            self._async_client = None
-            raise RuntimeError(f"Failed to connect to TEI server at {self.base_url}: {e}")
+        except (aiohttp.ClientError, UpstreamHTTPError, TimeoutError) as e:
+            raise RuntimeError(f"Failed to connect to TEI server at {self.base_url}: {e}") from e
 
     async def _rerank_query_group(
         self,
-        client: httpx.AsyncClient,
-        semaphore: asyncio.Semaphore,
+        semaphore: asyncio.Semaphore | CrossLoopSemaphore,
         query: str,
         texts: list[str],
     ) -> list[tuple[int, float]]:
         """Rerank a single query group and return list of (original_index, score) tuples."""
         try:
-            response = await self._async_request_with_retry(
-                client,
+            results = await self._async_request_with_retry(
                 semaphore,
                 "POST",
                 f"{self.base_url}/rerank",
@@ -459,11 +707,10 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                     "return_text": False,
                 },
             )
-            results = response.json()
             # TEI returns results sorted by score descending, with original index
             return [(result["index"], result["score"]) for result in results]
-        except httpx.HTTPError as e:
-            raise RuntimeError(f"TEI rerank request failed: {e}")
+        except (aiohttp.ClientError, UpstreamHTTPError, TimeoutError) as e:
+            raise RuntimeError(f"TEI rerank request failed: {e}") from e
 
     async def _predict_async(self, pairs: list[tuple[str, str]]) -> list[float]:
         """Async implementation of predict that runs requests in parallel with backpressure."""
@@ -492,11 +739,11 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
         # Run all requests in parallel with GLOBAL semaphore for backpressure
         # This ensures max_concurrent is respected across ALL parallel recall operations
         all_scores = [0.0] * len(pairs)
-        semaphore = RemoteTEICrossEncoder._global_semaphore
+        # Built lazily above and non-None from that point on; the class attribute stays Optional
+        # because it is unset until the first predict sizes it from config.
+        semaphore = cast(CrossLoopSemaphore, RemoteTEICrossEncoder._global_semaphore)
 
-        tasks = [
-            self._rerank_query_group(self._async_client, semaphore, query, texts) for query, _, texts in tasks_info
-        ]
+        tasks = [self._rerank_query_group(semaphore, query, texts) for query, _, texts in tasks_info]
         results = await asyncio.gather(*tasks)
 
         # Map scores back to original positions
@@ -507,7 +754,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
 
         return all_scores
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
         Score query-document pairs using the remote TEI reranker.
 
@@ -519,13 +766,13 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
         Returns:
             List of relevance scores
         """
-        if self._async_client is None:
+        if self._model_id is None:
             raise RuntimeError("Reranker not initialized. Call initialize() first.")
 
         return await self._predict_async(pairs)
 
 
-class _CohereCompatibleRerankClient:
+class CohereCompatibleRerankClient:
     """
     Internal HTTP client for Cohere-compatible /rerank endpoints.
 
@@ -547,6 +794,7 @@ class _CohereCompatibleRerankClient:
         timeout: float = 60.0,
         include_top_n: bool = True,
         include_return_documents: bool = False,
+        extra_body: dict[str, Any] | None = None,
     ):
         self.api_key = api_key
         self.model = model
@@ -554,21 +802,23 @@ class _CohereCompatibleRerankClient:
         self.timeout = timeout
         self.include_top_n = include_top_n
         self.include_return_documents = include_return_documents
-        self._async_client: httpx.AsyncClient | None = None
-
-    async def initialize(self) -> None:
-        if self._async_client is not None:
-            return
-        self._async_client = httpx.AsyncClient(
-            timeout=self.timeout,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
+        # Operator-supplied JSON merged last into every request (e.g. OpenRouter's
+        # {"provider": {"zdr": true}} routing, #7055), so it can override the fields above.
+        self.extra_body = extra_body
+        self.initialized = False
+        self._session = LoopLocalSession(
+            timeout=per_phase_timeout(timeout),
+            headers={"Content-Type": "application/json"}
+            if is_azure_entra(api_key)
+            else {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
         )
 
+    async def initialize(self) -> None:
+        # Nothing to connect: the session is created lazily per event loop on first use.
+        self.initialized = True
+
     async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
-        if self._async_client is None:
+        if not self.initialized:
             raise RuntimeError("Reranker not initialized. Call initialize() first.")
 
         if not pairs:
@@ -581,32 +831,44 @@ class _CohereCompatibleRerankClient:
         all_scores = [0.0] * len(pairs)
 
         for query, indexed_texts in query_groups.items():
-            texts = [text for _, text in indexed_texts]
-            indices = [idx for idx, _ in indexed_texts]
-
-            body: dict[str, object] = {
-                "model": self.model,
-                "query": query,
-                "documents": texts,
-                "return_documents": False,
-            }
-            if self.include_top_n:
-                body["top_n"] = len(texts)
-
-            response = await self._async_client.post(
-                self.rerank_url,
-                headers=reranker_bank_attribution_headers(),
-                json=body,
-            )
-            response.raise_for_status()
-            result = response.json()
-
-            for item in result.get("results", []):
-                original_idx = item["index"]
-                score = item["relevance_score"]
-                all_scores[indices[original_idx]] = score
+            texts: list[str | dict[str, str]] = [text for _, text in indexed_texts]
+            for (idx, _), score in zip(indexed_texts, await self.scores(query, texts), strict=True):
+                all_scores[idx] = score
 
         return all_scores
+
+    async def scores(self, query: str | dict[str, str], documents: list[str | dict[str, str]]) -> list[float]:
+        """One request: each document's relevance score, aligned with ``documents``, 0.0 for one the
+        endpoint left out. A document is a text, or an object for endpoints that take one (an image
+        document, ``{"type": "image", "b64": ..., "text": ...}``, for a reranker that reads pictures).
+        The query is a text, or the same kind of object (``text`` optional) when the search is by a
+        picture, for a reranker that reads pictures."""
+        body: dict[str, object] = {
+            "model": self.model,
+            "query": query,
+            "documents": documents,
+            "return_documents": False,
+        }
+        if self.include_top_n:
+            body["top_n"] = len(documents)
+        if self.extra_body:
+            body.update(self.extra_body)
+
+        headers = reranker_bank_attribution_headers()
+        if is_azure_entra(self.api_key):
+            headers = {**headers, "Authorization": f"Bearer {await azure_entra_token()}"}
+        async with self._session.get().post(
+            self.rerank_url,
+            headers=headers,
+            json=body,
+        ) as response:
+            await raise_for_status(response)
+            result = await response.json(content_type=None)
+
+        scores = [0.0] * len(documents)
+        for item in result.get("results", []):
+            scores[item["index"]] = item["relevance_score"]
+        return scores
 
 
 class CohereCrossEncoder(CrossEncoderModel):
@@ -622,6 +884,8 @@ class CohereCrossEncoder(CrossEncoderModel):
         model: str = DEFAULT_RERANKER_COHERE_MODEL,
         base_url: str | None = None,
         timeout: float = 60.0,
+        max_concurrent: int = DEFAULT_RERANKER_COHERE_MAX_CONCURRENT,
+        extra_body: dict[str, Any] | None = None,
     ):
         """
         Initialize Cohere cross-encoder client.
@@ -631,22 +895,33 @@ class CohereCrossEncoder(CrossEncoderModel):
             model: Cohere rerank model name (default: rerank-english-v3.0)
             base_url: Custom base URL for Cohere-compatible API (e.g., Azure-hosted endpoint)
             timeout: Request timeout in seconds (default: 60.0)
+            max_concurrent: Rerank requests in flight at once across every recall in the
+                process; the rest wait here before sending.
+            extra_body: JSON merged into every request body. Only sent when base_url is set
+                (OpenRouter always sets it); the Cohere SDK path has no equivalent.
         """
         self.api_key = api_key
         self.model = model
         self.base_url = base_url
         self.timeout = timeout
+        self.max_concurrent = max_concurrent
+        # Held around the request only, so the timeout covers server time, not the wait
+        # behind other recalls: without it a burst queues at the server, waits there past
+        # the timeout and retries, adding load exactly when it is saturated.
+        # CrossLoopSemaphore for the same reason as DecisionModel's cap.
+        self._semaphore = CrossLoopSemaphore(max_concurrent or DEFAULT_RERANKER_COHERE_MAX_CONCURRENT)
         self._client = None
         # Used when base_url is set (Azure AI Foundry and other Cohere-compatible hosts).
         # Azure endpoints already include the full invoke path, so rerank_url == base_url
         # and top_n is omitted to match the existing Azure contract.
-        self._http_client: _CohereCompatibleRerankClient | None = (
-            _CohereCompatibleRerankClient(
+        self._http_client: CohereCompatibleRerankClient | None = (
+            CohereCompatibleRerankClient(
                 api_key=api_key,
                 model=model,
                 rerank_url=base_url,
                 timeout=timeout,
                 include_top_n=False,
+                extra_body=extra_body,
             )
             if base_url
             else None
@@ -658,11 +933,14 @@ class CohereCrossEncoder(CrossEncoderModel):
 
     async def initialize(self) -> None:
         """Initialize the Cohere client."""
-        if self._client is not None or (self._http_client and self._http_client._async_client):
+        if self._client is not None or (self._http_client and self._http_client.initialized):
             return
 
         base_url_msg = f" at {self.base_url}" if self.base_url else ""
-        logger.info(f"Reranker: initializing Cohere provider with model {self.model}{base_url_msg}")
+        logger.info(
+            f"Reranker: initializing Cohere provider with model {self.model}{base_url_msg} "
+            f"(max_concurrent={self.max_concurrent})"
+        )
 
         if self._http_client is not None:
             await self._http_client.initialize()
@@ -674,10 +952,13 @@ class CohereCrossEncoder(CrossEncoderModel):
             except ImportError:
                 raise ImportError("cohere is required for CohereCrossEncoder. Install it with: pip install cohere")
 
-            self._client = cohere.Client(api_key=self.api_key, timeout=self.timeout)
+            # The async client, awaited on the loop: the sync one would need a thread per
+            # in-flight rerank. One per loop, because its pooled connections belong to the
+            # loop that opened them (the sync client it replaced had no loop affinity).
+            self._client = LoopLocal(lambda: cohere.AsyncClient(api_key=self.api_key, timeout=self.timeout))
             logger.info("Reranker: Cohere provider initialized")
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
         Score query-document pairs using the Cohere Rerank API.
 
@@ -693,38 +974,36 @@ class CohereCrossEncoder(CrossEncoderModel):
         if not pairs:
             return []
 
-        if self._http_client is not None:
-            return await self._http_client.predict(pairs)
-
-        # Run sync Cohere SDK calls in thread pool
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._predict_sync_sdk, pairs)
-
-    def _predict_sync_sdk(self, pairs: list[tuple[str, str]]) -> list[float]:
-        """Synchronous predict using the native Cohere SDK."""
         query_groups: dict[str, list[tuple[int, str]]] = {}
         for idx, (query, text) in enumerate(pairs):
             query_groups.setdefault(query, []).append((idx, text))
 
+        # One request per query, never split: a server may return ranks rather than
+        # independent scores (e.g. 1 - rank/n), and those only compare within one request.
+        groups = list(query_groups.items())
+        results = await asyncio.gather(*(self._rerank_group(query, [t for _, t in items]) for query, items in groups))
+
         all_scores = [0.0] * len(pairs)
+        for (_, items), scores in zip(groups, results):
+            for (idx, _), score in zip(items, scores):
+                all_scores[idx] = score
+        return all_scores
 
-        for query, indexed_texts in query_groups.items():
-            texts = [text for _, text in indexed_texts]
-            indices = [idx for idx, _ in indexed_texts]
-
-            response = self._client.rerank(
+    async def _rerank_group(self, query: str, texts: list[str]) -> list[float]:
+        """Score ``texts`` against one query in a single request, within the concurrency cap."""
+        async with self._semaphore:
+            if self._http_client is not None:
+                return await self._http_client.predict([(query, text) for text in texts])
+            response = await self._client.get().rerank(
                 query=query,
                 documents=texts,
                 model=self.model,
                 return_documents=False,
             )
-
-            for result in response.results:
-                original_idx = result.index
-                score = result.relevance_score
-                all_scores[indices[original_idx]] = score
-
-        return all_scores
+        scores = [0.0] * len(texts)
+        for result in response.results:
+            scores[result.index] = result.relevance_score
+        return scores
 
 
 class ZeroEntropyCrossEncoder(CrossEncoderModel):
@@ -747,7 +1026,7 @@ class ZeroEntropyCrossEncoder(CrossEncoderModel):
     ):
         self.model = model
         self.base_url = base_url.rstrip("/") if base_url else self.DEFAULT_BASE_URL
-        self._client = _CohereCompatibleRerankClient(
+        self._client = CohereCompatibleRerankClient(
             api_key=api_key,
             model=model,
             rerank_url=f"{self.base_url}{self.RERANK_PATH}",
@@ -759,13 +1038,13 @@ class ZeroEntropyCrossEncoder(CrossEncoderModel):
         return "zeroentropy"
 
     async def initialize(self) -> None:
-        if self._client._async_client is not None:
+        if self._client.initialized:
             return
         logger.info(f"Reranker: initializing ZeroEntropy provider with model {self.model}")
         await self._client.initialize()
         logger.info("Reranker: ZeroEntropy provider initialized")
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         return await self._client.predict(pairs)
 
 
@@ -775,7 +1054,7 @@ class SiliconFlowCrossEncoder(CrossEncoderModel):
 
     SiliconFlow (https://siliconflow.cn) exposes a Cohere-compatible /rerank
     endpoint. Shares the HTTP client with ZeroEntropy/Cohere-custom-endpoint
-    via _CohereCompatibleRerankClient.
+    via CohereCompatibleRerankClient.
     """
 
     RERANK_PATH = "/rerank"
@@ -789,7 +1068,7 @@ class SiliconFlowCrossEncoder(CrossEncoderModel):
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self._client = _CohereCompatibleRerankClient(
+        self._client = CohereCompatibleRerankClient(
             api_key=api_key,
             model=model,
             rerank_url=f"{self.base_url}{self.RERANK_PATH}",
@@ -801,14 +1080,130 @@ class SiliconFlowCrossEncoder(CrossEncoderModel):
         return "siliconflow"
 
     async def initialize(self) -> None:
-        if self._client._async_client is not None:
+        if self._client.initialized:
             return
         logger.info(f"Reranker: initializing SiliconFlow provider at {self.base_url} with model {self.model}")
         await self._client.initialize()
         logger.info("Reranker: SiliconFlow provider initialized")
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         return await self._client.predict(pairs)
+
+
+class _NvidiaText(BaseModel):
+    text: str
+
+
+class _NvidiaRerankRequest(BaseModel):
+    model: str
+    query: _NvidiaText
+    passages: list[_NvidiaText]
+
+
+class _NvidiaRanking(BaseModel):
+    index: int
+    logit: float
+
+
+class _NvidiaRerankResponse(BaseModel):
+    rankings: list[_NvidiaRanking]
+
+
+class NvidiaCrossEncoder(CrossEncoderModel):
+    """
+    NVIDIA NIM cross-encoder using the native reranking API.
+
+    Not Cohere-compatible, so it cannot reuse CohereCompatibleRerankClient:
+    the path carries the model (/retrieval/<model>/reranking), the query is
+    {"text": ...}, each passage is {"text": ...}, and the response is
+    rankings[].logit — a raw logit, not a 0..1 relevance_score. Raw logits are
+    fine: each is a per-pair score, so they compare across batches and calls, and
+    recall's sigmoid normalization maps them into 0..1.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_RERANKER_NVIDIA_MODEL,
+        base_url: str = DEFAULT_RERANKER_NVIDIA_BASE_URL,
+        timeout: float = 60.0,
+        batch_size: int = DEFAULT_RERANKER_NVIDIA_BATCH_SIZE,
+        max_concurrent: int = DEFAULT_RERANKER_NVIDIA_MAX_CONCURRENT,
+    ):
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.rerank_url = f"{self.base_url}/retrieval/{model.strip('/')}/reranking"
+        self.timeout = timeout
+        self.batch_size = batch_size
+        self.max_concurrent = max_concurrent
+        # CrossLoopSemaphore, not asyncio.Semaphore: the encoder is built once and
+        # reached from every loop in the process — same reasoning as DecisionModel.
+        self._semaphore = CrossLoopSemaphore(max_concurrent)
+        self._session = LoopLocalSession(
+            timeout=per_phase_timeout(timeout),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        )
+
+    @property
+    def provider_name(self) -> str:
+        return "nvidia"
+
+    async def initialize(self) -> None:
+        # Nothing to connect: the session is created lazily per event loop on first use.
+        logger.info(
+            f"Reranker: initializing NVIDIA provider at {self.rerank_url} "
+            f"(batch_size={self.batch_size}, max_concurrent={self.max_concurrent})"
+        )
+
+    async def _rerank_batch(self, query: str, texts: list[str]) -> list[float]:
+        request = _NvidiaRerankRequest(
+            model=self.model, query=_NvidiaText(text=query), passages=[_NvidiaText(text=t) for t in texts]
+        )
+        async with self._semaphore:
+            async with self._session.get().post(
+                self.rerank_url,
+                headers=reranker_bank_attribution_headers(),
+                json=request.model_dump(),
+            ) as response:
+                await raise_for_status(response)
+                result = _NvidiaRerankResponse.model_validate(await response.json(content_type=None))
+        scores = [0.0] * len(texts)
+        for ranking in result.rankings:
+            scores[ranking.index] = ranking.logit
+        return scores
+
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        # One request per distinct query (like the Cohere-compatible client), split
+        # into batch_size slices because the API caps passages per request; slices
+        # run concurrently, bounded by max_concurrent across all calls.
+        query_groups: dict[str, list[int]] = {}
+        for idx, (query, _) in enumerate(pairs):
+            query_groups.setdefault(query, []).append(idx)
+
+        slices = [
+            (query, indices[i : i + self.batch_size])
+            for query, indices in query_groups.items()
+            for i in range(0, len(indices), self.batch_size)
+        ]
+        # create_task copies contextvars, so the per-bank attribution header reaches every slice.
+        tasks = [
+            asyncio.create_task(self._rerank_batch(query, [pairs[idx][1] for idx in indices]))
+            for query, indices in slices
+        ]
+        try:
+            # Awaited in order, so the earliest failing slice is the one raised; its
+            # siblings are cancelled rather than left running unobserved.
+            results = [await task for task in tasks]
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        all_scores = [0.0] * len(pairs)
+        for (_, indices), scores in zip(slices, results):
+            for idx, score in zip(indices, scores):
+                all_scores[idx] = score
+        return all_scores
 
 
 class RRFPassthroughCrossEncoder(CrossEncoderModel):
@@ -820,6 +1215,8 @@ class RRFPassthroughCrossEncoder(CrossEncoderModel):
     - Deployments where reranking latency is unacceptable
     - Debugging to isolate retrieval vs reranking issues
     """
+
+    traces_calls = False  # no model call to trace
 
     def __init__(self):
         """Initialize RRF passthrough cross-encoder."""
@@ -833,7 +1230,7 @@ class RRFPassthroughCrossEncoder(CrossEncoderModel):
         """No initialization needed."""
         logger.info("Reranker: RRF passthrough provider initialized (neural reranking disabled)")
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
         Return neutral scores - actual ranking uses RRF scores from retrieval.
 
@@ -923,13 +1320,14 @@ class FlashRankCrossEncoder(CrossEncoderModel):
         # Configure ONNX session options before Ranker creates the session.
         # When cpu_mem_arena=False (default), ONNX won't pre-allocate an arena
         # that grows monotonically, keeping RSS bounded after rerank batches.
-        if not self.cpu_mem_arena:
-            import onnxruntime as ort
+        # The session is always rebuilt, not only when the arena is off: FlashRank's
+        # own session sizes its pool to every physical core with spinning on, which
+        # under a CPU quota throttled each recall for minutes (#5725).
+        import onnxruntime as ort
 
-            session_options = ort.SessionOptions()
-            session_options.enable_cpu_mem_arena = False
-        else:
-            session_options = None
+        session_options = ort.SessionOptions()
+        session_options.enable_cpu_mem_arena = self.cpu_mem_arena
+        bound_onnx_session(session_options)
 
         # Initialize ranker with optional cache directory
         ranker_kwargs: dict = {"model_name": self.model_name, "max_length": self.max_length}
@@ -938,12 +1336,9 @@ class FlashRankCrossEncoder(CrossEncoderModel):
 
         self._ranker = Ranker(**ranker_kwargs)
 
-        # Patch the ONNX session options if arena is disabled.
         # FlashRank's Ranker doesn't expose SessionOptions in its API,
         # so we replace the session after initialization.
-        if session_options is not None and hasattr(self._ranker, "session"):
-            import onnxruntime as ort
-
+        if hasattr(self._ranker, "session"):
             model_file = None
             model_dir = getattr(self._ranker, "model_dir", None)
             if model_dir:
@@ -954,7 +1349,11 @@ class FlashRankCrossEncoder(CrossEncoderModel):
                     break
             if model_file:
                 self._ranker.session = ort.InferenceSession(model_file, sess_options=session_options)
-                logger.info("Reranker: replaced FlashRank ONNX session with cpu_mem_arena=False")
+                logger.info(
+                    "Reranker: replaced FlashRank ONNX session (cpu_mem_arena=%s, threads=%s)",
+                    self.cpu_mem_arena,
+                    session_options.intra_op_num_threads,
+                )
 
         # Initialize shared executor
         if FlashRankCrossEncoder._executor is None:
@@ -968,7 +1367,7 @@ class FlashRankCrossEncoder(CrossEncoderModel):
         else:
             logger.info("Reranker: FlashRank provider initialized (using existing executor)")
 
-    def _predict_sync(self, pairs: list[tuple[str, str]]) -> list[float]:
+    def _predict_sync(self, pairs: list[tuple[str, str]], cancelled: threading.Event | None = None) -> list[float]:
         """Synchronous predict — each query group, in bounded batches.
 
         FlashRank scores every passage of a request in one ONNX forward pass, and
@@ -1003,6 +1402,8 @@ class FlashRankCrossEncoder(CrossEncoderModel):
                 global_indices = [idx for idx, _ in indexed_texts]
 
                 for start in range(0, len(indexed_texts), self.batch_size):
+                    if cancelled is not None and cancelled.is_set():
+                        raise asyncio.CancelledError()
                     batch = indexed_texts[start : start + self.batch_size]
 
                     # Build passages list for FlashRank. Ids are batch-local, so
@@ -1024,7 +1425,7 @@ class FlashRankCrossEncoder(CrossEncoderModel):
         finally:
             release_local_inference_memory(self._device_type)
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
         Score query-document pairs using FlashRank.
 
@@ -1038,19 +1439,203 @@ class FlashRankCrossEncoder(CrossEncoderModel):
             raise RuntimeError("Reranker not initialized. Call initialize() first.")
 
         # Run in thread pool to avoid blocking event loop
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(FlashRankCrossEncoder._executor, self._predict_sync, pairs)
+        return await _run_batches_in_executor(FlashRankCrossEncoder._executor, self._predict_sync, pairs)
 
 
-def _truncate_to_tokens(text: str, max_tokens: int) -> str:
-    """Truncate text to at most max_tokens using the shared tiktoken encoder."""
-    from .memory_engine import _get_tiktoken_encoding
+class OnnxCrossEncoder(CrossEncoderModel):
+    """Any cross-encoder exported to ONNX, run in-process with ONNX Runtime.
 
-    enc = _get_tiktoken_encoding()
-    tokens = enc.encode(text)
-    if len(tokens) <= max_tokens:
-        return text
-    return enc.decode(tokens[:max_tokens])
+    The reranking twin of ``OnnxEmbeddings``: an ``onnxruntime`` session for the graph
+    and ``AutoTokenizer`` for the tokenizer, so models outside FlashRank's catalog run
+    without PyTorch or a TEI sidecar. Scores are the model's raw logits, like the
+    ``local`` provider, so switching between the two keeps the ranking and the
+    downstream sigmoid unchanged.
+    """
+
+    # Shared executor across instances: its worker count is what caps concurrent passes.
+    _executor: ThreadPoolExecutor | None = None
+    _max_concurrent: int = DEFAULT_RERANKER_ONNX_MAX_CONCURRENT
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_RERANKER_LOCAL_MODEL,
+        model_path: str | None = None,
+        tokenizer_name_or_path: str | None = None,
+        onnx_file: str = DEFAULT_RERANKER_ONNX_FILE,
+        max_tokens: int = DEFAULT_RERANKER_ONNX_MAX_TOKENS,
+        batch_size: int = DEFAULT_RERANKER_ONNX_BATCH_SIZE,
+        threads: int = DEFAULT_RERANKER_ONNX_THREADS,
+        max_concurrent: int = DEFAULT_RERANKER_ONNX_MAX_CONCURRENT,
+        cpu_mem_arena: bool = DEFAULT_RERANKER_ONNX_CPU_MEM_ARENA,
+        timeout: float = DEFAULT_RERANKER_LOCAL_TIMEOUT,
+    ):
+        self.model_id = model_id
+        self.model_path = model_path
+        if model_path and tokenizer_name_or_path is None:
+            logger.warning(
+                "Reranker: ONNX model_path is set without tokenizer_name_or_path; falling back to tokenizer "
+                "from model_id %s. Set HINDSIGHT_API_RERANKER_ONNX_TOKENIZER_NAME_OR_PATH when using local files.",
+                model_id,
+            )
+        self.tokenizer_name_or_path = tokenizer_name_or_path or model_id
+        self.onnx_file = onnx_file
+        self.max_tokens = max_tokens
+        if batch_size < 1:
+            raise ValueError("ONNX reranker batch_size must be >= 1")
+        self.batch_size = batch_size
+        if threads < 0:
+            raise ValueError("ONNX reranker threads must be >= 0 (0 = the native thread cap)")
+        self.threads = threads
+        self.cpu_mem_arena = cpu_mem_arena
+        self.timeout = timeout
+        self._session = None
+        self._tokenizer = None
+        OnnxCrossEncoder._max_concurrent = max(1, max_concurrent)
+
+    @property
+    def provider_name(self) -> str:
+        return "onnx"
+
+    @property
+    def blocking_init(self) -> bool:
+        return True
+
+    async def initialize(self) -> None:
+        if self._session is not None:
+            return
+
+        # Imports transformers; see LOCAL_MODEL_BUILD_LOCK.
+        with LOCAL_MODEL_BUILD_LOCK:
+            try:
+                import onnxruntime as ort
+                from transformers import AutoTokenizer
+            except ImportError as exc:
+                raise ImportError(
+                    "onnxruntime and transformers are required for the 'onnx' reranker. "
+                    "Install with: pip install 'hindsight-api-slim[local-onnx]'"
+                ) from exc
+
+        model_path = self.model_path
+        if not model_path:
+            try:
+                from huggingface_hub import snapshot_download
+            except ImportError as exc:
+                raise ImportError(
+                    "huggingface-hub is required to download ONNX reranker models. "
+                    "Set HINDSIGHT_API_RERANKER_ONNX_MODEL_PATH or install local-onnx."
+                ) from exc
+            # Also fetch the conventional external-weights sidecar of large exports.
+            snapshot_dir = snapshot_download(
+                repo_id=self.model_id, allow_patterns=[self.onnx_file, f"{self.onnx_file}_data"]
+            )
+            model_path = os.path.join(snapshot_dir, self.onnx_file)
+
+        logger.info(
+            "Reranker: initializing ONNX provider with %s (threads=%s, max_concurrent=%s, batch_size=%s)",
+            model_path,
+            self.threads or onnx_intra_op_threads(),
+            OnnxCrossEncoder._max_concurrent,
+            self.batch_size,
+        )
+        # Imports transformers; see LOCAL_MODEL_BUILD_LOCK.
+        with LOCAL_MODEL_BUILD_LOCK:
+            self._tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name_or_path)
+        session_options = ort.SessionOptions()
+        # The arena caches freed activation blocks and never returns them, so RSS would
+        # hold the largest batch's high-water mark forever (same as FlashRank/OnnxEmbeddings).
+        session_options.enable_cpu_mem_arena = self.cpu_mem_arena
+        # Idle worker threads otherwise busy-wait for the next op; measured ~1 core of
+        # burn per pass for no latency gain on a 300-candidate rerank.
+        bound_onnx_session(session_options, self.threads)
+        self._session = ort.InferenceSession(
+            model_path, sess_options=session_options, providers=["CPUExecutionProvider"]
+        )
+
+        assert_finite_local_output(
+            self._predict_sync([("hindsight startup probe", "hindsight startup probe")]),
+            label=f"Reranker[{model_path}]",
+        )
+
+        if OnnxCrossEncoder._executor is None:
+            OnnxCrossEncoder._executor = ThreadPoolExecutor(
+                max_workers=OnnxCrossEncoder._max_concurrent, thread_name_prefix="onnx-reranker"
+            )
+        logger.info("Reranker: ONNX provider initialized")
+
+    def _predict_sync(self, pairs: list[tuple[str, str]], cancelled: threading.Event | None = None) -> list[float]:
+        """Score ``pairs`` in bounded forward passes, longest first.
+
+        Each pass pads to its longest pair and allocates ``batch * heads * seq^2``
+        attention, so batches stay small (#3355) and similar lengths share a batch.
+        Padding is masked, so grouping never changes a score. Shares the ``local``
+        provider's wall-clock budget (#4696), checked between passes: a model too big
+        for the CPU hands back what it scored instead of holding recall for minutes.
+        """
+        if self._session is None or self._tokenizer is None:
+            raise RuntimeError("Reranker not initialized. Call initialize() first.")
+        order = sorted(range(len(pairs)), key=lambda i: len(pairs[i][0]) + len(pairs[i][1]), reverse=True)
+        scores: list[float | None] = [None] * len(pairs)
+        deadline = time.monotonic() + self.timeout if self.timeout > 0 else None
+        for start in range(0, len(order), self.batch_size):
+            if cancelled is not None and cancelled.is_set():
+                raise asyncio.CancelledError()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RerankTimeoutError(scores, self.timeout, self.model_path or self.model_id)
+            window = order[start : start + self.batch_size]
+            batch = self._score_batch([pairs[i] for i in window])
+            for index, score in zip(window, batch, strict=True):
+                scores[index] = score
+        return [0.0 if score is None else score for score in scores]
+
+    def _score_batch(self, pairs: list[tuple[str, str]]) -> list[float]:
+        """Run one forward pass and reduce the logits to one raw score per pair."""
+        assert self._session is not None and self._tokenizer is not None
+
+        import numpy as np
+
+        encoded = self._tokenizer(
+            [query for query, _ in pairs],
+            [doc for _, doc in pairs],
+            padding=True,
+            truncation=True,
+            max_length=self.max_tokens,
+            return_tensors="np",
+        )
+        input_names = {inp.name for inp in self._session.get_inputs()}
+        ort_inputs = {name: value for name, value in encoded.items() if name in input_names}
+        if "token_type_ids" in input_names and "token_type_ids" not in ort_inputs:
+            ort_inputs["token_type_ids"] = np.zeros_like(encoded["input_ids"])
+
+        logits = np.asarray(self._session.run(None, ort_inputs)[0], dtype=np.float64)
+        logits = logits.reshape(len(pairs), -1)
+        if logits.shape[1] == 1:
+            return logits[:, 0].tolist()
+        if logits.shape[1] == 2:
+            # Binary [irrelevant, relevant] heads: the log-odds of "relevant", whose
+            # sigmoid (applied downstream) is exactly the model's softmax probability.
+            return (logits[:, 1] - logits[:, 0]).tolist()
+        raise ValueError(
+            f"ONNX reranker {self.model_path or self.model_id} returned {logits.shape[1]} logits per pair; expected 1 or 2"
+        )
+
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        if self._session is None:
+            raise RuntimeError("Reranker not initialized. Call initialize() first.")
+        if not pairs:
+            return []
+        return await _run_batches_in_executor(OnnxCrossEncoder._executor, self._predict_sync, pairs)
+
+
+def _truncate_docs_to_tokens(texts: list[str], max_tokens: int) -> list[str]:
+    """Truncate every candidate document to at most ``max_tokens``.
+
+    Batched rather than looped: reranking truncates the whole candidate list on
+    every call, and the shared tokenizer cuts a list in Rust with the GIL released.
+    The overwhelming majority already fit, and those come back untouched.
+    """
+    from .token_encoding import truncate_many_to_tokens
+
+    return [result.text for result in truncate_many_to_tokens(texts, max_tokens)]
 
 
 class LiteLLMCrossEncoder(CrossEncoderModel):
@@ -1076,7 +1661,6 @@ class LiteLLMCrossEncoder(CrossEncoderModel):
         api_key: str | None = None,
         model: str = DEFAULT_RERANKER_LITELLM_MODEL,
         timeout: float = 60.0,
-        max_tokens_per_doc: int | None = DEFAULT_RERANKER_LITELLM_MAX_TOKENS_PER_DOC,
     ):
         """
         Initialize LiteLLM cross-encoder client.
@@ -1087,36 +1671,31 @@ class LiteLLMCrossEncoder(CrossEncoderModel):
             model: Reranking model name (default: cohere/rerank-english-v3.0)
                    Use provider prefix (e.g., cohere/, together_ai/, voyage/)
             timeout: Request timeout in seconds (default: 60.0)
-            max_tokens_per_doc: If set, truncate each document to this many tokens before
-                                sending to the reranker (uses tiktoken cl100k_base encoding).
-                                Useful for models with small context windows (e.g. 1024 tokens).
         """
         self.api_base = api_base.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
-        self.max_tokens_per_doc = max_tokens_per_doc
-        self._async_client: httpx.AsyncClient | None = None
+        self._initialized = False
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        self._session = LoopLocalSession(timeout=per_phase_timeout(timeout), headers=headers)
 
     @property
     def provider_name(self) -> str:
         return "litellm"
 
     async def initialize(self) -> None:
-        """Initialize the async HTTP client."""
-        if self._async_client is not None:
+        """Mark the provider ready; the HTTP session is created lazily per event loop."""
+        if self._initialized:
             return
 
         logger.info(f"Reranker: initializing LiteLLM provider at {self.api_base} with model {self.model}")
-
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
-        self._async_client = httpx.AsyncClient(timeout=self.timeout, headers=headers)
+        self._initialized = True
         logger.info("Reranker: LiteLLM provider initialized")
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
         Score query-document pairs using the LiteLLM proxy's /rerank endpoint.
 
@@ -1126,7 +1705,7 @@ class LiteLLMCrossEncoder(CrossEncoderModel):
         Returns:
             List of relevance scores
         """
-        if self._async_client is None:
+        if not self._initialized:
             raise RuntimeError("Reranker not initialized. Call initialize() first.")
 
         if not pairs:
@@ -1143,12 +1722,10 @@ class LiteLLMCrossEncoder(CrossEncoderModel):
 
         for query, indexed_texts in query_groups.items():
             texts = [text for _, text in indexed_texts]
-            if self.max_tokens_per_doc is not None:
-                texts = [_truncate_to_tokens(t, self.max_tokens_per_doc) for t in texts]
             indices = [idx for idx, _ in indexed_texts]
 
             # LiteLLM /rerank follows Cohere API format
-            response = await self._async_client.post(
+            async with self._session.get().post(
                 f"{self.api_base}/rerank",
                 headers=reranker_bank_attribution_headers(),
                 json={
@@ -1157,9 +1734,9 @@ class LiteLLMCrossEncoder(CrossEncoderModel):
                     "documents": texts,
                     "top_n": len(texts),  # Return all scores
                 },
-            )
-            response.raise_for_status()
-            result = response.json()
+            ) as response:
+                await raise_for_status(response)
+                result = await response.json(content_type=None)
 
             # Map scores back to original positions
             # Response format: {"results": [{"index": 0, "relevance_score": 0.9}, ...]}
@@ -1191,7 +1768,6 @@ class LiteLLMSDKCrossEncoder(CrossEncoderModel):
         model: str = DEFAULT_RERANKER_LITELLM_SDK_MODEL,
         api_base: str | None = None,
         timeout: float = 60.0,
-        max_tokens_per_doc: int | None = DEFAULT_RERANKER_LITELLM_MAX_TOKENS_PER_DOC,
     ):
         """
         Initialize LiteLLM SDK cross-encoder client.
@@ -1202,15 +1778,11 @@ class LiteLLMSDKCrossEncoder(CrossEncoderModel):
             model: Model name with provider prefix (e.g., "deepinfra/Qwen3-reranker-8B")
             api_base: Custom base URL for API (optional)
             timeout: Request timeout in seconds (default: 60.0)
-            max_tokens_per_doc: If set, truncate each document to this many tokens before
-                                sending to the reranker (uses tiktoken cl100k_base encoding).
-                                Useful for models with small context windows (e.g. 1024 tokens).
         """
         self.api_key = api_key
         self.model = model
         self.api_base = api_base
         self.timeout = timeout
-        self.max_tokens_per_doc = max_tokens_per_doc
         self._initialized = False
         self._litellm = None  # Will be set during initialization
 
@@ -1236,7 +1808,7 @@ class LiteLLMSDKCrossEncoder(CrossEncoderModel):
         self._initialized = True
         logger.info("Reranker: LiteLLM SDK provider initialized")
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
         Score query-document pairs using the LiteLLM SDK.
 
@@ -1264,8 +1836,6 @@ class LiteLLMSDKCrossEncoder(CrossEncoderModel):
 
         for query, indexed_texts in query_groups.items():
             texts = [text for _, text in indexed_texts]
-            if self.max_tokens_per_doc is not None:
-                texts = [_truncate_to_tokens(t, self.max_tokens_per_doc) for t in texts]
             indices = [idx for idx, _ in indexed_texts]
 
             # Build kwargs for rerank call
@@ -1324,14 +1894,15 @@ class JinaMLXCrossEncoder(CrossEncoderModel):
         # which has an unguarded window where `from transformers import AutoTokenizer`
         # raises ImportError if another thread is concurrently initializing the
         # namespace (e.g. embeddings init in an executor thread).
-        # See: https://github.com/vectorize-io/hindsight/issues/994
-        import transformers
+        # See: https://github.com/vectorize-io/hindsight/issues/994 and #6069.
+        with LOCAL_MODEL_BUILD_LOCK:
+            import transformers
 
-        _ = transformers.AutoTokenizer
+            _ = transformers.AutoTokenizer
 
         try:
-            import mlx.core  # noqa: F401
-            import mlx_lm  # noqa: F401
+            import mlx.core  # noqa: F401  # ty: ignore[unresolved-import]
+            import mlx_lm  # noqa: F401  # ty: ignore[unresolved-import]
         except ImportError as exc:
             # Only swallow "package not installed" errors. Anything else (e.g. a
             # transitive import failure inside mlx_lm) must surface verbatim so
@@ -1340,9 +1911,16 @@ class JinaMLXCrossEncoder(CrossEncoderModel):
             msg = str(exc)
             if "mlx" not in msg and "mlx_lm" not in msg:
                 raise
+            # mlx is Apple's Metal/unified-memory framework, so the local-ml extra
+            # only installs it on macOS arm64 (see pyproject.toml). Missing here
+            # therefore usually means "wrong platform", not "forgot the extra" —
+            # say both, and name the way out.
             raise ImportError(
-                "mlx and mlx-lm are required for JinaMLXCrossEncoder. "
-                "Install with: pip install mlx>=0.31.0 mlx-lm>=0.31.1 safetensors>=0.6.2"
+                "mlx and mlx-lm are required for the 'jina-mlx' reranker, and are only "
+                "installed on Apple Silicon — mlx is Apple's Metal framework, and its "
+                "Linux build is CPU-only and slower than the 'local' provider. Set "
+                "HINDSIGHT_API_RERANKER_PROVIDER=local (or a hosted provider), or install "
+                "them yourself: pip install mlx>=0.31.0 mlx-lm>=0.31.1 safetensors>=0.6.2"
             ) from exc
 
         loop = asyncio.get_event_loop()
@@ -1371,6 +1949,10 @@ class JinaMLXCrossEncoder(CrossEncoderModel):
         # Device::end_encoding() crash with SIGSEGV (NULL deref).
         # Serialize all reranker inference through this lock.
         self._mlx_lock = threading.Lock()
+        # Picked up by release_local_inference_memory() below, which routes "mlx" to
+        # mx.clear_cache(). Without it MLX holds every freed Metal buffer for the life
+        # of the process.
+        self._device_type = "mlx"
         logger.info("Reranker: jina-mlx provider initialized")
 
     def _predict_sync(self, pairs: list[tuple[str, str]]) -> list[float]:
@@ -1385,17 +1967,22 @@ class JinaMLXCrossEncoder(CrossEncoderModel):
         all_scores = [0.0] * len(pairs)
 
         with self._mlx_lock:
-            for query, indexed_docs in query_groups.items():
-                docs = [doc for _, doc in indexed_docs]
-                indices = [idx for idx, _ in indexed_docs]
-                results = self._reranker.rerank(query, docs)
-                for result in results:
-                    original_idx = result["index"]
-                    all_scores[indices[original_idx]] = result["relevance_score"]
+            try:
+                for query, indexed_docs in query_groups.items():
+                    docs = [doc for _, doc in indexed_docs]
+                    indices = [idx for idx, _ in indexed_docs]
+                    results = self._reranker.rerank(query, docs)
+                    for result in results:
+                        original_idx = result["index"]
+                        all_scores[indices[original_idx]] = result["relevance_score"]
+            finally:
+                # Inside the lock: MLX Metal ops are not thread-safe, which is why
+                # #1113 introduced _mlx_lock in the first place.
+                release_local_inference_memory(self._device_type)
 
         return all_scores
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         if self._reranker is None:
             raise RuntimeError("Reranker not initialized. Call initialize() first.")
 
@@ -1407,7 +1994,7 @@ class GoogleCrossEncoder(CrossEncoderModel):
     """
     Google Discovery Engine cross-encoder using the Ranking REST API.
 
-    Uses httpx + google-auth for lightweight REST calls (no gRPC/protobuf).
+    Uses aiohttp + google-auth for lightweight REST calls (no gRPC/protobuf).
     Supports ADC (Application Default Credentials) or service account key file.
 
     Available models:
@@ -1445,25 +2032,28 @@ class GoogleCrossEncoder(CrossEncoderModel):
         self.service_account_key = service_account_key
         self.location = location
         self.timeout = timeout
-        self._credentials = None
-        self._client: httpx.Client | None = None
+        self._credentials: Any = None
+        self._session = LoopLocalSession(timeout=per_phase_timeout(timeout))
+        # Set by initialize(); None means not initialized.
         self._rank_url: str | None = None
 
     @property
     def provider_name(self) -> str:
         return "google"
 
-    def _get_auth_headers(self) -> dict[str, str]:
+    async def _get_auth_headers(self) -> dict[str, str]:
         """Get Authorization header with a fresh access token."""
         import google.auth.transport.requests
 
         if not self._credentials.valid:
-            self._credentials.refresh(google.auth.transport.requests.Request())
+            # google-auth has no public async refresh API: its refresh is a blocking
+            # token-endpoint round trip, so it runs in a thread rather than on the loop.
+            await asyncio.to_thread(self._credentials.refresh, google.auth.transport.requests.Request())
         return {"Authorization": f"Bearer {self._credentials.token}"}
 
     async def initialize(self) -> None:
-        """Initialize credentials and HTTP client."""
-        if self._client is not None:
+        """Initialize credentials; the HTTP session is created lazily per event loop."""
+        if self._rank_url is not None:
             return
 
         auth_method = "ADC" if not self.service_account_key else "service_account"
@@ -1489,18 +2079,32 @@ class GoogleCrossEncoder(CrossEncoderModel):
                 raise ImportError(
                     "google-auth is required for GoogleCrossEncoder. Install it with: pip install google-auth"
                 )
-            self._credentials, _ = google.auth.default(scopes=self.SCOPES)
+            # ADC discovery can probe the GCE metadata server with a blocking request, and
+            # google-auth has no async equivalent, so it runs in a thread.
+            self._credentials, _ = await asyncio.to_thread(google.auth.default, scopes=self.SCOPES)
 
         ranking_config = f"projects/{self.project_id}/locations/{self.location}/rankingConfigs/default_ranking_config"
         self._rank_url = f"{self.API_BASE}/{ranking_config}:rank"
-        self._client = httpx.Client(timeout=self.timeout)
 
         logger.info("Reranker: Google Discovery Engine provider initialized")
 
-    def _predict_sync(self, pairs: list[tuple[str, str]]) -> list[float]:
-        """Synchronous predict via REST API."""
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        """
+        Score query-document pairs using Google Discovery Engine Ranking API.
+
+        Args:
+            pairs: List of (query, document) tuples to score
+
+        Returns:
+            List of relevance scores (0-1, higher = more relevant)
+        """
+        if self._rank_url is None:
+            raise RuntimeError("Reranker not initialized. Call initialize() first.")
+
         if not pairs:
             return []
+
+        session = self._session.get()
 
         # Group pairs by query
         query_groups: dict[str, list[tuple[int, str]]] = {}
@@ -1522,18 +2126,18 @@ class GoogleCrossEncoder(CrossEncoderModel):
 
                 records = [{"id": str(i), "content": text} for i, text in enumerate(batch_texts)]
 
-                response = self._client.post(
+                async with session.post(
                     self._rank_url,
-                    headers=self._get_auth_headers(),
+                    headers=await self._get_auth_headers(),
                     json={
                         "model": self.model,
                         "query": query,
                         "records": records,
                         "topN": len(records),
                     },
-                )
-                response.raise_for_status()
-                result = response.json()
+                ) as response:
+                    await raise_for_status(response)
+                    result = await response.json(content_type=None)
 
                 for record in result.get("records", []):
                     local_idx = int(record["id"])
@@ -1541,51 +2145,108 @@ class GoogleCrossEncoder(CrossEncoderModel):
 
         return all_scores
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
-        """
-        Score query-document pairs using Google Discovery Engine Ranking API.
 
-        Args:
-            pairs: List of (query, document) tuples to score
+class _DashScopeRerankResult(BaseModel):
+    index: int
+    relevance_score: float
 
-        Returns:
-            List of relevance scores (0-1, higher = more relevant)
-        """
-        if self._client is None:
-            raise RuntimeError("Reranker not initialized. Call initialize() first.")
 
-        if not pairs:
-            return []
+class _DashScopeCompatibleResponse(BaseModel):
+    results: list[_DashScopeRerankResult] = []
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._predict_sync, pairs)
+
+class _DashScopeNativeOutput(BaseModel):
+    results: list[_DashScopeRerankResult] = []
+
+
+class _DashScopeNativeResponse(BaseModel):
+    output: _DashScopeNativeOutput
+
+
+class DashScopeRerankClient(CohereCompatibleRerankClient):
+    """DashScope rerank client speaking whichever format the configured URL serves.
+
+    DashScope has two rerank endpoints. The compatible one (``.../compatible-api/v1/reranks``)
+    takes the flat Cohere body and answers ``{results: [...]}``. The native one
+    (``.../api/v1/services/rerank/text-rerank/text-rerank``) nests the request under
+    ``input`` / ``parameters`` and answers ``{output: {results: [...]}}``; some models
+    (gte-rerank-v2, qwen3-vl-rerank) are only served there. The format follows the URL
+    path, so pasting the URL from Alibaba's docs is the only setting needed (#5491).
+    """
+
+    NATIVE_PATH_MARKER = "/services/rerank/"
+
+    def __init__(self, api_key: str, model: str, rerank_url: str, timeout: float, instruct: str | None):
+        super().__init__(api_key=api_key, model=model, rerank_url=rerank_url, timeout=timeout)
+        self.instruct = instruct
+        self.native = self.NATIVE_PATH_MARKER in rerank_url
+
+    async def scores(self, query: str | dict[str, str], documents: list[str | dict[str, str]]) -> list[float]:
+        if self.native:
+            # return_documents is left out: DashScope does not list it for qwen3.7-text-rerank,
+            # and it defaults to false anyway.
+            parameters: dict[str, object] = {"top_n": len(documents)}
+            if self.instruct:
+                parameters["instruct"] = self.instruct
+            body: dict[str, object] = {
+                "model": self.model,
+                "input": {"query": query, "documents": documents},
+                "parameters": parameters,
+            }
+        else:
+            body = {
+                "model": self.model,
+                "query": query,
+                "documents": documents,
+                "top_n": len(documents),
+                "return_documents": False,
+            }
+            if self.instruct:
+                body["instruct"] = self.instruct
+
+        async with self._session.get().post(
+            self.rerank_url,
+            headers=reranker_bank_attribution_headers(),
+            json=body,
+        ) as response:
+            await raise_for_status(response)
+            payload = await response.json(content_type=None)
+
+        if self.native:
+            results = _DashScopeNativeResponse.model_validate(payload).output.results
+        else:
+            results = _DashScopeCompatibleResponse.model_validate(payload).results
+        scores = [0.0] * len(documents)
+        for item in results:
+            scores[item.index] = item.relevance_score
+        return scores
 
 
 class AlibabaCloudCrossEncoder(CrossEncoderModel):
     """
     Alibaba Cloud DashScope text reranking API.
 
-    Uses the Cohere-compatible /reranks endpoint, which is the standard interface
-    for qwen3-rerank. Authentication via HINDSIGHT_API_RERANKER_ALIBABA_API_KEY
-    (or DASHSCOPE_API_KEY as a fallback).
+    Talks to ``rerank_url``: by default the Cohere-compatible /reranks endpoint (qwen3-rerank),
+    or the native DashScope endpoint when the URL points at one (see DashScopeRerankClient).
+    Authentication via HINDSIGHT_API_RERANKER_ALIBABA_API_KEY.
     See: https://help.aliyun.com/zh/model-studio/text-rerank-api
     """
-
-    RERANK_URL = "https://dashscope.aliyuncs.com/compatible-api/v1/reranks"
 
     def __init__(
         self,
         api_key: str,
         model: str = DEFAULT_RERANKER_ALIBABA_MODEL,
         timeout: float = 60.0,
+        rerank_url: str = DEFAULT_RERANKER_ALIBABA_BASE_URL,
+        instruct: str | None = None,
     ):
         self.model = model
-        self._client = _CohereCompatibleRerankClient(
+        self._client = DashScopeRerankClient(
             api_key=api_key,
             model=model,
-            rerank_url=self.RERANK_URL,
+            rerank_url=rerank_url,
             timeout=timeout,
-            include_return_documents=False,
+            instruct=instruct,
         )
 
     @property
@@ -1593,13 +2254,13 @@ class AlibabaCloudCrossEncoder(CrossEncoderModel):
         return "alibaba"
 
     async def initialize(self) -> None:
-        if self._client._async_client is not None:
+        if self._client.initialized:
             return
         logger.info(f"Reranker: initializing Alibaba Cloud provider with model {self.model}")
         await self._client.initialize()
         logger.info("Reranker: Alibaba Cloud provider initialized")
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         return await self._client.predict(pairs)
 
 
@@ -1612,11 +2273,25 @@ class MultiCrossEncoder(CrossEncoderModel):
     ranking quality (whatever the next member gives) instead of the whole recall.
     Put ``rrf`` last to degrade to the fusion order rather than failing.
 
-    Each member keeps its own retry budget, so we only advance after a member has
-    exhausted its retries and raised. A member that fails to initialize is not
-    fatal — that is the point of the chain — it is retried lazily on the next
-    request that reaches it.
+    Each member keeps its own retry budget (``create_cross_encoder`` gives every
+    remote member a ``retry_policy``), so we only advance after a member has
+    exhausted its retries and raised — an ordinary quota blip does not burn a
+    fallback. This chain holds no policy of its own: retrying here would retry the
+    whole failover sequence rather than the member that stumbled. A member that fails to initialize is not fatal — that is the point of
+    the chain — it is retried lazily once its cooldown (below) is over.
+
+    A member that fails is benched for ``MEMBER_COOLDOWN_SECONDS``: requests try
+    it after the healthy members instead of first, so an outage costs one slow
+    request per cooldown rather than every recall paying the dead member's
+    retries. The first request after the cooldown probes it again.
     """
+
+    # Same idea as MultiLLMProvider's cooldown, minus its config and doubling: a
+    # reranker outage is a host being down, not an hours-long quota to back off from.
+    # ponytail: fixed cooldown, make it a setting if operators ask to tune it
+    MEMBER_COOLDOWN_SECONDS = 30.0
+
+    traces_calls = False  # each member's predict() traces its own attempt
 
     def __init__(self, members: list[CrossEncoderModel]) -> None:
         if len(members) < 2:
@@ -1625,18 +2300,21 @@ class MultiCrossEncoder(CrossEncoderModel):
         self._ready = [False] * len(members)
         self._locks = [asyncio.Lock() for _ in members]
         self._active = 0
+        self._benched_until = [0.0] * len(members)
 
     @property
     def provider_name(self) -> str:
         """The provider of the member that last served a request (primary before any).
 
-        Callers use this to detect a passthrough reranker, so it has to track the
-        member actually serving rather than name the chain: a chain that has
-        degraded to its ``rrf`` member is passthrough. Concurrent requests share it,
-        so a request that fails over can briefly mislabel a neighbour — this only
-        tunes downstream scoring, never correctness.
+        This shared cursor is for diagnostics only: concurrent requests can move
+        it after another request received its scores. Recall uses the provider
+        captured on RerankResult to decide passthrough scoring and response metadata.
         """
         return self._members[self._active].provider_name
+
+    @property
+    def primary_provider_name(self) -> str:
+        return self._members[0].provider_name
 
     async def _initialize_member(self, index: int) -> None:
         """Initialize one member, off the event loop when it loads a model in-process."""
@@ -1665,19 +2343,25 @@ class MultiCrossEncoder(CrossEncoderModel):
         )
         for index, result in enumerate(results):
             if isinstance(result, BaseException):
+                self._benched_until[index] = time.monotonic() + self.MEMBER_COOLDOWN_SECONDS
                 logger.warning(
-                    "Reranker member %d (%s) failed to initialize: %s; it will be retried on use",
+                    "Reranker member %d (%s) failed to initialize: %s; it will be retried on use after %.0fs",
                     index,
                     self._members[index].provider_name,
                     result,
+                    self.MEMBER_COOLDOWN_SECONDS,
                 )
         if not any(self._ready):
             logger.error("Reranker: no member of the failover chain initialized; recall will retry them per request")
 
-    async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """Score ``pairs`` with the first member that answers usably."""
         last_exc: BaseException | None = None
-        for index, member in enumerate(self._members):
+        now = time.monotonic()
+        # Benched members go last, not away: if every member is down, still try them.
+        order = sorted(range(len(self._members)), key=lambda i: self._benched_until[i] > now)
+        for position, index in enumerate(order):
+            member = self._members[index]
             try:
                 if not self._ready[index]:
                     await self._ensure_member_ready(index)
@@ -1686,15 +2370,18 @@ class MultiCrossEncoder(CrossEncoderModel):
                     raise RuntimeError(f"returned {len(scores)} scores for {len(pairs)} pairs")
             except Exception as e:  # noqa: BLE001 - re-raised below if no member answers
                 last_exc = e
-                remaining = len(self._members) - index - 1
+                self._benched_until[index] = time.monotonic() + self.MEMBER_COOLDOWN_SECONDS
+                remaining = len(order) - position - 1
                 logger.warning(
-                    "Reranker member %d (%s) failed: %s%s",
+                    "[RECALL %s] Reranker member %d (%s) failed: %s%s",
+                    recall_log_id.get() or "-",
                     index,
                     member.provider_name,
                     e,
                     f"; trying next member ({remaining} left)" if remaining else "; no members left",
                 )
                 continue
+            self._benched_until[index] = 0.0
             if index != self._active:
                 logger.info(
                     "Reranker: now serving from member %d (%s)",
@@ -1702,10 +2389,42 @@ class MultiCrossEncoder(CrossEncoderModel):
                     member.provider_name,
                 )
             self._active = index
+            # Record the member for this task before returning. A later read of
+            # provider_name follows _active and can name a different request.
+            _served_provider.set(member.provider_name)
             return scores
         # All members failed; surface the last error (loop ran at least once).
         assert last_exc is not None
         raise last_exc
+
+
+# Reranker providers that must NOT be given a retry policy, and why. Everything
+# else is a remote API whose transient failures are worth retrying.
+_RERANKER_PROVIDERS_WITHOUT_RETRY = {
+    # In-process: no round trip to fail transiently, and a local failure (a bad
+    # tensor, an OOM) is not fixed by trying again.
+    "local": "in-process model",
+    "flashrank": "in-process model",
+    "onnx": "in-process model",
+    "jina-mlx": "in-process model",
+    "rrf": "passthrough, does no work",
+    # Already retries internally, including TEI's 429-as-backpressure handling.
+    # A second layer would multiply its attempts by ours.
+    "tei": "own _async_request_with_retry (see tei_retry.py)",
+}
+
+
+def reranker_retry_policy() -> RetryPolicy:
+    """Build the reranker retry policy from resolved configuration."""
+    from ..config import get_config
+
+    config = get_config()
+    return RetryPolicy(
+        max_retries=config.reranker_max_retries,
+        initial_backoff=config.reranker_initial_backoff,
+        max_backoff=config.reranker_max_backoff,
+        budget_seconds=config.reranker_retry_budget,
+    )
 
 
 def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
@@ -1716,12 +2435,25 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
     config) or an indexed fallback. Missing-setting errors name the member's own
     env var, so a chain misconfiguration points at the exact indexed variable.
 
+    Every member carries its ``max_tokens_per_candidate`` cap, and remote members a
+    ``retry_policy``; the base class's ``predict`` applies both; see ``_RERANKER_PROVIDERS_WITHOUT_RETRY`` for the ones that
+    deliberately do not get one.
+
     Args:
         member: Resolved settings for this member
 
     Returns:
         Configured CrossEncoderModel instance
     """
+    encoder = _create_cross_encoder_backend(member)
+    encoder.max_tokens_per_candidate = member.max_tokens_per_candidate
+    if member.provider.lower() not in _RERANKER_PROVIDERS_WITHOUT_RETRY:
+        encoder.retry_policy = reranker_retry_policy()
+    return encoder
+
+
+def _create_cross_encoder_backend(member: RerankerMemberConfig) -> CrossEncoderModel:
+    """Construct the provider backend itself, before any retry policy is attached."""
     provider = member.provider.lower()
 
     if provider == "tei":
@@ -1735,7 +2467,7 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
             max_concurrent=member.tei_max_concurrent,
         )
     elif provider == "local":
-        return LocalSTCrossEncoder(
+        local = LocalSTCrossEncoder(
             model_name=member.local_model,
             max_concurrent=member.local_max_concurrent,
             force_cpu=member.local_force_cpu,
@@ -1743,8 +2475,16 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
             fp16=member.local_fp16,
             bucket_batching=member.local_bucket_batching,
             batch_size=member.local_batch_size,
-            allow_mps=member.local_allow_mps,
+            timeout=member.local_timeout,
         )
+        from ..config import get_config
+
+        if not get_config().local_models_shared:
+            return local
+        # Imported here: shared_models imports this module.
+        from .shared_models import SharedLocalCrossEncoder
+
+        return SharedLocalCrossEncoder(local)
     elif provider == "cohere":
         api_key = member.cohere_api_key
         if not api_key:
@@ -1756,6 +2496,7 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
             model=member.cohere_model,
             base_url=member.cohere_base_url,
             timeout=member.cohere_timeout,
+            max_concurrent=member.cohere_max_concurrent,
         )
     elif provider == "openrouter":
         api_key = member.openrouter_api_key
@@ -1770,6 +2511,7 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
             model=member.openrouter_model,
             base_url=member.openrouter_base_url,
             timeout=member.openrouter_timeout,
+            extra_body=member.openrouter_extra_body,
         )
     elif provider == "flashrank":
         return FlashRankCrossEncoder(
@@ -1778,12 +2520,25 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
             cpu_mem_arena=member.flashrank_cpu_mem_arena,
             batch_size=member.flashrank_batch_size,
         )
+    elif provider == "onnx":
+        onnx = member.onnx
+        return OnnxCrossEncoder(
+            model_id=onnx.model_id,
+            model_path=onnx.model_path,
+            tokenizer_name_or_path=onnx.tokenizer_name_or_path,
+            onnx_file=onnx.file,
+            max_tokens=onnx.max_tokens,
+            batch_size=onnx.batch_size,
+            threads=onnx.threads,
+            max_concurrent=onnx.max_concurrent,
+            cpu_mem_arena=onnx.cpu_mem_arena,
+            timeout=onnx.timeout,
+        )
     elif provider == "litellm":
         return LiteLLMCrossEncoder(
             api_base=member.litellm_api_base,
             api_key=member.litellm_api_key,
             model=member.litellm_model,
-            max_tokens_per_doc=member.litellm_max_tokens_per_doc,
             timeout=member.litellm_timeout,
         )
     elif provider == "litellm-sdk":
@@ -1791,7 +2546,6 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
             api_key=member.litellm_sdk_api_key or None,
             model=member.litellm_sdk_model,
             api_base=member.litellm_sdk_api_base,
-            max_tokens_per_doc=member.litellm_max_tokens_per_doc,
             timeout=member.litellm_sdk_timeout,
         )
     elif provider == "zeroentropy":
@@ -1820,6 +2574,20 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
             base_url=member.siliconflow_base_url,
             timeout=member.siliconflow_timeout,
         )
+    elif provider == "nvidia":
+        api_key = member.nvidia_api_key
+        if not api_key:
+            raise ValueError(
+                f"{member.env_name('NVIDIA_API_KEY')} is required when {member.env_name('PROVIDER')} is 'nvidia'"
+            )
+        return NvidiaCrossEncoder(
+            api_key=api_key,
+            model=member.nvidia_model,
+            base_url=member.nvidia_base_url,
+            timeout=member.nvidia_timeout,
+            batch_size=member.nvidia_batch_size,
+            max_concurrent=member.nvidia_max_concurrent,
+        )
     elif provider == "google":
         project_id = member.google_project_id
         if not project_id:
@@ -1844,6 +2612,55 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
             api_key=api_key,
             model=member.alibaba_model,
             timeout=member.alibaba_timeout,
+            rerank_url=member.alibaba_base_url,
+            instruct=member.alibaba_instruct,
+        )
+    elif provider == "typesafe":
+        logger.warning(
+            "Reranker provider 'typesafe' is deprecated and will be removed in a future release. "
+            "Set up the shared decision model instead (HINDSIGHT_API_DECISION_MODEL_PROVIDER=typesafe "
+            "and HINDSIGHT_API_DECISION_MODEL_API_KEY): recall then ranks with it in place of the reranker."
+        )
+        api_key = member.typesafe_api_key
+        if not api_key:
+            raise ValueError(
+                f"{member.env_name('TYPESAFE_API_KEY')} is required when {member.env_name('PROVIDER')} is 'typesafe'"
+            )
+        # Imported here: the decision rerankers subclass CrossEncoderModel from this module.
+        from .search.decision_reranker import ListwiseDecisionReranker
+
+        engine = DecisionModel(
+            provider="typesafe",
+            api_key=api_key,
+            # Tolerate an unset-but-present value ("VAR=" in a compose file) by falling back.
+            model=member.typesafe_model or DEFAULT_RERANKER_TYPESAFE_MODEL,
+            base_url=member.typesafe_base_url or DEFAULT_RERANKER_TYPESAFE_BASE_URL,
+            timeout=member.typesafe_timeout,
+            max_concurrent=member.typesafe_max_concurrent or DEFAULT_RERANKER_TYPESAFE_MAX_CONCURRENT,
+            # Jev's own window, less a margin (counted with HINDSIGHT_API_TOKENIZER_ENCODING). Named, not
+            # None: None means an endpoint that fits requests itself, and then nothing is cut (#6555).
+            max_request_tokens=DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS,
+            tokenizer=None,
+            # predict() retries the whole call with the reranker's policy, as for every remote member.
+            retry_policy=RetryPolicy(max_retries=0),
+        )
+        return ListwiseDecisionReranker(engine, prune=member.typesafe_prune_candidates)
+    elif provider == "hindsight":
+        # Imported here: cloud_auth pulls in aiohttp's server, which only this provider needs.
+        from .providers.cloud_auth import saved_api_key
+
+        api_key = member.hindsight_api_key or saved_api_key()
+        if not api_key:
+            raise ValueError(
+                f"{member.env_name('HINDSIGHT_API_KEY')} is required when {member.env_name('PROVIDER')} is "
+                "'hindsight' (or run `hindsight-admin cloud login`)"
+            )
+        # Hindsight Inference speaks Cohere's /v1/rerank, so the Cohere-compatible client serves it.
+        return CohereCrossEncoder(
+            api_key=api_key,
+            model=DEFAULT_RERANKER_HINDSIGHT_MODEL,
+            base_url=f"{HINDSIGHT_INFERENCE_URL}/v1/rerank",
+            timeout=DEFAULT_RERANKER_COHERE_TIMEOUT,
         )
     elif provider == "rrf":
         return RRFPassthroughCrossEncoder()
@@ -1851,7 +2668,7 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
         return JinaMLXCrossEncoder()
     else:
         raise ValueError(
-            f"Unknown reranker provider: {provider}. Supported: 'local', 'tei', 'cohere', 'zeroentropy', 'siliconflow', 'alibaba', 'google', 'flashrank', 'litellm', 'litellm-sdk', 'rrf', 'jina-mlx'"
+            f"Unknown reranker provider: {provider}. Supported: 'local', 'tei', 'cohere', 'zeroentropy', 'siliconflow', 'nvidia', 'typesafe', 'hindsight', 'alibaba', 'google', 'flashrank', 'onnx', 'litellm', 'litellm-sdk', 'rrf', 'jina-mlx'"
         )
 
 

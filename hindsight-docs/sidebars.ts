@@ -45,8 +45,26 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'doc',
-          id: 'developer/knowledge-pages',
-          label: 'Knowledge Pages',
+          id: 'developer/pages',
+          label: 'Pages',
+          customProps: { icon: 'lu-book-text' },
+        },
+        {
+          type: 'doc',
+          id: 'developer/sessions',
+          label: 'Sessions',
+          customProps: { icon: 'lu-activity' },
+        },
+        {
+          type: 'doc',
+          id: 'developer/decision-models',
+          label: 'Decision Models',
+          customProps: { icon: 'lu-network' },
+        },
+        {
+          type: 'doc',
+          id: 'developer/knowledge-banks',
+          label: 'Knowledge Banks',
           customProps: { icon: 'lu-book-text' },
         },
         {
@@ -106,14 +124,20 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'doc',
+          id: 'developer/api/sessions',
+          label: 'Sessions',
+          customProps: { icon: 'lu-message-circle' },
+        },
+        {
+          type: 'doc',
           id: 'developer/api/mental-models',
           label: 'Mental Models',
           customProps: { icon: 'lu-layers' },
         },
         {
           type: 'doc',
-          id: 'developer/api/knowledge-pages',
-          label: 'Knowledge Pages',
+          id: 'developer/api/pages',
+          label: 'Pages',
           customProps: { icon: 'lu-book-text' },
         },
         {
@@ -151,6 +175,12 @@ const sidebars: SidebarsConfig = {
           id: 'developer/api/bank-templates',
           label: 'Bank Templates',
           customProps: { icon: 'lu-file-json' },
+        },
+        {
+          type: 'doc',
+          id: 'developer/api/knowledge-banks',
+          label: 'Knowledge Banks',
+          customProps: { icon: 'lu-book-text' },
         },
         {
           type: 'link',
@@ -217,15 +247,34 @@ const sidebars: SidebarsConfig = {
     },
     {
       type: 'category',
-      label: 'Hosting',
+      label: 'Cloud & Enterprise',
       collapsible: false,
       items: [
         {
-          type: 'link',
-          href: 'https://ui.hindsight.vectorize.io/signup',
-          label: 'Cloud',
-          customProps: { icon: 'lu-cloud', iconAfter: 'lu-arrow-up-right' },
+          type: 'doc',
+          id: 'cloud-enterprise/overview',
+          label: 'Overview',
+          customProps: { icon: 'lu-compare' },
         },
+        {
+          type: 'doc',
+          id: 'cloud-enterprise/hindsight-cloud',
+          label: 'Hindsight Cloud',
+          customProps: { icon: 'lu-cloud' },
+        },
+        {
+          type: 'doc',
+          id: 'cloud-enterprise/enterprise',
+          label: 'Enterprise',
+          customProps: { icon: 'lu-server' },
+        },
+      ],
+    },
+    {
+      type: 'category',
+      label: 'Hosting',
+      collapsible: false,
+      items: [
         {
           type: 'doc',
           id: 'developer/installation',
@@ -369,25 +418,25 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'link',
-          href: 'https://join.slack.com/t/hindsight-space/shared_invite/zt-3nhbm4w29-LeSJ5Ixi6j8PdiYOCPlOgg',
+          href: 'https://hindsight.ai/slack',
           label: 'Community',
           customProps: { icon: 'si-slack', iconAfter: 'lu-arrow-up-right' },
         },
         {
           type: 'link',
-          href: 'https://github.com/vectorize-io/hindsight',
+          href: 'https://github.com/hindsightai/hindsight',
           label: 'GitHub',
           customProps: { icon: 'si-github', iconAfter: 'lu-arrow-up-right' },
         },
         {
           type: 'link',
-          href: 'https://benchmarks.hindsight.vectorize.io/',
+          href: 'https://benchmarks.hindsight.ai/',
           label: 'Benchmarks',
           customProps: { icon: 'lu-chart-bar', iconAfter: 'lu-arrow-up-right' },
         },
         {
           type: 'link',
-          href: 'https://benchmarks.hindsight.vectorize.io/',
+          href: 'https://benchmarks.hindsight.ai/',
           label: 'Which Model Should I Use?',
           customProps: { icon: 'lu-cpu', iconAfter: 'lu-arrow-up-right' },
         },

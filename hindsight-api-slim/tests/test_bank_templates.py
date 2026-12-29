@@ -1,13 +1,14 @@
 """Integration tests for bank template import/export endpoints."""
 
 from datetime import datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
 import pytest_asyncio
 
 from hindsight_api.api import create_app
-from hindsight_api.api.http import BankTemplateManifest, validate_bank_template
+from hindsight_api.engine.bank_templates import BankTemplateManifest, validate_bank_template
 from hindsight_api.models import RequestContext
 
 
@@ -70,6 +71,29 @@ def sample_template():
 
 class TestImportValidation:
     """Test template manifest validation."""
+
+    def test_import_openapi_declares_manifest_request_body(self):
+        """The import operation publishes its manifest body for generated SDKs."""
+        app = create_app(SimpleNamespace(audit_logger=None), initialize_memory=False)
+        operation = app.openapi()["paths"]["/v1/default/banks/{bank_id}/import"]["post"]
+        request_body = operation["requestBody"]
+        assert request_body["required"] is True
+        assert (
+            request_body["content"]["application/json"]["schema"]["$ref"] == "#/components/schemas/BankTemplateManifest"
+        )
+
+    @pytest.mark.asyncio
+    async def test_import_malformed_json_returns_bad_request(self):
+        """Malformed JSON keeps the endpoint's established 400 response."""
+        app = create_app(SimpleNamespace(audit_logger=None), initialize_memory=False)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/default/banks/malformed-json/import",
+                content=b'{"bank":',
+                headers={"content-type": "application/json"},
+            )
+        assert resp.status_code == 400
 
     @pytest.mark.asyncio
     async def test_import_dry_run_valid(self, api_client, bank_id, sample_template):
@@ -186,7 +210,7 @@ class TestImportValidation:
             json={
                 "version": "1",
                 "mental_models": [
-                    {"id": "UPPERCASE-NOT-ALLOWED", "name": "Bad", "source_query": "q"},
+                    {"id": "team/standup", "name": "Bad", "source_query": "q"},
                 ],
             },
         )
@@ -330,6 +354,11 @@ class TestImportApply:
         assert mm["name"] == "Imported Model"
         assert mm["source_query"] == "What patterns exist?"
         assert mm["tags"] == ["imported"]
+        assert not (mm["content"] or "").strip(), (
+            "a page that has not refreshed yet must carry an empty body, not a placeholder "
+            "sentence — the body is embedded and BM25-indexed, so a placeholder makes every "
+            "brand-new page searchable as its own placeholder text"
+        )
 
     @pytest.mark.asyncio
     async def test_import_updates_existing_mental_models(self, api_client, bank_id):
@@ -444,6 +473,47 @@ class TestImportApply:
         assert directive["priority"] == 10
 
     @pytest.mark.asyncio
+    async def test_reimporting_unchanged_manifest_skips_resources(self, api_client, bank_id):
+        """Re-applying the same manifest is a no-op: nothing is updated or refreshed (#5271)."""
+        manifest = {
+            "version": "1",
+            "mental_models": [
+                {
+                    "id": "stable-mm",
+                    "name": "Stable",
+                    "source_query": "What is stable?",
+                    "tags": ["b", "a"],
+                    "max_tokens": 1024,
+                    "trigger": {"mode": "delta", "refresh_after_consolidation": True},
+                },
+                {"id": "other-mm", "name": "Other", "source_query": "What else?"},
+            ],
+            "directives": [
+                {"name": "Stable Directive", "content": "Be precise.", "priority": 3, "tags": ["x"]},
+                {"name": "Other Directive", "content": "Be brief."},
+            ],
+        }
+        first = await api_client.post(f"/v1/default/banks/{bank_id}/import", json=manifest)
+        assert first.status_code == 200, first.text
+
+        again = await api_client.post(f"/v1/default/banks/{bank_id}/import", json=manifest)
+        assert again.status_code == 200, again.text
+        data = again.json()
+        assert data["mental_models_updated"] == []
+        assert data["directives_updated"] == []
+        assert data["operation_ids"] == []
+
+        # A changed resource is still updated, and only that one.
+        manifest["mental_models"][1]["source_query"] = "What changed?"
+        manifest["directives"][1]["is_active"] = False
+        changed = await api_client.post(f"/v1/default/banks/{bank_id}/import", json=manifest)
+        assert changed.status_code == 200, changed.text
+        data = changed.json()
+        assert data["mental_models_updated"] == ["other-mm"]
+        assert data["directives_updated"] == ["Other Directive"]
+        assert len(data["operation_ids"]) == 1
+
+    @pytest.mark.asyncio
     async def test_import_config_only(self, api_client, bank_id):
         """Import with only bank config (no mental_models or directives) works."""
         resp = await api_client.post(
@@ -495,6 +565,122 @@ class TestImportApply:
         assert data["config_applied"] is False
         assert data["mental_models_created"] == []
         assert "Dir Only" in data["directives_created"]
+
+    @pytest.mark.asyncio
+    async def test_import_handles_resource_created_before_write(self, api_client, memory, bank_id, monkeypatch):
+        """When a resource is created before the write phase, import updates it safely."""
+        # Create between the classification snapshot and the writes: _ensure_bank_exists
+        # runs inside the authorization context manager, after the snapshot.
+        orig_ensure_bank = memory._ensure_bank_exists
+
+        async def injected_ensure_bank(*args, **kwargs):
+            # Restore first: creating a mental model lazily ensures the bank itself.
+            monkeypatch.setattr(memory, "_ensure_bank_exists", orig_ensure_bank)
+            res = await orig_ensure_bank(*args, **kwargs)
+            await memory.create_directive(
+                bank_id=bank_id,
+                name="Concurrent Directive",
+                content="Initially created concurrently",
+                request_context=RequestContext(),
+            )
+            await memory.create_mental_model(
+                bank_id=bank_id,
+                mental_model_id="concurrent-mm",
+                name="Concurrent MM",
+                source_query="initial query",
+                content="Initial content",
+                request_context=RequestContext(),
+            )
+            return res
+
+        monkeypatch.setattr(memory, "_ensure_bank_exists", injected_ensure_bank)
+
+        resp = await api_client.post(
+            f"/v1/default/banks/{bank_id}/import",
+            json={
+                "version": "1",
+                "mental_models": [
+                    {
+                        "id": "concurrent-mm",
+                        "name": "Updated MM Name",
+                        "source_query": "updated query",
+                    }
+                ],
+                "directives": [
+                    {
+                        "name": "Concurrent Directive",
+                        "content": "Updated directive content",
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert "concurrent-mm" in data["mental_models_updated"]
+        assert "Concurrent Directive" in data["directives_updated"]
+        assert data["mental_models_created"] == []
+        assert data["directives_created"] == []
+
+    @pytest.mark.asyncio
+    async def test_import_handles_resource_deleted_before_write(self, api_client, memory, bank_id, monkeypatch):
+        """When an existing resource is deleted before the write phase, import creates it safely."""
+        # Pre-create the bank with resources
+        await api_client.put(f"/v1/default/banks/{bank_id}", json={})
+        d = await memory.create_directive(
+            bank_id=bank_id,
+            name="Deleted Directive",
+            content="To be deleted",
+            request_context=RequestContext(),
+        )
+        await memory.create_mental_model(
+            bank_id=bank_id,
+            mental_model_id="deleted-mm",
+            name="Deleted MM",
+            source_query="query",
+            content="content",
+            request_context=RequestContext(),
+        )
+
+        # Delete between the classification snapshot and the writes: _ensure_bank_exists
+        # runs inside the authorization context manager, after the snapshot.
+        orig_ensure_bank = memory._ensure_bank_exists
+
+        async def injected_ensure_bank(*args, **kwargs):
+            monkeypatch.setattr(memory, "_ensure_bank_exists", orig_ensure_bank)
+            res = await orig_ensure_bank(*args, **kwargs)
+            await memory.delete_directive(bank_id=bank_id, directive_id=d["id"], request_context=RequestContext())
+            await memory.delete_mental_model(
+                bank_id=bank_id, mental_model_id="deleted-mm", request_context=RequestContext()
+            )
+            return res
+
+        monkeypatch.setattr(memory, "_ensure_bank_exists", injected_ensure_bank)
+
+        resp = await api_client.post(
+            f"/v1/default/banks/{bank_id}/import",
+            json={
+                "version": "1",
+                "mental_models": [
+                    {
+                        "id": "deleted-mm",
+                        "name": "Recreated MM",
+                        "source_query": "new query",
+                    }
+                ],
+                "directives": [
+                    {
+                        "name": "Deleted Directive",
+                        "content": "Recreated directive content",
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert "deleted-mm" in data["mental_models_created"]
+        assert "Deleted Directive" in data["directives_created"]
+        assert data["mental_models_updated"] == []
+        assert data["directives_updated"] == []
 
 
 class TestExport:
@@ -686,6 +872,29 @@ class TestDefaultBankTemplateEnvVar:
         assert "Default Env Directive" in names
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "path,body",
+        [
+            ("knowledge-base/folders", {"name": "Initiatives"}),
+            ("knowledge-base/pages", {"name": "Notes", "source_query": "What are the notes?", "content": "x"}),
+            ("mental-models", {"name": "Prefs", "source_query": "What does the user prefer?"}),
+            ("directives", {"name": "Be brief", "content": "Answer briefly."}),
+            ("webhooks", {"url": "https://example.com/hook", "event_types": ["consolidation.completed"]}),
+            ("memories", {"items": [{"content": "Alice works at Google"}], "async": True}),
+        ],
+        ids=["folder", "page", "mental-model", "directive", "webhook", "async-retain"],
+    )
+    async def test_default_template_applied_whatever_write_creates_the_bank(
+        self, api_client, bank_id, _patched_default_template, path, body
+    ):
+        """Every write that can create a bank applies the default template, not only some (#7279)."""
+        resp = await api_client.post(f"/v1/default/banks/{bank_id}/{path}", json=body)
+        assert resp.status_code in (200, 201), resp.text
+
+        config_resp = await api_client.get(f"/v1/default/banks/{bank_id}/config")
+        assert config_resp.json()["overrides"]["reflect_mission"] == "default-env-mission"
+
+    @pytest.mark.asyncio
     async def test_import_updates_resources_provisioned_by_default_template(
         self,
         api_client,
@@ -738,7 +947,7 @@ class TestDefaultBankTemplateEnvVar:
             "default_bank_template",
             {
                 "version": "1",
-                "bank": {"retain_chunk_size": raw.retain_max_completion_tokens},
+                "bank": {"retain_chunk_size": raw.retain_max_completion_tokens * 4},  # chars, ~4 per token
             },
         )
 
@@ -758,7 +967,6 @@ class TestDefaultBankTemplateEnvVar:
         profile = await memory.get_bank_profile(
             bank_id,
             request_context=RequestContext(),
-            create_if_missing=False,
         )
         assert profile is None
 

@@ -4,20 +4,26 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from hindsight_api.extensions.base import Extension
 
 if TYPE_CHECKING:
-    from hindsight_api.engine.memory_engine import Budget
+    from hindsight_api.engine.response_models import Budget, ReflectResult
     from hindsight_api.engine.response_models import RecallResult as RecallResultModel
-    from hindsight_api.engine.response_models import ReflectResult
     from hindsight_api.engine.search.tags import TagGroup, TagsMatch
     from hindsight_api.models import RequestContext
 
 
 class OperationValidationError(Exception):
-    """Raised when an operation fails validation."""
+    """The operation was refused before it did any work.
+
+    Raised for a ``ValidationResult.reject`` from an OperationValidatorExtension, and by
+    the engine's own tag-scope checks.
+
+    The HTTP layer answers ``status_code`` with ``reason``, and the operation is counted
+    with ``success="rejected"`` rather than as a failure (see metrics.OperationOutcome).
+    """
 
     def __init__(self, reason: str, status_code: int = 403):
         self.reason = reason
@@ -38,6 +44,9 @@ class ValidationResult:
     allowed: bool
     reason: str | None = None
     status_code: int = 403  # Default to Forbidden
+    # Only read by validate_mental_model_candidate: True asks the refresh for a new
+    # draft, with ``reason`` in its prompt, instead of failing for good.
+    retry: bool = False
     # Optional enrichment fields — returned by validator, used by engine if present.
     # None means "no modification" (engine uses original values).
     contents: list[dict] | None = None  # Enriched retain contents (e.g., injected tags/strategy)
@@ -73,9 +82,12 @@ class ValidationResult:
         )
 
     @classmethod
-    def reject(cls, reason: str, status_code: int = 403) -> "ValidationResult":
-        """Create a rejected validation result with a reason and HTTP status code."""
-        return cls(allowed=False, reason=reason, status_code=status_code)
+    def reject(cls, reason: str, status_code: int = 403, *, retry: bool = False) -> "ValidationResult":
+        """Create a rejected validation result with a reason and HTTP status code.
+
+        ``retry`` only matters for ``validate_mental_model_candidate``: see there.
+        """
+        return cls(allowed=False, reason=reason, status_code=status_code, retry=retry)
 
 
 # =============================================================================
@@ -126,6 +138,28 @@ class PrecheckContext:
 
 
 @dataclass
+class RetainAttachmentInfo:
+    """One inline attachment carried by a retain, described but not decoded.
+
+    A validator sees the *facts about* each attachment — how big it is, what the
+    caller says it is, what it was called — without the bytes, which can be tens
+    of megabytes and are almost never what a policy decision turns on. The
+    ``short_id`` matches the ``⟦hs-att:…⟧`` placeholder in the item's text, so a
+    validator can tell which item an attachment belongs to.
+
+    ``media_type`` is the caller's declaration and nothing more: the accepted
+    type list is deliberately open, so treat it as a claim to be checked, not a
+    fact about the bytes.
+    """
+
+    short_id: str
+    media_type: str
+    byte_size: int
+    kind: str
+    filename: str | None = None
+
+
+@dataclass
 class RetainContext:
     """Context for a retain operation validation (pre-operation).
 
@@ -137,8 +171,19 @@ class RetainContext:
     bank_id: str
     contents: list[dict]  # List of {content, context, event_date, document_id, tags, strategy}
     request_context: "RequestContext"
+    #: The document every item belongs to; None when items name different
+    #: documents (or none) — read ``contents[i]["document_id"]`` then.
     document_id: str | None = None
     fact_type_override: str | None = None
+    #: Inline attachments this retain carries, in first-appearance order. Empty
+    #: for a text-only retain. Each item's own text holds the matching
+    #: ``⟦hs-att:<short_id>⟧`` placeholders, so a validator that only needs a
+    #: total (a size quota, say) can read it here rather than parsing them.
+    #:
+    #: Refusing the retain also discards the bytes: they are written to storage
+    #: before this hook runs — the async path cannot carry megabytes of base64
+    #: through its operation row — and are reclaimed when validation rejects.
+    attachments: list[RetainAttachmentInfo] = field(default_factory=list)
 
 
 @dataclass
@@ -179,6 +224,10 @@ class ReflectContext:
     request_context: "RequestContext"
     budget: "Budget | None" = None
     context: str | None = None
+    #: What the reflect is for: ``"reflect"`` for a caller's reflect, ``"session_check"`` for the
+    #: check a session runs on its own (an internal context, so a validator that skips internal work
+    #: can still tell it apart and gate or meter it as its own operation).
+    operation: str = "reflect"
 
 
 # =============================================================================
@@ -197,6 +246,18 @@ class ConsolidateContext:
 # =============================================================================
 # Post-operation Contexts (includes results)
 # =============================================================================
+
+
+class RetainSource(StrEnum):
+    """How the content reported to ``on_retain_complete`` entered the bank."""
+
+    #: Extracted from submitted content by the retain pipeline.
+    RETAIN = "retain"
+    #: Restored from a transfer archive (document import or whole-bank restore). The
+    #: facts arrive pre-extracted, so no extraction LLM runs and the token counts are
+    #: zero -- but the documents are new to the bank, unlike a deduplicated re-retain,
+    #: which also reports ``processed_content_tokens=0``.
+    IMPORT = "import"
 
 
 @dataclass
@@ -256,6 +317,11 @@ class RetainResult:
     # the rest. Summing across a fold therefore yields exactly the tokens the
     # execution spent, the same total an unfolded run would have reported.
     folded_with: list[str] | None = None
+    # How the content entered the bank. ``IMPORT`` results carry zero token counts
+    # (nothing was extracted) and the imported document's text in ``contents``, so an
+    # extension that meters imports can tell them apart from a re-retain that the
+    # chunk dedup made free.
+    source: RetainSource = RetainSource.RETAIN
 
 
 @dataclass
@@ -299,6 +365,8 @@ class ReflectResultContext:
     result: "ReflectResult | None" = None
     success: bool = True
     error: str | None = None
+    #: As ``ReflectContext.operation``.
+    operation: str = "reflect"
 
 
 # =============================================================================
@@ -321,6 +389,101 @@ class ConsolidateResult:
 
 
 # =============================================================================
+# Memory Review Contexts (filter_retain_facts / filter_consolidation_actions)
+# =============================================================================
+
+
+@dataclass
+class MemoryReview:
+    """An extension's verdict on one extracted memory or one consolidation action.
+
+    Deliberately small: an extension may drop the item or replace its tags, nothing else.
+    Rewriting text is not offered — the text is what the embedding, entities and links
+    are built from, and a rewrite would have to redo all of them. Add fields here when a
+    concrete need comes up, not before.
+    """
+
+    #: False drops the item: the memory is not stored, the observation is not written.
+    keep: bool = True
+    #: The item's new tag set, replacing the one shown. ``None`` leaves the tags as they are;
+    #: ``[]`` stores the item with no tags at all.
+    #:
+    #: For a retained memory these tags are its own from then on. A later retain of the same
+    #: document that does not extract the memory again (its chunk did not change) keeps them,
+    #: and a change to the document's tags only removes the tags the document dropped and
+    #: adds the ones it gained. Clearing can widen who sees a memory: an untagged memory matches
+    #: the non-strict tag filters (``any``, ``all``) whatever tags they ask for.
+    tags: list[str] | None = None
+
+
+@dataclass
+class ReviewedFact:
+    """One memory extracted by a retain, before it is stored."""
+
+    text: str
+    fact_type: str
+    #: The tags the memory will be stored with (the item's and document's tags).
+    tags: list[str]
+    entities: list[str]
+
+
+@dataclass
+class RetainFactsContext:
+    """The memories extracted from one batch of a retain's chunks.
+
+    A large document is extracted and stored in batches, so one retain can call the hook
+    several times, each with a slice of the document's memories. Memories of chunks that
+    did not change on a re-retain are kept as they are and never shown.
+    """
+
+    bank_id: str
+    document_id: str | None
+    request_context: "RequestContext"
+    facts: list[ReviewedFact]
+
+
+@dataclass
+class ReviewedConsolidationAction:
+    """One observation write a consolidation batch decided, before it is applied."""
+
+    #: "create" writes a new observation; "update" rewrites ``observation_id``.
+    kind: Literal["create", "update"]
+    text: str
+    #: Tags the action writes. A create gets exactly these; an update adds them to the
+    #: observation's current tags (it never removes any).
+    tags: list[str]
+    #: The memories this observation is built from.
+    source_memory_ids: list[str]
+    observation_id: str | None = None
+    #: Set when the action will instead be folded into this existing near-duplicate
+    #: observation. A fold keeps the twin's tags, so ``MemoryReview.tags`` has no effect on
+    #: the twin; dropping the action still prevents the fold.
+    merge_into: str | None = None
+
+
+@dataclass
+class ConsolidationActionsContext:
+    """The creates and updates decided for one consolidation batch.
+
+    Dropping an action does not send its source memories back to the queue: they are
+    marked consolidated with the rest of the batch.
+    """
+
+    bank_id: str
+    request_context: "RequestContext"
+    actions: list[ReviewedConsolidationAction]
+
+
+def resolve_reviews(reviews: "list[MemoryReview] | None", count: int, hook: str) -> list[MemoryReview]:
+    """One review per item: None means keep everything; a wrong-length answer is a bug."""
+    if reviews is None:
+        return [MemoryReview() for _ in range(count)]
+    if len(reviews) != count:
+        raise ValueError(f"{hook} returned {len(reviews)} reviews for {count} items")
+    return reviews
+
+
+# =============================================================================
 # Bank Management Contexts
 # =============================================================================
 
@@ -335,16 +498,21 @@ class BankReadOperation(StrEnum):
     GET_CHUNK = "get_chunk"
     GET_DIRECTIVE = "get_directive"
     GET_DOCUMENT = "get_document"
+    GET_DOCUMENT_HISTORY = "get_document_history"
     GET_ENTITY = "get_entity"
     GET_ENTITY_GRAPH = "get_entity_graph"
     GET_ENTITY_STATE = "get_entity_state"
     GET_GRAPH_DATA = "get_graph_data"
     GET_KNOWLEDGE_BASE_TREE = "get_knowledge_base_tree"
     GET_KNOWLEDGE_PAGE = "get_knowledge_page"
+    GET_STATS_SUMMARY = "get_stats_summary"
     GET_MEMORIES_TIMESERIES = "get_memories_timeseries"
     GET_MEMORY_UNIT = "get_memory_unit"
+    GET_MENTAL_MODEL_HISTORY = "get_mental_model_history"
     GET_OBSERVATION_HISTORY = "get_observation_history"
     GET_OPERATION_STATUS = "get_operation_status"
+    GET_SESSION = "get_session"
+    LIST_BANK_ALIASES = "list_bank_aliases"
     LIST_DIRECTIVES = "list_directives"
     LIST_DOCUMENT_CHUNKS = "list_document_chunks"
     LIST_DOCUMENTS = "list_documents"
@@ -354,32 +522,39 @@ class BankReadOperation(StrEnum):
     LIST_MENTAL_MODELS = "list_mental_models"
     LIST_OBSERVATION_SCOPES = "list_observation_scopes"
     LIST_OPERATIONS = "list_operations"
+    LIST_SESSIONS = "list_sessions"
     LIST_TAGS = "list_tags"
     LIST_WEBHOOK_DELIVERIES = "list_webhook_deliveries"
     LIST_WEBHOOKS = "list_webhooks"
     SEARCH_KNOWLEDGE_BASE = "search_knowledge_base"
+    SEARCH_MENTAL_MODELS = "search_mental_models"
+    SEARCH_SESSIONS = "search_sessions"
 
 
 class BankWriteOperation(StrEnum):
     """Bank-scoped write operation names passed to validate_bank_write."""
 
+    APPEND_SESSION = "append_session"
     CANCEL_OPERATION = "cancel_operation"
     CLEAR_MENTAL_MODEL = "clear_mental_model"
     CLEAR_OBSERVATIONS = "clear_observations"
     CLEAR_OBSERVATIONS_FOR_MEMORY = "clear_observations_for_memory"
+    CREATE_BANK_ALIAS = "create_bank_alias"
     CREATE_DIRECTIVE = "create_directive"
     CREATE_KNOWLEDGE_FOLDER = "create_knowledge_folder"
     CREATE_KNOWLEDGE_PAGE = "create_knowledge_page"
     CREATE_MENTAL_MODEL = "create_mental_model"
     CREATE_WEBHOOK = "create_webhook"
     DELETE_BANK = "delete_bank"
+    DELETE_BANK_ALIAS = "delete_bank_alias"
     DELETE_DIRECTIVE = "delete_directive"
     DELETE_DOCUMENT = "delete_document"
     DELETE_KNOWLEDGE_NODE = "delete_knowledge_node"
     DELETE_MENTAL_MODEL = "delete_mental_model"
     DELETE_OPERATION = "delete_operation"
+    DELETE_SESSION = "delete_session"
     DELETE_WEBHOOK = "delete_webhook"
-    MERGE_BANK_MISSION = "merge_bank_mission"
+    IMPORT_DOCUMENTS = "import_documents"
     MOVE_KNOWLEDGE_NODE = "move_knowledge_node"
     RENAME_KNOWLEDGE_NODE = "rename_knowledge_node"
     REPROCESS_DOCUMENT = "reprocess_document"
@@ -391,6 +566,7 @@ class BankWriteOperation(StrEnum):
     SUBMIT_ASYNC_CONSOLIDATION = "submit_async_consolidation"
     SUBMIT_ASYNC_GRAPH_MAINTENANCE = "submit_async_graph_maintenance"
     SUBMIT_ASYNC_VECTOR_INDEX_MAINTENANCE = "submit_async_vector_index_maintenance"
+    UPDATE_SESSION = "update_session"
     UPDATE_BANK = "update_bank"
     UPDATE_BANK_CONFIG = "update_bank_config"
     UPDATE_BANK_DISPOSITION = "update_bank_disposition"
@@ -408,6 +584,20 @@ class BankReadContext:
 
     bank_id: str
     operation: BankReadOperation
+    request_context: "RequestContext"
+    # The caller's tag filter, set only on the reads that take one (knowledge-base tree
+    # and search). A validator narrows what they return by answering with
+    # ``ValidationResult.accept_with(tags=..., tags_match=..., tag_groups=...)``.
+    tags: list[str] | None = None
+    tags_match: "TagsMatch" = "any"
+    tag_groups: "list[TagGroup] | None" = None
+
+
+@dataclass
+class TagScopeContext:
+    """Context for resolving the tag scope a caller is confined to in one bank."""
+
+    bank_id: str
     request_context: "RequestContext"
 
 
@@ -429,6 +619,31 @@ class CreateBankContext:
 
 
 @dataclass
+class ImportArchiveDocument:
+    """One document of a transfer archive, as the import gate sees it."""
+
+    document_id: str
+    #: The document's original text ("" when the archive carries none).
+    content: str
+
+
+@dataclass
+class ImportContext:
+    """Context for validating a transfer-archive import before it is accepted.
+
+    Covers both document imports into ``bank_id`` and whole-bank restores (where
+    ``bank_id`` is the bank being restored). Runs at submission, before the archive
+    is stored or queued, so a rejection reaches the caller directly.
+    """
+
+    bank_id: str
+    request_context: "RequestContext"
+    #: Every document in the archive. Documents a ``skip`` import later passes over
+    #: are still listed: which ones exist is only known when the import runs.
+    documents: list[ImportArchiveDocument]
+
+
+@dataclass
 class BankListContext:
     """Context for filtering the bank list (post-query)."""
 
@@ -441,6 +656,17 @@ class BankListResult:
     """Result of filtering the bank list."""
 
     banks: list[dict]
+
+
+@dataclass
+class BankListScope:
+    """Which banks a request's bank list may show, declared before the list is read.
+
+    ``bank_ids=None`` means every bank. A list means only those banks; an entry may be a bank's
+    own id or one of its aliases, and an entry that names no bank is ignored.
+    """
+
+    bank_ids: list[str] | None = None
 
 
 # =============================================================================
@@ -464,6 +690,31 @@ class MentalModelRefreshContext:
     bank_id: str
     mental_model_id: str | None  # None for create (not yet assigned)
     request_context: "RequestContext"
+
+
+@dataclass
+class MentalModelCandidateContext:
+    """The document a refresh is about to publish, before it replaces the stored one.
+
+    ``candidate_content`` is the final markdown exactly as it would be stored —
+    after delta operations were applied and the document was rendered.
+    """
+
+    bank_id: str
+    mental_model_id: str
+    request_context: "RequestContext"
+    name: str
+    source_query: str
+    max_tokens: int
+    refresh_mode: "RefreshMode"
+    current_content: str
+    candidate_content: str
+    candidate_structured: "StructuredDocument | None"
+    # 0 for the refresh's first draft; n for the n-th redraft asked for with
+    # ``reject(reason, retry=True)``.
+    attempt: int = 0
+    # The reasons earlier drafts of this same refresh were rejected, oldest first.
+    previous_rejections: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -495,8 +746,222 @@ class MentalModelRefreshResult:
 
 
 # =============================================================================
+# Memory Curation Contexts
+# =============================================================================
+
+
+MemoryCurationAction = Literal["edit", "invalidate", "revert", "reason"]
+
+
+@dataclass
+class MemoryUpdateContext:
+    """Context for curating a single memory unit (pre-operation).
+
+    Curation edits a raw world/experience fact and/or moves it between the live
+    and invalidated states. Carries the requested change so a validator can gate
+    or quota it before any work runs; ``validate_bank_write`` still fires first
+    with ``BankWriteOperation.UPDATE_MEMORY_UNIT`` for plain access checks.
+    """
+
+    bank_id: str
+    memory_id: str
+    request_context: "RequestContext"
+    #: New text when the request edits it, else None.
+    text: str | None = None
+    #: Requested state ("valid" / "invalidated"), or None when unchanged.
+    state: str | None = None
+    #: True when the request edits any field (text, context, dates, fact type,
+    #: entities). An edit re-embeds the memory and re-consolidates.
+    edits_fields: bool = False
+
+
+@dataclass
+class MemoryUpdateResult:
+    """Result context for the post-curation hook.
+
+    Fired once the curation has committed. ``reembedded_tokens`` is the size of
+    the text the engine embedded again (an edit's new text, or a reverted
+    memory's restored text) and is 0 when nothing was re-embedded, e.g. a plain
+    invalidation or a reason-only update.
+    """
+
+    bank_id: str
+    memory_id: str
+    request_context: "RequestContext"
+    #: "edit", "invalidate", "revert", or "reason" (reason-only update of an
+    #: already invalidated memory). An edit that also changes state reports the
+    #: state change.
+    action: MemoryCurationAction
+    #: Text that was re-embedded, or None when nothing was.
+    reembedded_text: str | None = None
+    reembedded_tokens: int = 0
+    #: Whether the curation queued a consolidation pass for the bank.
+    consolidation_submitted: bool = False
+
+
+# =============================================================================
 # File Conversion Post-operation Context
 # =============================================================================
+
+
+# =============================================================================
+# Knowledge Bank Contexts
+# =============================================================================
+# Knowledge banks (banks of files, searched by meaning and exact text) have hooks of their own:
+# none of the memory-bank hooks above runs for them, so a validator written for memory banks
+# never applies to a knowledge bank by accident. Each hook below allows everything by default.
+
+
+@dataclass
+class SessionTurnsAppended:
+    """Fired after an append to a session commits turns to the turn store.
+
+    ``tokens`` counts what the turns keep (each turn's text and its tool calls' names and
+    arguments), so an extension can meter the stored conversation the way it meters any other
+    stored content. A retried append that brings no new turn does not fire. ``from_seq`` and
+    ``to_seq`` are the new turns' range in the session.
+    """
+
+    bank_id: str
+    session_id: str
+    request_context: "RequestContext"
+    turns: int
+    tokens: int
+    from_seq: int
+    to_seq: int
+
+
+@dataclass
+class SessionSearchResult:
+    """Fired after a search over a bank's session turns returns (``search_sessions``).
+
+    The read gate (``validate_bank_read`` with ``SEARCH_SESSIONS``) runs before the search; this
+    fires after, with how many hits came back, so an extension can meter searches that ran.
+    """
+
+    bank_id: str
+    query: str
+    request_context: "RequestContext"
+    result_count: int
+
+
+class KnowledgeBankReadOperation(StrEnum):
+    """Knowledge-bank read operation names passed to validate_knowledge_bank_read."""
+
+    GET_KNOWLEDGE_BANK = "get_knowledge_bank"
+    LIST_KNOWLEDGE_BANK_DOCUMENTS = "list_knowledge_bank_documents"
+    #: A document, its original file, or a passage's page image or clip.
+    GET_KNOWLEDGE_BANK_DOCUMENT = "get_knowledge_bank_document"
+    #: Also checked, as the caller, for each knowledge bank a memory bank links when reflect reads it.
+    SEARCH_KNOWLEDGE_BANK = "search_knowledge_bank"
+    #: The bank's ingest settings (``GET /knowledge-banks/{bank_id}/config``).
+    GET_KNOWLEDGE_BANK_CONFIG = "get_knowledge_bank_config"
+    #: The bank's document tags with their counts (``GET /knowledge-banks/{bank_id}/tags``).
+    LIST_KNOWLEDGE_BANK_TAGS = "list_knowledge_bank_tags"
+    #: The bank's background jobs (``GET /knowledge-banks/{bank_id}/operations``).
+    LIST_KNOWLEDGE_BANK_OPERATIONS = "list_knowledge_bank_operations"
+    #: One background job (``GET /knowledge-banks/{bank_id}/operations/{operation_id}``).
+    GET_KNOWLEDGE_BANK_OPERATION = "get_knowledge_bank_operation"
+
+
+class KnowledgeBankWriteOperation(StrEnum):
+    """Knowledge-bank write operation names passed to validate_knowledge_bank_write."""
+
+    INGEST_KNOWLEDGE_BANK = "ingest_knowledge_bank"
+    DELETE_KNOWLEDGE_BANK_DOCUMENT = "delete_knowledge_bank_document"
+    DELETE_KNOWLEDGE_BANK = "delete_knowledge_bank"
+    UPDATE_KNOWLEDGE_BANK_CONFIG = "update_knowledge_bank_config"
+    RESET_KNOWLEDGE_BANK_CONFIG = "reset_knowledge_bank_config"
+    CANCEL_KNOWLEDGE_BANK_OPERATION = "cancel_knowledge_bank_operation"
+    RETRY_KNOWLEDGE_BANK_OPERATION = "retry_knowledge_bank_operation"
+    DELETE_KNOWLEDGE_BANK_OPERATION = "delete_knowledge_bank_operation"
+
+
+@dataclass
+class KnowledgeBankReadContext:
+    bank_id: str
+    operation: KnowledgeBankReadOperation
+    request_context: "RequestContext"
+    #: SEARCH_KNOWLEDGE_BANK only: whether the search is to be reranked (the server has a knowledge reranker
+    #: and the request did not set ``enable_reranking: false``). None for every other operation. A search
+    #: that would rerank can still send no rerank request (see ``KnowledgeBankSearchResult.reranked``).
+    rerank: bool | None = None
+
+
+@dataclass
+class KnowledgeBankWriteContext:
+    bank_id: str
+    operation: KnowledgeBankWriteOperation
+    request_context: "RequestContext"
+
+
+@dataclass
+class CreateKnowledgeBankContext:
+    bank_id: str
+    request_context: "RequestContext"
+
+
+@dataclass
+class KnowledgeBankListContext:
+    """The knowledge banks matching a list request (post-query), newest first."""
+
+    #: Each with ``bank_id`` and ``created_at``.
+    banks: list[dict]
+    request_context: "RequestContext"
+
+
+@dataclass
+class KnowledgeBankSearchResult:
+    """Result context for the post-search hook.
+
+    Fired after a knowledge-bank search returns, so an extension can meter it by
+    what the results weigh. ``results_tokens`` is the same figure a trace reports as
+    ``tokens_used`` (the tokens of the returned passages' text), whether or not the
+    caller asked for a trace. Fired only for a search that returned.
+    """
+
+    bank_id: str
+    query: str
+    request_context: "RequestContext"
+    results_tokens: int
+    result_count: int
+    #: Whether a rerank request went to the knowledge reranker. False when the server has none, the
+    #: request set ``enable_reranking: false``, or there was nothing to rerank (no text or picture to
+    #: rerank by, or fewer than two hits the reranker could compare).
+    reranked: bool = False
+
+
+@dataclass
+class KnowledgeBankIngestResult:
+    """Result context for the post-ingest hook.
+
+    Fired after a batch of knowledge-bank documents commits, with how many passages became
+    searchable (``passages``), so an extension can meter ingestion by passage. Ingestion runs
+    in the worker, which has no RequestContext, so the tenant is carried directly (from the
+    caller recorded when the ingest was queued).
+    """
+
+    bank_id: str
+    tenant_id: str | None
+    api_key_id: str | None
+    passages: int
+    #: The document(s)' billable content size (text tokens, or media bytes at a fixed rate).
+    content_tokens: int = 0
+
+
+@dataclass
+class KnowledgeBankDeleteResult:
+    """Result context for the post-delete hook.
+
+    Fired after a knowledge-bank document (or a whole bank) is deleted, with how many passages
+    went with it (``passages``), so an extension that tracks stored passages can decrement.
+    """
+
+    bank_id: str
+    request_context: "RequestContext"
+    passages: int
+    #: The content tokens that went with the deleted passages, for storage metering to decrement.
+    content_tokens: int = 0
 
 
 @dataclass
@@ -554,6 +1019,12 @@ class OperationValidatorExtension(Extension, ABC):
     Supported operations:
         - retain, recall, reflect (core memory operations)
         - consolidate (mental models consolidation)
+
+    ``self.context`` is the process-wide ExtensionContext, set by the engine at
+    construction: use it for process-global handles, e.g. ``get_memory_engine()`` for the
+    data-plane pool. It carries NO per-request state -- take the tenant and bank from the
+    hook's own argument (``ctx.bank_id``, ``ctx.request_context``), never from the context
+    or other shared engine state.
     """
 
     # =========================================================================
@@ -769,6 +1240,32 @@ class OperationValidatorExtension(Extension, ABC):
         pass
 
     # =========================================================================
+    # Memory review hooks (optional - default keeps everything)
+    # =========================================================================
+
+    async def filter_retain_facts(self, ctx: RetainFactsContext) -> list[MemoryReview] | None:
+        """
+        Review the memories a retain extracted, before they are embedded and stored.
+
+        Return one ``MemoryReview`` per ``ctx.facts`` item, in order, to drop a memory or
+        replace its tags; return None to keep them all unchanged. Runs once per extraction
+        batch (see ``RetainFactsContext``). Dropping every memory of a chunk still stores
+        the chunk itself.
+        """
+        return None
+
+    async def filter_consolidation_actions(self, ctx: ConsolidationActionsContext) -> list[MemoryReview] | None:
+        """
+        Review the observation creates and updates of one consolidation batch, before they
+        are written.
+
+        Return one ``MemoryReview`` per ``ctx.actions`` item, in order, to drop an action or
+        replace its tags; return None to keep them all unchanged. Runs before the batch's
+        write transaction, so it may be slow without holding locks.
+        """
+        return None
+
+    # =========================================================================
     # File Conversion - Post-operation hook (optional - override to implement)
     # =========================================================================
 
@@ -792,6 +1289,81 @@ class OperationValidatorExtension(Extension, ABC):
                 - error: Error message (if failed)
         """
         pass
+
+    # =========================================================================
+    # Tag scope - which tagged data a caller may reach (optional - override to implement)
+    # =========================================================================
+
+    async def resolve_tag_scope(self, ctx: TagScopeContext) -> "list[TagGroup] | None":
+        """
+        Confine a caller to the memories whose tags satisfy these groups.
+
+        Override to isolate callers that share a bank by tag — e.g. a caller who may
+        read only ``user:dan`` and the shared ``kind:rule`` scope returns
+        ``[TagGroupLeaf(tags=["user:dan", "kind:rule"], match="any_strict")]``.
+
+        The engine AND-s the returned groups into every tag-scoped operation, on
+        top of whatever filter the caller asked for, so a caller can narrow its
+        scope but never widen it:
+
+        - filtered reads (recall, reflect and its tools, memory / document /
+          mental-model lists, observation scopes, tag lists, graph, timeseries,
+          entities, the knowledge-base tree, search and export) only see rows
+          inside the scope; directives keep applying when untagged;
+        - reads and writes of one item by id (a memory, a document and its
+          chunks, a mental model or knowledge node, a directive) answer 404 when
+          the item's tags fall outside it;
+        - a mental model created or updated by the caller records the scope in its
+          trigger (``scope_tag_groups``), which every refresh AND-s in, so it can
+          never be built from memories the caller could not read itself;
+        - whole-bank operations (export, clone, import, bank-wide clears, deleting
+          the bank, changing its config, mission or disposition, running or retrying
+          consolidation on request) are refused (403): they cannot be narrowed.
+
+        A ``_strict`` match is almost always what you want: the non-strict modes
+        also admit untagged rows, and an untagged mental model is built from the
+        whole bank.
+
+        Called once per operation; background work running with
+        ``request_context.internal`` is never scoped.
+
+        Args:
+            ctx: Context containing:
+                - bank_id: Bank identifier
+                - request_context: Request context with auth info
+
+        Returns:
+            Tag groups every reachable row must satisfy (AND-ed), or None for no
+            restriction.
+        """
+        return None
+
+    async def resolve_write_tag_scope(self, ctx: TagScopeContext) -> "list[str] | None":
+        """
+        The tags a caller may write in a bank, as shell-style patterns (``user:dan``, ``project:*``).
+
+        Reading and writing are separate permissions: a caller can read the shared
+        ``kind:rule`` scope without being allowed to change it. Return the tags the caller
+        may write; the engine then refuses (403) any write that would produce or touch a
+        tag outside them:
+
+        - a retain (text or files) whose item or document tags fall outside them, whose
+          explicit ``observation_scopes`` do, or whose retain strategy has an entity label
+          with ``tag: true`` that could tag a fact outside them (checked before
+          extraction, so a refused retain costs no LLM call);
+        - editing, invalidating or clearing the observations of a memory, and updating,
+          reprocessing or deleting a document, whose tags fall outside them;
+        - creating, updating, refreshing, clearing or deleting a mental model or
+          knowledge page whose tags fall outside them (including the tags it is
+          given), and moving a knowledge node into a folder that holds such pages;
+        - creating, updating or deleting a directive whose tags fall outside them.
+
+        An untagged item counts as outside any scope: it belongs to everyone. As with
+        the read scope, whole-bank operations are refused to a write-scoped caller.
+
+        Return None (the default) to leave writes unrestricted.
+        """
+        return None
 
     # =========================================================================
     # Mental Model - Pre-operation validation hook (optional - override to implement)
@@ -828,6 +1400,30 @@ class OperationValidatorExtension(Extension, ABC):
 
         Returns:
             ValidationResult indicating whether the operation is allowed.
+        """
+        return ValidationResult.accept()
+
+    async def validate_mental_model_candidate(self, ctx: MentalModelCandidateContext) -> ValidationResult:
+        """
+        Check the document a refresh produced before it replaces the stored one.
+
+        Runs on every non-empty candidate (full and delta refreshes), not on the
+        dry run. Accepting stores the candidate unchanged. Rejecting keeps the
+        stored document, its structured document and its watermark; the refusal
+        is recorded on the operation and in the model's history
+        (``failure_reason == "candidate_rejected"``), and automatic refreshes
+        pause until an explicit one succeeds.
+
+        A rejection is final by default: the operation fails and the worker does
+        not retry it, since the same input would make the same kind of document.
+        Return ``ValidationResult.reject(reason, retry=True)`` to get another
+        draft instead: the refresh writes a new full document straight away,
+        with ``reason`` added to the prompt, and calls this hook again with
+        ``ctx.attempt`` one higher and the reasons so far in
+        ``ctx.previous_rejections``. After 3 redrafts a rejection is final
+        whatever ``retry`` says.
+
+        If this hook raises, the candidate is not stored either.
         """
         return ValidationResult.accept()
 
@@ -872,6 +1468,49 @@ class OperationValidatorExtension(Extension, ABC):
         pass
 
     # =========================================================================
+    # Memory Curation - Pre/post-operation hooks (optional - override to implement)
+    # =========================================================================
+
+    async def validate_memory_update(self, ctx: MemoryUpdateContext) -> ValidationResult:
+        """
+        Validate a memory curation (edit / invalidate / revert) before execution.
+
+        Override to gate or quota curation, e.g. to reject edits when the tenant
+        cannot pay for the re-embedding and re-consolidation they trigger.
+
+        Args:
+            ctx: Context containing:
+                - bank_id: Bank identifier
+                - memory_id: Memory unit identifier
+                - text: New text when editing it (else None)
+                - state: Requested state change (else None)
+                - edits_fields: Whether any field is being edited
+                - request_context: Request context with auth info
+
+        Returns:
+            ValidationResult indicating whether the operation is allowed.
+        """
+        return ValidationResult.accept()
+
+    async def on_memory_update_complete(self, result: MemoryUpdateResult) -> None:
+        """
+        Called after a memory curation has committed.
+
+        Override to implement post-operation logic such as usage tracking or audit
+        logging. Errors raised here are logged and do not fail the curation.
+
+        Args:
+            result: Result context containing:
+                - bank_id: Bank identifier
+                - memory_id: Memory unit identifier
+                - action: "edit", "invalidate", "revert" or "reason"
+                - reembedded_text: Text that was re-embedded (else None)
+                - reembedded_tokens: Token count of reembedded_text (0 if none)
+                - consolidation_submitted: Whether consolidation was queued
+        """
+        pass
+
+    # =========================================================================
     # Bank Management - Validation hooks (optional - override to implement)
     # =========================================================================
 
@@ -880,7 +1519,7 @@ class OperationValidatorExtension(Extension, ABC):
         Validate a bank read operation before execution.
 
         Override to implement custom validation logic for bank reads
-        (get_bank_profile, get_bank_stats, and the knowledge-base reads —
+        (get_bank_profile, get_bank_stats, and the page reads —
         knowledge_base_tree / get_knowledge_page / search_knowledge_base /
         export_knowledge_base, which expose mental-model content).
 
@@ -901,7 +1540,7 @@ class OperationValidatorExtension(Extension, ABC):
 
         Override to implement custom validation logic for bank writes
         (delete_bank, update_bank, update_bank_disposition, set_bank_mission,
-        merge_bank_mission, clear_observations, clear_observations_for_memory,
+        clear_observations, clear_observations_for_memory,
         and the knowledge-base writes — create_knowledge_folder /
         create_knowledge_page / update_knowledge_page / rename_knowledge_node /
         move_knowledge_node / delete_knowledge_node).
@@ -934,9 +1573,50 @@ class OperationValidatorExtension(Extension, ABC):
         """
         return ValidationResult.accept()
 
+    async def validate_import(self, ctx: ImportContext) -> ValidationResult:
+        """
+        Validate a transfer-archive import (document import or bank restore) at submission.
+
+        Override to enforce quotas or credits on imports. Imported documents are then
+        reported to ``on_retain_complete`` with ``source=RetainSource.IMPORT``.
+
+        Args:
+            ctx: Context containing:
+                - bank_id: Bank the archive is imported into
+                - request_context: Request context with auth info
+                - documents: The archive's documents (document_id, content)
+
+        Returns:
+            ValidationResult indicating whether the import may proceed.
+        """
+        return ValidationResult.accept()
+
+    async def bank_list_scope(self, request_context: "RequestContext") -> BankListScope | None:
+        """
+        Declare which banks this request's bank list may show, so the engine reads only those.
+
+        filter_bank_list takes the whole list, so running it means ranking every bank in the
+        tenant before a page can be cut. A validator that can say up front which banks a caller
+        may see returns a BankListScope instead: every bank (read one page directly), or an
+        explicit set of ids or aliases (read only those banks). filter_bank_list is then not
+        called for the request.
+
+        The default returns None — nothing declared — and the engine ranks every bank and runs
+        filter_bank_list, as a validator written before this hook expects.
+
+        Args:
+            request_context: Request context with auth info (already authenticated)
+
+        Returns:
+            A BankListScope, or None to run filter_bank_list over the full list.
+        """
+        return None
+
     async def filter_bank_list(self, ctx: BankListContext) -> BankListResult:
         """
         Filter the bank list after querying.
+
+        Runs only when bank_list_scope returns None for the request.
 
         Unlike validate_* methods, this is a post-query filter that narrows results
         rather than a gate that blocks the operation.
@@ -952,6 +1632,69 @@ class OperationValidatorExtension(Extension, ABC):
             BankListResult with the filtered list of banks.
         """
         return BankListResult(banks=ctx.banks)
+
+    # =========================================================================
+    # Knowledge Banks - Validation hooks (optional - override to implement)
+    # =========================================================================
+
+    async def validate_knowledge_bank_read(self, ctx: KnowledgeBankReadContext) -> ValidationResult:
+        """Validate a knowledge-bank read before it runs (see KnowledgeBankReadOperation).
+
+        A reflect on a memory bank that links a knowledge bank runs SEARCH_KNOWLEDGE_BANK for it,
+        with the caller's context, and leaves out a knowledge bank this rejects instead of failing.
+        """
+        return ValidationResult.accept()
+
+    async def validate_knowledge_bank_write(self, ctx: KnowledgeBankWriteContext) -> ValidationResult:
+        """Validate a knowledge-bank write before it runs (see KnowledgeBankWriteOperation)."""
+        return ValidationResult.accept()
+
+    async def validate_create_knowledge_bank(self, ctx: CreateKnowledgeBankContext) -> ValidationResult:
+        """Validate the creation of a knowledge bank before its row is inserted."""
+        return ValidationResult.accept()
+
+    async def knowledge_bank_list_scope(self, request_context: "RequestContext") -> BankListScope | None:
+        """Which knowledge banks this request's list may show, declared before the list is read.
+
+        Same contract as bank_list_scope. The default, every knowledge bank, never calls
+        filter_knowledge_bank_list; return None to filter the full list there instead.
+        """
+        return BankListScope()
+
+    async def filter_knowledge_bank_list(self, ctx: KnowledgeBankListContext) -> BankListResult:
+        """Filter the knowledge bank list; runs only when knowledge_bank_list_scope returns None."""
+        return BankListResult(banks=ctx.banks)
+
+    async def on_session_turns_appended(self, result: SessionTurnsAppended) -> None:
+        """Called after an append commits new turns to a session, with what they weigh in tokens.
+        Default: do nothing."""
+        return None
+
+    async def on_session_search_complete(self, result: SessionSearchResult) -> None:
+        """Called after a search over a bank's session turns returns, with its hit count.
+        Default: do nothing."""
+        return None
+
+    async def on_knowledge_bank_search_complete(self, result: KnowledgeBankSearchResult) -> None:
+        """Called after a knowledge-bank search returns, with what its results weigh.
+
+        The read gate (validate_knowledge_bank_read) runs before the search and sees the bank, the
+        operation and whether the search is to be reranked (``ctx.rerank``); this fires after, so an
+        extension that meters search by its output tokens (``result.results_tokens``) has the figure
+        it needs, and ``result.reranked`` says whether a rerank request was actually sent.
+        Default: do nothing.
+        """
+        return None
+
+    async def on_knowledge_bank_ingest_complete(self, result: KnowledgeBankIngestResult) -> None:
+        """Called after a batch of knowledge-bank documents commits, with how many passages
+        became searchable, so an extension can meter ingestion by passage. Default: do nothing."""
+        return None
+
+    async def on_knowledge_bank_delete_complete(self, result: KnowledgeBankDeleteResult) -> None:
+        """Called after a knowledge-bank document or bank is deleted, with how many passages went
+        with it, so an extension tracking stored passages can decrement. Default: do nothing."""
+        return None
 
     async def filter_mcp_tools(
         self,

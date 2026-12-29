@@ -5,6 +5,10 @@ import { z } from "zod";
 import { ICommonObject, INode, INodeData, INodeParams } from "../../../src/Interface";
 import { getBaseClasses, getCredentialData, getCredentialParam } from "../../../src/utils";
 
+// Each node dir is copied into Flowise on its own, so there is no shared module or
+// package.json to read a version from.
+const USER_AGENT = "hindsight-flowise";
+
 const RetainSchema = z.object({
   bankId: z.string().describe("The Hindsight memory bank to retain content into."),
   content: z
@@ -60,8 +64,7 @@ class HindsightRetain_Tools implements INode {
   async init(nodeData: INodeData, _: string, options: ICommonObject): Promise<unknown> {
     const credentialData = await getCredentialData(nodeData.credential ?? "", options);
     const apiUrl =
-      getCredentialParam("apiUrl", credentialData, nodeData) ||
-      "https://api.hindsight.vectorize.io";
+      getCredentialParam("apiUrl", credentialData, nodeData) || "https://api.hindsight.ai";
     const apiKey = getCredentialParam("apiKey", credentialData, nodeData);
 
     const defaultBankId = (nodeData.inputs?.bankId as string) || "";
@@ -69,6 +72,7 @@ class HindsightRetain_Tools implements INode {
     const client = new HindsightClient({
       baseUrl: apiUrl,
       ...(apiKey ? { apiKey } : {}),
+      userAgent: USER_AGENT,
     });
 
     return new DynamicStructuredTool({

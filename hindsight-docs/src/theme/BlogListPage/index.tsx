@@ -2,11 +2,14 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {flushSync} from 'react-dom';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
+import useBaseUrl from '@docusaurus/useBaseUrl';
 import Layout from '@theme/Layout';
 import {useLocation, useHistory} from '@docusaurus/router';
 import type {Props} from '@theme/BlogListPage';
 import type {PropBlogPostContent} from '@docusaurus/plugin-content-blog';
 import PageHero from '@site/src/components/PageHero';
+import featured from '@site/src/data/featured-posts.json';
+import {useIsPublished} from '@site/src/lib/use-is-published';
 import styles from './styles.module.css';
 
 type Category = {slug: string; label: string; tag: string | null};
@@ -47,7 +50,8 @@ function cardTransitionName(permalink: string): string {
 
 function formatDate(dateString: string): string {
   const date = new Date(dateString);
-  return date.toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric'});
+  // Front-matter dates are midnight UTC; formatting in the reader's zone shows the day before in the Americas.
+  return date.toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC'});
 }
 
 // First category (skipping "All") whose tag the post carries, for the card badge.
@@ -56,17 +60,19 @@ function categoryLabelFor(content: PropBlogPostContent): string | null {
   return match ? match.label : null;
 }
 
-function BlogCard({content}: {content: PropBlogPostContent}) {
+// `animate` is off for the featured copy: the same post also sits in the grid, and two
+// elements sharing a view-transition-name make the browser skip the whole transition.
+function BlogCard({content, animate = true}: {content: PropBlogPostContent; animate?: boolean}) {
   const {metadata, assets} = content;
   const {title, description, date, readingTime, permalink, frontMatter} = metadata;
-  const image = assets.image ?? frontMatter.image ?? '/img/blog-default.jpg';
+  const image = useBaseUrl(assets.image ?? frontMatter.image ?? '/img/blog-default.jpg');
   const categoryLabel = categoryLabelFor(content);
 
   return (
     <Link
       to={permalink}
       className={styles.card}
-      style={{viewTransitionName: cardTransitionName(permalink)}}
+      style={animate ? {viewTransitionName: cardTransitionName(permalink)} : undefined}
     >
       <div className={styles.cardImageWrapper}>
         {image ? (
@@ -94,7 +100,9 @@ function postHasTag(content: PropBlogPostContent, tag: string): boolean {
   return (content.metadata.tags ?? []).some((t) => t.label === tag);
 }
 
-export default function BlogListPage({items, metadata}: Props): React.ReactElement {
+export default function BlogListPage({items: allItems, metadata}: Props): React.ReactElement {
+  const isPublished = useIsPublished();
+  const items = allItems.filter(({content}) => isPublished(content.metadata.permalink));
   const {blogTitle, blogDescription} = metadata;
   const location = useLocation();
   const history = useHistory();
@@ -150,6 +158,14 @@ export default function BlogListPage({items, metadata}: Props): React.ReactEleme
 
   const visiblePosts = filteredItems.slice(0, visibleCount);
 
+  // Same pins as the docs sidebar, only on the unfiltered view. Guides share this page and match none.
+  const featuredItems =
+    activeCategory.slug === 'all' && !query.trim()
+      ? featured.posts.flatMap(
+          (post) => items.find(({content}) => content.metadata.permalink === post.href) ?? [],
+        )
+      : [];
+
   const selectCategory = (slug: string) => {
     const params = new URLSearchParams();
     if (slug !== 'all') {
@@ -165,6 +181,19 @@ export default function BlogListPage({items, metadata}: Props): React.ReactEleme
     <Layout title={blogTitle} description={blogDescription}>
       <main className={styles.blogPage}>
         <PageHero title={blogTitle} subtitle={blogDescription} />
+
+        {featuredItems.length > 0 && (
+          <section className={styles.section}>
+            <div className={styles.sectionHeader}>
+              <h2 className={styles.sectionTitle}>Featured</h2>
+            </div>
+            <div className={styles.grid}>
+              {featuredItems.map(({content: BlogPostContent}) => (
+                <BlogCard key={BlogPostContent.metadata.permalink} content={BlogPostContent} animate={false} />
+              ))}
+            </div>
+          </section>
+        )}
 
         <div className={styles.controls}>
           <nav className={styles.categoryStrip} aria-label="Blog categories">

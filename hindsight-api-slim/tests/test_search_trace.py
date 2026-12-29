@@ -2,32 +2,91 @@
 Test search tracing functionality.
 """
 
+import dataclasses
+import itertools
+import time
 from datetime import datetime, timezone
 
 import pytest
 
-from hindsight_api.engine.memory_engine import Budget
+# These read `result.trace["retrieval_results"]` and assert an entry per ARM (method_name ==
+# "graph"). That structure is produced by the engine running the arms itself; a store that answers
+# a whole recall in one hop runs them internally and reports phases ("arms", "fuse", "trim"), not
+# one entry per arm -- so there is nothing here to assert against for such a store, and the arm
+# behaviour is covered by the extension's own recall suite instead.
+pytestmark = pytest.mark.memory_backend_incompatible
+
+from hindsight_api.config import _get_raw_config
+from hindsight_api.engine import memory_engine as memory_engine_mod
+from hindsight_api.engine.response_models import Budget
 from hindsight_api.engine.search.tracer import SearchTracer
+from hindsight_api.engine.search.types import MergedCandidate, RetrievalResult
 
 
-def test_rrf_trace_preserves_flattened_source_ranks():
-    """Source ranks flattened by the recall pipeline remain visible in traces."""
+def test_rrf_trace_preserves_source_ranks():
+    """Each candidate's per-arm ranks from the fusion remain visible in traces."""
     tracer = SearchTracer(query="test", budget=10, max_tokens=100)
 
     tracer.add_rrf_merged(
         [
-            (
-                "memory-1",
-                {"text": "alpha"},
-                {"rrf_score": 0.1, "semantic_rank": 1, "bm25_rank": 2},
+            MergedCandidate(
+                retrieval=RetrievalResult(id="memory-1", text="alpha", fact_type="world"),
+                rrf_score=0.1,
+                source_ranks={"semantic_rank": 1, "bm25_rank": 2},
             )
         ]
     )
 
-    assert tracer.rrf_merged[0].source_ranks == {"semantic_rank": 1, "bm25_rank": 2}
+    merged = tracer.rrf_merged[0]
+    assert (merged.node_id, merged.text, merged.rrf_score) == ("memory-1", "alpha", 0.1)
+    assert merged.source_ranks == {"semantic_rank": 1, "bm25_rank": 2}
+
+
+def test_trace_timestamp_records_the_query_anchor():
+    """The trace reports the as-of anchor the ranking used, not when it was built (#4217)."""
+    anchor = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    tracer = SearchTracer(query="test", budget=10, max_tokens=100, query_timestamp=anchor)
+    tracer.start()
+
+    trace = tracer.finalize([])
+
+    assert trace.query.timestamp == anchor
+
+
+def test_trace_timestamp_falls_back_to_now_without_an_anchor():
+    """With no caller anchor the trace still reports a usable execution time."""
+    before = datetime.now(timezone.utc)
+    tracer = SearchTracer(query="test", budget=10, max_tokens=100)
+    tracer.start()
+
+    trace = tracer.finalize([])
+
+    assert before <= trace.query.timestamp <= datetime.now(timezone.utc)
+
+
+def test_trace_duration_survives_a_wall_clock_step_back(monkeypatch):
+    """The recall total is elapsed time, so a wall-clock correction mid-recall cannot make it negative."""
+    readings = itertools.count(1_790_897_894.0, -1.0)
+    monkeypatch.setattr(time, "time", lambda: next(readings))
+    tracer = SearchTracer(query="test", budget=10, max_tokens=100)
+    tracer.start()
+
+    trace = tracer.finalize([])
+
+    assert trace.summary.total_duration_seconds >= 0
 
 
 @pytest.mark.asyncio
+def test_trace_reports_the_reranker_that_scored_the_recall():
+    """The serving reranker reaches the trace; None when no cross-encoder ran (#6072)."""
+    tracer = SearchTracer(query="test", budget=10, max_tokens=100)
+    tracer.start()
+    assert tracer.finalize([]).reranker_provider is None
+
+    tracer.reranker_provider = "local"
+    assert tracer.finalize([]).reranker_provider == "local"
+
+
 async def test_search_with_trace(memory, request_context):
     """Test that search with enable_trace=True returns a valid SearchTrace."""
     # Generate a unique agent ID for this test
@@ -54,7 +113,8 @@ async def test_search_with_trace(memory, request_context):
             request_context=request_context,
         )
 
-        # Search with tracing enabled
+        # Search with tracing enabled, anchored to an explicit as-of date
+        question_date = datetime(2020, 1, 1, tzinfo=timezone.utc)
         search_result = await memory.recall_async(
             bank_id=bank_id,
             query="Who works at Google?",
@@ -62,6 +122,7 @@ async def test_search_with_trace(memory, request_context):
             budget=Budget.LOW,  # 20,
             max_tokens=512,
             enable_trace=True,
+            question_date=question_date,
             request_context=request_context,
         )
 
@@ -77,6 +138,10 @@ async def test_search_with_trace(memory, request_context):
         assert trace["query"]["query_text"] == "Who works at Google?"
         assert trace["query"]["budget"] == 100  # Budget.LOW = 100
         assert trace["query"]["max_tokens"] == 512
+        # Off by default: the reranker setup is not exposed unless the server opts in (#6072)
+        assert trace["reranker_provider"] is None
+        # The anchor the caller asked for, not the moment the trace was built (#4217)
+        assert trace["query"]["timestamp"] == question_date
         assert len(trace["query"]["query_embedding"]) > 0, "Query embedding should be populated"
 
         # Verify entry points
@@ -92,14 +157,20 @@ async def test_search_with_trace(memory, request_context):
             assert visit["node_id"], "Visit should have node_id"
             assert visit["text"], "Visit should have text"
             assert visit["weights"]["final_weight"] >= 0, "Weight should be non-negative"
-            # Entry points should have no parent
-            if visit["is_entry_point"]:
-                assert visit["parent_node_id"] is None
-                assert visit["link_type"] is None
-            else:
-                # Non-entry points should have parent info (unless they're isolated)
-                # But we allow None parent if the node was reached differently
-                pass
+
+        # Retrieval is parallel and fused, so the trace carries no traversal
+        # vocabulary: link-follow counters and pruning decisions were removed
+        # rather than reported as a constant zero (issue #3817).
+        summary_keys = set(trace["summary"])
+        assert not summary_keys & {
+            "total_nodes_pruned",
+            "temporal_links_followed",
+            "semantic_links_followed",
+            "entity_links_followed",
+        }, "Structurally-zero counters should be gone from the summary"
+        assert "pruned" not in trace
+        for visit in trace["visits"]:
+            assert not set(visit) & {"parent_node_id", "link_type", "link_weight", "neighbors_explored"}
 
         # Verify summary
         assert trace["summary"]["total_nodes_visited"] == len(trace["visits"])
@@ -119,7 +190,6 @@ async def test_search_with_trace(memory, request_context):
         print(f"  - Query: {trace['query']['query_text']}")
         print(f"  - Entry points: {len(trace['entry_points'])}")
         print(f"  - Nodes visited: {trace['summary']['total_nodes_visited']}")
-        print(f"  - Nodes pruned: {trace['summary']['total_nodes_pruned']}")
         print(f"  - Results returned: {trace['summary']['results_returned']}")
         print(f"  - Duration: {trace['summary']['total_duration_seconds']:.3f}s")
 
@@ -241,4 +311,33 @@ async def test_search_without_trace(memory, request_context):
 
     finally:
         # Cleanup
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_trace_names_the_reranker_when_the_server_opts_in(memory, request_context, monkeypatch):
+    """With RECALL_TRACE_RERANKER_PROVIDER on, the trace names the member that scored the recall (#6072)."""
+    config = dataclasses.replace(_get_raw_config(), recall_trace_reranker_provider=True)
+    monkeypatch.setattr(memory_engine_mod, "get_config", lambda: config)
+    bank_id = f"test_trace_reranker_{datetime.now(timezone.utc).timestamp()}"
+
+    try:
+        await memory.retain_async(
+            bank_id=bank_id,
+            content="Alice works at Google in Mountain View",
+            context="test",
+            request_context=request_context,
+        )
+        search_result = await memory.recall_async(
+            bank_id=bank_id,
+            query="Who works at Google?",
+            fact_type=["world"],
+            budget=Budget.LOW,
+            max_tokens=512,
+            enable_trace=True,
+            request_context=request_context,
+        )
+
+        assert search_result.trace["reranker_provider"] == "local"
+    finally:
         await memory.delete_bank(bank_id, request_context=request_context)

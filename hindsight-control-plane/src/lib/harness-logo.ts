@@ -13,7 +13,9 @@
  * The ids below are exactly the ones that integration emits — see its
  * `src/harness/hook-lifecycle.ts` (one HookSpec per hook-driven agent) and
  * `src/harness/registry.ts` (the persistent-plugin agents, whose id is the
- * `createPluginEntry(...)` argument of their entrypoint). Do not add entries for
+ * argument their entrypoint passes to the shared factory it builds on —
+ * `createPluginEntry(...)` for the opencode family, `createPiExtension(...)` for
+ * the pi family, `createAmpPlugin(...)` for Amp). Do not add entries for
  * agents that cannot appear yet: an id nothing writes is a logo nothing renders.
  * When that integration gains a harness, add it here in the same change — drop
  * its icon in `public/img/harness/` (copied from
@@ -42,6 +44,7 @@ export interface HarnessLogoEntry {
 
 /** Exported for the test that checks every entry's asset is actually shipped. */
 export const HARNESS_LOGO_REGISTRY: Record<string, HarnessLogoEntry> = {
+  amp: { id: "amp", label: "Amp", src: "/img/harness/amp.svg" },
   "antigravity-cli": {
     id: "antigravity-cli",
     label: "Antigravity CLI",
@@ -55,6 +58,13 @@ export const HARNESS_LOGO_REGISTRY: Record<string, HarnessLogoEntry> = {
     invertOnDark: true,
   },
   codex: { id: "codex", label: "Codex", src: "/img/harness/codex.svg", invertOnDark: true },
+  dcode: { id: "dcode", label: "DeepAgents Dcode", src: "/img/harness/dcode.svg" },
+  "factory-droid": {
+    id: "factory-droid",
+    label: "Factory Droid",
+    src: "/img/harness/factory-droid.svg",
+    invertOnDark: true,
+  },
   "copilot-cli": {
     id: "copilot-cli",
     label: "GitHub Copilot CLI",
@@ -81,18 +91,47 @@ export const HARNESS_LOGO_REGISTRY: Record<string, HarnessLogoEntry> = {
   // emits this id any more. The entry stays because documents retained while it
   // did are still in people's banks, and they should keep their logo.
   gemini: { id: "gemini", label: "Gemini", src: "/img/harness/gemini.svg" },
+  // Written by the Hermes integration (hindsight-integrations/hermes), not coding-agents: its
+  // live sessions carry `metadata.harness = "hermes"`.
+  hermes: { id: "hermes", label: "Hermes", src: "/img/harness/hermes.png" },
   // Not inverted: unlike the other monochrome marks this one is a filled black
   // tile with a white glyph, so it stays legible on dark — inverting it would
   // burn a white square into the row.
   "grok-build": { id: "grok-build", label: "Grok Build", src: "/img/harness/grok-build.svg" },
+  // Moonshot's branding-guide `k-only-light` mark: a black K with a blue dot.
+  // Inverted on dark so the K stays legible; the dot turns orange there, which
+  // beats an invisible glyph.
+  "kimi-code": {
+    id: "kimi-code",
+    label: "Kimi Code",
+    src: "/img/harness/kimi-code.svg",
+    invertOnDark: true,
+  },
   kilo: { id: "kilo", label: "Kilo CLI", src: "/img/harness/kilo.svg" },
   opencode: { id: "opencode", label: "OpenCode", src: "/img/harness/opencode.png" },
+  // opencode v2 ships as a separate `opencode2` binary alongside v1 and reports
+  // its own harness id, but it is the same product — so it deliberately shares
+  // v1's brand mark rather than inventing a second one.
+  opencode2: { id: "opencode2", label: "OpenCode 2", src: "/img/harness/opencode.png" },
+  // pi ships no brand mark of its own, so this is the letter the agent is named
+  // for, drawn in the same monochrome style as the Prime Agent mark below (the
+  // fork of pi) rather than a logo invented for it.
+  pi: { id: "pi", label: "pi", src: "/img/harness/pi.svg", invertOnDark: true },
+  // No brand mark of its own: this is the "omo" text tile the docs site already uses for the omo
+  // integration (img/icons/omo.svg). A filled dark tile with light text, so it stays legible on dark
+  // without inverting.
+  omo: { id: "omo", label: "oh-my-openagent", src: "/img/harness/omo.svg" },
+  "qwen-code": { id: "qwen-code", label: "Qwen Code", src: "/img/harness/qwen-code.svg" },
   "prime-agent": {
     id: "prime-agent",
     label: "Prime Agent",
     src: "/img/harness/prime-agent.svg",
     invertOnDark: true,
   },
+  zcode: { id: "zcode", label: "ZCode", src: "/img/harness/zcode.svg" },
+  traecode: { id: "traecode", label: "TraeCode", src: "/img/harness/traecode.png" },
+  workbuddy: { id: "workbuddy", label: "WorkBuddy", src: "/img/harness/workbuddy.png" },
+  codebuddy: { id: "codebuddy", label: "CodeBuddy", src: "/img/harness/codebuddy.png" },
 };
 
 const HARNESS_TAG_PREFIX = "harness:";

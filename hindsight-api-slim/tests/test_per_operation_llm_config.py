@@ -10,9 +10,14 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def setup_test_env():
+def setup_test_env(monkeypatch):
     """Set up environment for each test, restoring original values after."""
     from hindsight_api.config import clear_config_cache
+
+    # The defaults these tests assert must not come from the job's own env (CI raises them
+    # for the shared dev GPU).
+    for key in ("HINDSIGHT_API_LLM_MAX_RETRIES", "HINDSIGHT_API_LLM_INITIAL_BACKOFF", "HINDSIGHT_API_LLM_MAX_BACKOFF"):
+        monkeypatch.delenv(key, raising=False)
 
     # Save original environment values
     env_vars_to_set = {
@@ -191,7 +196,7 @@ class TestMockLLMProvider:
                 scope="test_scope",
             )
 
-        result = asyncio.get_event_loop().run_until_complete(make_call())
+        result = asyncio.run(make_call())
 
         # Verify call was recorded
         calls = provider.get_mock_calls()
@@ -220,8 +225,8 @@ class TestMockLLMProvider:
                 messages=[{"role": "user", "content": "test"}],
             )
 
-        result = asyncio.get_event_loop().run_until_complete(make_call())
-        assert result == {"custom": "response"}
+        result = asyncio.run(make_call())
+        assert result.content == {"custom": "response"}
 
     def test_mock_provider_returns_usage_when_requested(self):
         """Test that mock provider returns token usage."""
@@ -237,12 +242,9 @@ class TestMockLLMProvider:
         import asyncio
 
         async def make_call():
-            return await provider.call(
-                messages=[{"role": "user", "content": "test"}],
-                return_usage=True,
-            )
+            return await provider.call(messages=[{"role": "user", "content": "test"}])
 
-        result, usage = asyncio.get_event_loop().run_until_complete(make_call())
+        usage = asyncio.run(make_call()).usage
         assert usage.input_tokens == 10
         assert usage.output_tokens == 5
         assert usage.total_tokens == 15
@@ -300,6 +302,9 @@ class TestReflectUsesReflectLLMConfig:
     @pytest.mark.asyncio
     async def test_reflect_allowed_when_default_llm_none_but_reflect_configured(self, monkeypatch):
         """A disabled default LLM should not block a separately configured reflect LLM."""
+        # Constructing a MemoryEngine reaches the configured embeddings provider, which
+        # defaults to the local one, which only exists with the local-ml extra.
+        pytest.importorskip("sentence_transformers", reason="MemoryEngine construction needs the local-ml extra")
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
 

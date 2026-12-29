@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -58,6 +58,9 @@ class _FakeOptions:
     env: dict[str, str] = field(default_factory=dict)
     mcp_servers: dict[str, Any] = field(default_factory=dict)
     model: str | None = None
+    cwd: str | None = None
+    setting_sources: list[str] | None = None
+    settings: str | None = None
 
 
 class _FakeAssistantMessage:
@@ -142,78 +145,21 @@ async def test_call_still_retries_ordinary_errors(monkeypatch):
     assert len(attempts) == 3, f"expected 1 initial attempt + 2 retries, got {len(attempts)}"
 
 
-@pytest.mark.asyncio
-async def test_call_with_tools_raises_permanent_error_without_retrying(monkeypatch):
-    """call_with_tools() classifies the refusal the same way call() does."""
-    import claude_agent_sdk
-
-    attempts: list[int] = []
-
-    class _FakeClient:
-        def __init__(self, options: _FakeOptions) -> None:
-            self.options = options
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-
-        async def query(self, prompt: str) -> None:
-            return None
-
-        async def receive_response(self):
-            attempts.append(1)
-            yield _FakeResultMessage(subtype="success", is_error=True, result=REFUSAL_TEXT)
-
-    @dataclass
-    class _FakeSdkMcpTool:
-        name: str
-        description: str
-        input_schema: dict[str, Any]
-        handler: Any
-
-    def fake_create_sdk_mcp_server(name: str, version: str, tools=None):
-        return {"name": name, "version": version, "tools": tools}
-
-    monkeypatch.setattr(claude_agent_sdk, "ClaudeAgentOptions", _FakeOptions)
-    monkeypatch.setattr(claude_agent_sdk, "AssistantMessage", _FakeAssistantMessage)
-    monkeypatch.setattr(claude_agent_sdk, "TextBlock", _FakeTextBlock)
-    monkeypatch.setattr(claude_agent_sdk, "ResultMessage", _FakeResultMessage)
-    monkeypatch.setattr(claude_agent_sdk, "ToolUseBlock", type("ToolUseBlock", (), {}))
-    monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", _FakeClient)
-    monkeypatch.setattr(claude_agent_sdk, "SdkMcpTool", _FakeSdkMcpTool)
-    monkeypatch.setattr(claude_agent_sdk, "create_sdk_mcp_server", fake_create_sdk_mcp_server)
-
-    with pytest.raises(ProviderContentPolicyError):
-        await _instantiate_provider().call_with_tools(
-            messages=[{"role": "user", "content": "hi"}],
-            tools=[
-                {
-                    "function": {
-                        "name": "noop",
-                        "description": "no-op",
-                        "parameters": {"type": "object", "properties": {}},
-                    }
-                }
-            ],
-            max_retries=3,
-            initial_backoff=0.0,
-            max_backoff=0.0,
-            scope="test",
-        )
-
-    assert len(attempts) == 1, f"refusal must not be retried, but the SDK was queried {len(attempts)} times"
-
-
 # ---------------------------------------------------------------------------
 # Layer 2: extract_facts_from_text keeps the permanent type
 # ---------------------------------------------------------------------------
 
 
 def _extraction_config() -> SimpleNamespace:
-    """Only the two fields extract_facts_from_text reads before chunk dispatch."""
-    return SimpleNamespace(retain_chunk_size=1000, retain_structured_chunk_size=1000)
+    """Only the chunking fields extract_facts_from_text reads before chunk dispatch."""
+    return SimpleNamespace(
+        retain_chunk_size=1000,
+        retain_structured_chunk_size=1000,
+        retain_chunk_context_tokens=0,
+        # Chunking budgets the image-aware splitter reads; these bodies carry no
+        # images, so the values only have to exist.
+        retain_max_attachments_per_chunk=8,
+    )
 
 
 async def _run_extraction(chunk_errors: dict[int, Exception]):
@@ -232,6 +178,12 @@ async def _run_extraction(chunk_errors: dict[int, Exception]):
             event_date=None,
             llm_config=SimpleNamespace(),
             agent_name="agent",
+            # Handed in ready-made so the stub config only needs the chunking
+            # fields: what is under test is how the chunk error propagates, and
+            # building the real prompt would drag in every extraction setting.
+            extraction_prompt=fact_extraction.ExtractionPrompt(
+                system_prompt="", response_schema=fact_extraction.FactExtractionResponse
+            ),
             config=_extraction_config(),
         )
 
@@ -343,3 +295,37 @@ async def test_execute_task_marks_refused_retain_failed_without_retry(memory):
 
     await pool.execute("DELETE FROM async_operations WHERE operation_id = $1", operation_id)
     await pool.execute("DELETE FROM banks WHERE bank_id = $1", bank_id)
+
+
+@pytest.mark.asyncio
+async def test_failed_async_retain_names_the_providers_own_refusal(memory, monkeypatch):
+    """The failed operation carries Gemini's block reason, not just "refused by content policy".
+
+    The operation's error_message is the only place a worker-side refusal can be read from, so it must
+    say what the provider actually answered. Drives the real Gemini provider (network mocked) through an
+    async retain.
+    """
+    pytest.importorskip("google.genai")
+    from google.genai import types as genai_types
+    from hindsight_api.engine.providers.mock_llm import MockLLM
+    from hindsight_api.models import RequestContext
+    from tests.test_gemini_content_block import _empty_response, _make_gemini_provider
+
+    gemini = _make_gemini_provider()
+    gemini._client.aio.models.generate_content = AsyncMock(
+        return_value=_empty_response(finish_reason=genai_types.FinishReason.PROHIBITED_CONTENT)
+    )
+
+    async def through_gemini(self, *args, **kwargs):
+        return await gemini.call(*args, **kwargs)
+
+    monkeypatch.setattr(MockLLM, "call", through_gemini)
+
+    bank_id = f"test-gemini-refusal-{uuid.uuid4().hex[:8]}"
+    ctx = RequestContext()
+    submitted = await memory.submit_async_retain(bank_id, [{"content": "refused content"}], request_context=ctx)
+    op = await memory.get_operation_status(bank_id, submitted["operation_id"], request_context=ctx)
+
+    assert op["status"] == "failed"
+    assert op["retry_count"] == 0
+    assert "Gemini blocked the request (PROHIBITED_CONTENT)" in op["error_message"]

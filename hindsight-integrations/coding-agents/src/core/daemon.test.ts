@@ -1,9 +1,31 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig } from "./config";
-import { daemonEnv, detectLlm, ensureDaemon, startDaemonDetached } from "./daemon";
+import {
+  DAEMON_CONFIG_ENV,
+  daemonEnv,
+  detectLlm,
+  ensureDaemon,
+  startDaemonDetached,
+} from "./daemon";
+import { nodeBinary } from "./util";
+
+// A daemon-mode ensure has to clear `preflightDaemon`, which shells out to `uvx` and `cargo`.
+// Neither is guaranteed on a test runner, so stub the subprocess layer; every
+// other use of it in daemon.ts sits behind an explicitly injected spawn.
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFileSync: vi.fn(() => "") };
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe("connection modes", () => {
   it("daemon mode derives the URL from apiPort, ignoring apiUrl", () => {
@@ -22,7 +44,7 @@ describe("connection modes", () => {
   it("defaults to cloud, leaving today's behaviour unchanged", () => {
     const cfg = resolveConfig({});
     expect(cfg.serverMode).toBe("cloud");
-    expect(cfg.apiUrl).toBe("https://api.hindsight.vectorize.io");
+    expect(cfg.apiUrl).toBe("https://api.hindsight.ai");
   });
 
   it("self-hosted keeps the configured apiUrl", () => {
@@ -56,6 +78,36 @@ describe("detectLlm", () => {
     const llm = detectLlm({ OPENAI_API_KEY: "   " } as NodeJS.ProcessEnv);
     expect(llm?.provider).not.toBe("openai");
   });
+
+  // #7547: the Claude Code CLI probe shelled out to `which`, which Windows does not have, so a
+  // Windows box with only `claude.cmd` (the npm shim) on PATH never got an LLM.
+  it("finds the Claude Code CLI on Windows through PATHEXT, without `which`", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-detect-llm-"));
+    writeFileSync(join(dir, "claude.cmd"), "@echo off\r\n");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    // As on Windows: there is no `which` to run.
+    vi.mocked(execFileSync).mockImplementation(() => {
+      throw Object.assign(new Error("spawnSync which ENOENT"), { code: "ENOENT" });
+    });
+    try {
+      const llm = detectLlm({ PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD" } as NodeJS.ProcessEnv);
+      expect(llm?.provider).toBe("claude-code");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      vi.mocked(execFileSync).mockImplementation(() => "");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("finds no LLM when there is no key and no Claude Code CLI on PATH", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hs-detect-llm-"));
+    try {
+      expect(detectLlm({ PATH: dir } as NodeJS.ProcessEnv)).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("daemonEnv", () => {
@@ -85,6 +137,12 @@ describe("daemonEnv", () => {
 });
 
 describe("ensureDaemon", () => {
+  // `preflightDaemon` also needs an LLM. It used to find one through the stubbed `which` above;
+  // the PATH probe no longer spawns (#7547), so name one instead of depending on the runner's PATH.
+  beforeEach(() => {
+    vi.stubEnv("HINDSIGHT_API_LLM_PROVIDER", "mock");
+  });
+
   // Cloud and self-hosted must not so much as probe a local port.
   it("touches nothing outside daemon mode", async () => {
     const cfg = resolveConfig({ apiUrl: "https://cloud.example" });
@@ -102,6 +160,75 @@ describe("ensureDaemon", () => {
   it("resolves without reporting usability", async () => {
     const cfg = resolveConfig({ apiUrl: "https://cloud.example" });
     expect(await ensureDaemon(cfg, "claude-code", {})).toBeUndefined();
+  });
+
+  /**
+   * The persistent-plugin hosts (dsh, opencode) fire several ensure points in the same tick: a
+   * SessionStart per session plus a Stop per finished turn. All of them see the same dead port, so
+   * without a shared guard each spawns its own starter, and the starters that lose the profile's
+   * file lock sit there for the full 300 s budget before failing (#1155, #3100). Collapsing the
+   * burst onto one spawn is the whole point of the guard.
+   */
+  it("collapses a concurrent burst onto a single start", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.reject(new Error("ECONNREFUSED")))
+    );
+    const child = { on: vi.fn(), unref: vi.fn() };
+    const spawnFn = vi.fn(() => child);
+    const cfg = resolveConfig({ serverMode: "daemon" });
+
+    await Promise.all(
+      Array.from({ length: 5 }, () =>
+        ensureDaemon(cfg, "dsh", {
+          waitMs: 0,
+          spawnFn: spawnFn as unknown as typeof import("node:child_process").spawn,
+        })
+      )
+    );
+
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+  });
+
+  // The guard must not outlive its attempt: a later turn that still finds the port dead has to
+  // start a fresh one rather than inheriting a spent attempt that already gave up.
+  it("starts again once the previous attempt has settled", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.reject(new Error("ECONNREFUSED")))
+    );
+    const child = { on: vi.fn(), unref: vi.fn() };
+    const spawnFn = vi.fn(() => child);
+    const cfg = resolveConfig({ serverMode: "daemon" });
+    const spawn = spawnFn as unknown as typeof import("node:child_process").spawn;
+
+    await ensureDaemon(cfg, "dsh", { waitMs: 0, spawnFn: spawn });
+    await ensureDaemon(cfg, "dsh", { waitMs: 0, spawnFn: spawn });
+
+    expect(spawnFn).toHaveBeenCalledTimes(2);
+  });
+
+  // Joining must not cost a caller patience. The shared attempt belongs to the leader, so a
+  // follower whose own budget is larger would otherwise return the instant that leader gave up —
+  // and spend the rest of its turn making memory calls against a daemon still coming up.
+  it("spends what is left of its own budget after joining", async () => {
+    const probe = vi.fn(() => Promise.reject(new Error("ECONNREFUSED")));
+    vi.stubGlobal("fetch", probe);
+    const child = { on: vi.fn(), unref: vi.fn() };
+    const spawnFn = vi.fn(() => child);
+    const cfg = resolveConfig({ serverMode: "daemon" });
+    const spawn = spawnFn as unknown as typeof import("node:child_process").spawn;
+
+    // The first call takes the guard with a zero budget and settles at once; the second has 100 ms
+    // to spend and must go on polling after that first attempt is gone.
+    await Promise.all([
+      ensureDaemon(cfg, "dsh", { waitMs: 0, spawnFn: spawn }),
+      ensureDaemon(cfg, "dsh", { waitMs: 100, spawnFn: spawn }),
+    ]);
+
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+    // One probe each up front, plus the follower's own poll — the shorter-lived leader has none.
+    expect(probe.mock.calls.length).toBeGreaterThan(2);
   });
 });
 
@@ -126,7 +253,9 @@ describe("every harness entrypoint reaches a daemon", () => {
   const EXEMPT: Record<string, string> = {
     "status.ts": "diagnostic — reports what is running; starting one would falsify the report",
     "deepen.ts": "spawned by the seed, which already ensured the daemon it inherits",
-    "mcp-server.ts": "child of a hook harness whose SessionStart ensured the daemon first",
+    "mcp-server.ts":
+      "child of a hook harness whose SessionStart ensured the daemon first; for Prime Agent, which " +
+      "has no SessionStart, it runs a RuntimeCore, which ensures it",
     "core/hook.ts":
       "the prompt path, deliberately: a cold start outlives the hook budget and stalls the turn",
     "core/host-client.ts":
@@ -180,14 +309,32 @@ describe("startDaemonDetached", () => {
     const [cmd, args, opts] = spawn.mock.calls[0] as unknown as [
       string,
       string[],
-      { detached: boolean; stdio: string },
+      { detached: boolean; stdio: string; windowsHide: boolean; env: NodeJS.ProcessEnv },
     ];
-    expect(cmd).toBe("node");
+    // The starter gets the caller's resolved config, `paths` overrides included (#6334).
+    expect(JSON.parse(opts.env[DAEMON_CONFIG_ENV]!).serverMode).toBe("daemon");
+    expect(cmd).toBe(nodeBinary());
     expect(args[0]).toMatch(/daemon-start\.js$/);
     expect(opts.detached).toBe(true);
     expect(opts.stdio).toBe("ignore");
+    expect(opts.windowsHide).toBe(true);
     // An async spawn 'error' event would otherwise crash the hook process.
     expect(child.on).toHaveBeenCalledWith("error", expect.any(Function));
     expect(child.unref).toHaveBeenCalled();
+  });
+
+  // #4964: tsup inlines @vectorize-io/hindsight-all into dist/daemon-start.js, so its spawns ship
+  // as ours. Before 0.9.2 they lacked windowsHide, and each opened a console window on Windows
+  // that killed the daemon when closed.
+  it("bundles a hindsight-all whose spawns hide the console window", () => {
+    const bundled = readFileSync(
+      fileURLToPath(
+        new URL("../../node_modules/@vectorize-io/hindsight-all/dist/index.js", import.meta.url)
+      ),
+      "utf8"
+    );
+    const spawns = bundled.match(/\bspawn\([^)]*\)/g) ?? [];
+    expect(spawns.length).toBeGreaterThan(0);
+    for (const call of spawns) expect(call).toContain("windowsHide: true");
   });
 });

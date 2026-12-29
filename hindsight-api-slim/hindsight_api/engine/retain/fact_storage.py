@@ -7,13 +7,12 @@ Handles insertion of facts into the database.
 import json
 import logging
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from ...config import _get_raw_config
-from ..memory_engine import fq_table
-from ..metadata_utils import drop_null_values
-from .bank_utils import DEFAULT_DISPOSITION, create_bank_vector_indexes
+from ..schema import fq_table
+from .bank_utils import create_bank_row_on_conn
 from .fact_extraction import _sanitize_text
 from .types import ProcessedFact
 
@@ -30,16 +29,15 @@ async def get_document_content(
     bank_id: str,
     document_id: str,
 ) -> str | None:
-    """Fetch the original_text of an existing document.
+    """Fetch the original_text of an existing document, from whichever store holds it.
 
     Returns None if the document does not exist.
     """
-    row = await conn.fetchval(
-        f"SELECT original_text FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-        document_id,
-        bank_id,
+    from ..memories import get_memories
+
+    return await get_memories().document_original_text(
+        conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id
     )
-    return row
 
 
 async def count_document_memory_units(
@@ -53,13 +51,15 @@ async def count_document_memory_units(
     by the ``retain.completed`` webhook. Zero means the document is stored but
     unreachable through recall/reflect — only memory units carry embeddings, so a
     document without them cannot be retrieved until it is reprocessed (#3040).
+
+    Asked of the store: one that keeps memories outside SQL has no `memory_units` rows, and
+    counting them reported every such document as having none.
     """
-    count = await conn.fetchval(
-        f"SELECT COUNT(*) FROM {fq_table('memory_units')} WHERE bank_id = $1 AND document_id = $2",
-        bank_id,
-        document_id,
+    from ..memories import get_memories
+
+    return await get_memories().count_document_memories(
+        conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id
     )
-    return int(count or 0)
 
 
 async def insert_facts_batch(
@@ -69,7 +69,6 @@ async def insert_facts_batch(
     document_id: str | None = None,
     ops=None,
     defer_index: bool = False,
-    txn=None,
 ) -> list[str]:
     """
     Store facts and return their unit ids, in order.
@@ -100,7 +99,6 @@ async def insert_facts_batch(
         facts=facts,
         document_id=document_id,
         defer_index=defer_index,
-        txn=txn,
     )
 
 
@@ -110,7 +108,6 @@ async def index_facts(
     facts: list[ProcessedFact],
     document_id: str | None = None,
     unit_entity_ids: dict[str, list[str]] | None = None,
-    txn=None,
 ) -> None:
     """Complete a deferred `insert_facts_batch`, now that the edges are known.
 
@@ -118,20 +115,22 @@ async def index_facts(
     relations are its edges; both travel with the memory for a store that owns
     them. A no-op for the Postgres store, which wrote all of it already.
 
-    ``txn`` rides a cross-store write-group handle so this single, entity-bearing
-    write commits (and becomes visible) atomically with the rest of the group —
-    the store-owned retain path writes facts ONCE here rather than write-then-reattach.
+    This is the single, entity-bearing write of the store-owned retain path: the facts
+    land ONCE here, complete, rather than write-then-reattach.
     """
     from ..memories import get_memories
 
-    await get_memories().index_facts(bank_id, unit_ids, facts, document_id, unit_entity_ids, txn=txn)
+    await get_memories().index_facts(bank_id, unit_ids, facts, document_id, unit_entity_ids)
 
 
 async def ensure_bank_exists(conn, bank_id: str, *, ops) -> None:
     """
     Ensure bank exists in the database.
 
-    Creates bank with default values if it doesn't exist.
+    Creates bank with default values if it doesn't exist. Retain's entry point
+    into the lazy bank-create; the row and its per-bank vector indexes are
+    written by ``bank_utils.create_bank_row_on_conn`` so that a bank born here
+    is byte-for-byte the same as one born through ``get_or_create_bank_profile``.
 
     Args:
         conn: Database connection
@@ -141,34 +140,15 @@ async def ensure_bank_exists(conn, bank_id: str, *, ops) -> None:
             than defaulting to None, because it is dereferenced only in that
             branch — a caller that omitted it worked until the threshold was off.
     """
-    # internal_id is generated here rather than defaulted server-side so the
-    # value is known without a RETURNING round-trip: the index names derive
-    # from it.
-    internal_id = uuid.uuid4()
-    inserted = await conn.fetchval(
-        f"""
-        INSERT INTO {fq_table("banks")} (bank_id, name, disposition, mission, internal_id)
-        VALUES ($1, $2, $3::jsonb, $4, $5)
-        ON CONFLICT (bank_id) DO NOTHING
-        RETURNING bank_id
-        """,
-        bank_id,
-        bank_id,  # Default name is the bank_id (matches get_or_create_bank_profile)
-        json.dumps(DEFAULT_DISPOSITION),
-        "",
-        internal_id,
-    )
-    if inserted:
-        # Fresh insert — create per-bank vector indexes. A no-op unless the size
-        # threshold is off, in which case the maintenance operation owns them;
-        # see create_bank_vector_indexes.
-        await create_bank_vector_indexes(conn, bank_id, str(internal_id), ops=ops)
+    await create_bank_row_on_conn(conn, bank_id, ops=ops)
 
 
 async def delete_stale_observations_for_memories(
     conn,
     bank_id: str,
-    fact_ids: "list[str | uuid.UUID]",
+    # `Sequence`, not `list`: a list is invariant, so `list[str]` -- what every caller actually
+    # holds -- is not a `list[str | UUID]`. Nothing here mutates it; it is iterated and bound.
+    fact_ids: "Sequence[str | uuid.UUID]",
     ops=None,
 ) -> int:
     """Delete observations whose source memories are about to be removed.
@@ -176,7 +156,7 @@ async def delete_stale_observations_for_memories(
     Mirrors the cleanup performed by ``MemoryEngine.delete_document`` so that
     every code path that removes memories also removes the observations derived
     from them. Without this, ingesting a fresh version of a document via the
-    retain pipeline (which does a full-replace ``DELETE FROM documents``
+    retain pipeline (which does a full-replace delete of the document row and its
     cascade) used to leave orphan observations pointing at memory IDs that no
     longer existed.
 
@@ -202,7 +182,9 @@ async def delete_stale_observations_for_memories(
         ops=ops,
         fq_table=fq_table,
         bank_id=bank_id,
-        fact_ids=fact_ids,
+        # The seam declares `list`; this function now takes a Sequence so its own callers are
+        # not forced to copy. Materialise here rather than widen a method extensions override.
+        fact_ids=list(fact_ids),
     )
 
 
@@ -215,8 +197,9 @@ async def handle_document_tracking(
     retain_params: dict | None = None,
     document_tags: list[str] | None = None,
     ops=None,
-    store_document_text: bool | None = None,
-    txn=None,
+    *,
+    store_document_text: bool,
+    attachment_filenames: dict[str, str] | None = None,
 ) -> None:
     """
     Handle document tracking in the database (full-replace mode).
@@ -232,6 +215,10 @@ async def handle_document_tracking(
         is_first_batch: Whether this is the first batch (for chunked operations)
         retain_params: Optional parameters passed during retain (context, event_date, etc.)
         document_tags: Optional list of tags to associate with the document
+        attachment_filenames: Short id -> the name the caller gave that attachment in
+            this document. Recorded on the document edge rather than the blob, since
+            a filename describes the reference and the same bytes can carry a
+            different name in another document.
         ops: Backend-specific DataAccessOps. Required by the inner
             ``delete_stale_observations_for_memories`` call to choose the PG
             (native array) vs Oracle (junction table) read path. Defaults to
@@ -308,17 +295,15 @@ async def handle_document_tracking(
                 # cascade lands.
                 await enqueue_entity_prune_candidates(conn, bank_id, doomed_ids)
 
-        # Explicitly delete memory_units by document_id BEFORE deleting the
-        # document row. The CASCADE from documents→chunks→memory_units only
-        # catches units that have a non-NULL chunk_id FK. Units with chunk_id=NULL
-        # (e.g. from partial writes or edge cases) would survive the cascade.
-        # This explicit delete ensures complete cleanup.
-        await store.delete_document(conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id, txn=txn)
-        # Capture created_at before deletion so re-ingestion preserves it.
-        preserved_created_at = await conn.fetchval(
-            f"DELETE FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2 RETURNING created_at",
-            document_id,
-            bank_id,
+        # Then the outgoing facts, their links and the document row itself, keeping the row's
+        # created_at so re-ingestion preserves it.
+        preserved_created_at = await store.delete_document_for_replace(
+            conn=conn,
+            ops=ops,
+            fq_table=fq_table,
+            bank_id=bank_id,
+            document_id=document_id,
+            outgoing_unit_ids=existing_unit_ids,
         )
 
     # Insert document (or update if exists from concurrent operations)
@@ -332,6 +317,7 @@ async def handle_document_tracking(
         document_tags,
         preserved_created_at=preserved_created_at,
         store_document_text=store_document_text,
+        attachment_filenames=attachment_filenames,
     )
 
 
@@ -342,7 +328,9 @@ async def upsert_document_metadata(
     combined_content: str,
     retain_params: dict | None = None,
     document_tags: list[str] | None = None,
-    store_document_text: bool | None = None,
+    *,
+    store_document_text: bool,
+    attachment_filenames: dict[str, str] | None = None,
 ) -> None:
     """
     Update document metadata without deleting existing facts/chunks.
@@ -364,6 +352,7 @@ async def upsert_document_metadata(
         retain_params,
         document_tags,
         store_document_text=store_document_text,
+        attachment_filenames=attachment_filenames,
     )
 
 
@@ -376,7 +365,9 @@ async def _upsert_document_row(
     retain_params: dict | None = None,
     document_tags: list[str] | None = None,
     preserved_created_at: datetime | None = None,
-    store_document_text: bool | None = None,
+    *,
+    store_document_text: bool,
+    attachment_filenames: dict[str, str] | None = None,
 ) -> None:
     """Insert or update a document row.
 
@@ -388,39 +379,100 @@ async def _upsert_document_row(
     When ``store_document_text`` is disabled, the raw source text
     is dropped and ``original_text`` is stored as NULL. The ``content_hash`` is
     still computed from the real content so delta-retain dedup is unaffected.
-    ``store_document_text`` defaults to the server-level config when ``None``;
-    the retain path passes the per-bank resolved value.
+    ``store_document_text`` is the bank's resolved value and has no default: a
+    server-wide fallback here silently overrode a bank that turned it off (#6249).
     """
-    # Fallback to the raw global default (not get_config(), which guards
-    # bank-configurable fields); the retain path always passes the resolved value.
-    store_text = store_document_text if store_document_text is not None else _get_raw_config().store_document_text
-    original_text = combined_content if store_text else None
-    # A store that owns a dedicated document store keeps the extracted text there, so the
-    # SQL documents row holds only its metadata (id, content_hash, tags) with original_text NULL —
-    # the bulky body is written to the store up front (orchestrator._store_document_bodies).
+    original_text = combined_content if store_document_text else None
+    # A store that owns a dedicated document store keeps no SQL documents row: the body is written
+    # to the store up front (orchestrator._store_document_bodies), so this writes nothing there.
     from ..memories import get_memories
 
-    if get_memories().owns_document_store_for(bank_id):
-        original_text = None
-    await conn.execute(
-        f"""
-        INSERT INTO {fq_table("documents")} (id, bank_id, original_text, content_hash, retain_params, tags, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, NOW()), NOW())
-        ON CONFLICT (id, bank_id) DO UPDATE
-        SET original_text = EXCLUDED.original_text,
-            content_hash = EXCLUDED.content_hash,
-            retain_params = EXCLUDED.retain_params,
-            tags = EXCLUDED.tags,
-            updated_at = NOW()
-        """,
-        document_id,
-        bank_id,
-        original_text,
-        content_hash,
-        json.dumps(retain_params) if retain_params else None,
-        document_tags or [],
-        preserved_created_at,
+    await get_memories().upsert_document_row(
+        conn=conn,
+        fq_table=fq_table,
+        bank_id=bank_id,
+        document_id=document_id,
+        original_text=original_text,
+        content_hash=content_hash,
+        retain_params=retain_params,
+        document_tags=document_tags,
+        preserved_created_at=preserved_created_at,
     )
+    await sync_document_attachments(conn, bank_id, document_id, combined_content, attachment_filenames)
+
+
+async def sync_document_attachments(
+    conn,
+    bank_id: str,
+    document_id: str,
+    text: str,
+    filenames: dict[str, str] | None = None,
+) -> None:
+    """Drop the attachment rows this document's text no longer justifies.
+
+    Called on every document write, from the one place every write funnels
+    through. Which attachments a document carries is *derived* from its canonical
+    text, never supplied, so a re-ingest, an append or a delta re-extraction
+    cannot leave behind a row the text stopped referencing. That is why the retain
+    pipeline itself knows nothing about attachments: the rows are written at the
+    API ingress, where the bytes arrive, and this only ever takes them away.
+
+    The bytes are not deleted here. This runs inside the retain's transaction, and
+    a rollback would restore rows whose blobs are already gone; the caller
+    reclaims them afterwards (``_document_attachment_keys`` before the retain,
+    ``_reclaim_orphaned_attachments`` after it).
+
+    ``filenames`` maps short id to the name the caller gave that attachment in
+    this write. A write that restates a name applies it; one that does not (an
+    append, a delta re-extraction, a reprocess replaying stored text) leaves the
+    row's existing name alone rather than blanking it.
+    """
+    from .attachment_content import iter_placeholder_ids
+
+    referenced = sorted(set(iter_placeholder_ids(text or "")))
+    if referenced:
+        await conn.execute(
+            f"DELETE FROM {fq_table('attachments')} "
+            f"WHERE bank_id = $1 AND document_id = $2 AND NOT (short_id = ANY($3::text[]))",
+            bank_id,
+            document_id,
+            referenced,
+        )
+    else:
+        await conn.execute(
+            f"DELETE FROM {fq_table('attachments')} WHERE bank_id = $1 AND document_id = $2",
+            bank_id,
+            document_id,
+        )
+
+    restated = [
+        (bank_id, document_id, short_id, name)
+        for short_id, name in (filenames or {}).items()
+        if short_id in set(referenced) and name
+    ]
+    if restated:
+        await conn.executemany(
+            f"UPDATE {fq_table('attachments')} SET filename = $4 "
+            f"WHERE bank_id = $1 AND document_id = $2 AND short_id = $3",
+            restated,
+        )
+
+
+def _normalize_scopes(value: list | str | None) -> list | str | None:
+    """Compare-ready form of an ``observation_scopes`` value.
+
+    The column is JSONB, so a read can hand it back as a JSON string
+    (``'"per_tag"'`` / ``'[["a"]]'``) while the retain call site supplies the
+    parsed value. Normalizing both through ``json.loads`` keeps the comparison
+    from reporting a change on the encoding alone. A bare word that is not JSON
+    ("per_tag" written unquoted) is already in compare-ready form.
+    """
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (ValueError, TypeError):
+            return value
+    return value
 
 
 async def update_memory_units_metadata_and_tags(
@@ -429,12 +481,26 @@ async def update_memory_units_metadata_and_tags(
     document_id: str,
     tags: list[str],
     metadata: dict[str, Any],
+    *,
+    observation_scopes: list | str | None = None,
+    label_tag_keys: set[str] | None = None,
+    previous_document_tags: list[str] | None = None,
+    ops=None,
 ) -> int:
     """Update document-level attributes on existing memory units.
 
     Delta retain preserves unchanged chunks and their facts. Propagate the
-    current document tags and metadata so its optimized result matches a full
-    replace.
+    current document tags, metadata and observation scoping so its optimized
+    result matches a full replace.
+
+    ``tags`` is the DOCUMENT's new tag set, ``previous_document_tags`` the one it had
+    before this retain. A survivor gets the difference: the tags the document dropped
+    leave it, the tags it gained join it, and the rest of what it carries stays — the
+    ``entity_labels`` projection (issues #4068, #6336) and the tags an extension's
+    ``filter_retain_facts`` gave it (issue #6452). Both are given per fact at extraction,
+    and a survivor is by definition not re-extracted, so overwriting them would lose them
+    for good. A re-retain that keeps the document's tags leaves every survivor's tags as
+    they are. See ``relabelled_unit_tags``.
 
     ``metadata`` arrives as the raw retain_params bag (the document row keeps
     the caller's input verbatim), so null-valued keys are dropped here — the
@@ -442,59 +508,52 @@ async def update_memory_units_metadata_and_tags(
     (issue #3209). Without it a re-retain would leave surviving units carrying
     nulls while the units around them do not.
 
+    Relabelling is not only a labelling change: consolidation scopes a memory by
+    its tag set and routes it by ``observation_scopes``, so an observation built
+    over these facts under the OLD scoping is no longer valid the moment either
+    one changes. ``MemoryEngine.update_document`` (the tags PATCH) has always run
+    that cascade; a re-retain carrying narrower tags took this path instead and
+    ran none of it, leaving observations — and the mental models citing them —
+    visible to a tag no live fact carries any more. So when the scoping of a
+    surviving unit actually changes, delete the observations standing on it and
+    requeue it (and their co-sources, which ``delete_stale_observations`` does)
+    for re-consolidation under the new scoping. Units whose scoping is unchanged
+    keep their observations: an ordinary delta edit must not re-consolidate the
+    whole document.
+
     Returns:
         Number of memory units updated.
     """
-    from ..memories import MemoryPatch, get_memories
-    from ..memories.base import META_METADATA_JSON
+    from ..memories import get_memories
+    from .entity_labels import relabelled_unit_tags
+
+    def _tags_for(existing: list[str] | None) -> list[str]:
+        return relabelled_unit_tags(existing, tags, previous_document_tags, label_tag_keys)
 
     store = get_memories()
-    if not store.writes_memory_rows_in_sql_for(bank_id):
-        # A store that keeps memories outside SQL: page the document's memories and patch each
-        # one's tags and metadata through the store — the UPDATE below is a no-op on its empty
-        # memory_units.
-        page = await store.scan_memories(
-            conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id, limit=1_000_000
-        )
-        # Metadata too, not just tags: the SQL branch below sets both, and a survivor left carrying
-        # the PREVIOUS retain's metadata is exactly what this function exists to prevent — measured
-        # on an append, older units still read {"source": "email"} after a retain carrying
-        # {"source": "crm"}.
-        #
-        # Written under META_METADATA_JSON as one JSON value, which is where the bag contract puts a
-        # memory's user metadata and what every read reconstructs it from. A flat {"source": "crm"}
-        # would merge a stray top-level key into the record's own bag instead: applied, reported as
-        # applied, and invisible to every reader. The bag's other keys are internal (context,
-        # chunk_id, consolidation_failed_at, …) and a patch that carried user keys loose among them
-        # could not be told apart from one setting an internal field.
-        #
-        # Set unconditionally, mirroring `SET metadata = $4`: a document whose metadata was cleared
-        # must clear on its survivors too, which an absent key would not do.
-        patches = [
-            MemoryPatch(
-                unit_id=m.unit_id,
-                tags=list(tags or []),
-                metadata={META_METADATA_JSON: json.dumps(drop_null_values(metadata or {}))},
-            )
-            for m in page.memories
-        ]
-        if patches:
-            await store.update_memories(bank_id, patches)
-        return len(patches)
-
-    result = await conn.execute(
-        f"""
-        UPDATE {fq_table("memory_units")}
-        SET tags = $3, metadata = $4, updated_at = NOW()
-        WHERE bank_id = $1 AND document_id = $2
-        """,
-        bank_id,
-        document_id,
-        tags or [],
-        json.dumps(drop_null_values(metadata)),
+    # The survivors' tags, metadata and scoping, written by whichever store holds them. It
+    # reports which units actually moved (read BEFORE the overwrite), which is what the
+    # observation cascade below needs.
+    relabelled = await store.relabel_document_memories(
+        conn=conn,
+        fq_table=fq_table,
+        bank_id=bank_id,
+        document_id=document_id,
+        tags=tags,
+        metadata=metadata,
+        observation_scopes=observation_scopes,
+        final_tags=_tags_for,
     )
-    # result is a status string like "UPDATE 5"
-    try:
-        return int(result.split()[-1])
-    except (ValueError, IndexError):
-        return 0
+    rescoped_ids = relabelled.rescoped_unit_ids
+
+    if rescoped_ids:
+        await delete_stale_observations_for_memories(conn, bank_id, rescoped_ids, ops=ops)
+        # The rescoped units survive this write, so the requeue inside
+        # `delete_stale_observations` — which only covers an observation's OTHER sources,
+        # the ones being deleted — skips them. Reset them here or they stay marked
+        # consolidated against an observation that no longer exists and are never selected
+        # into a batch again. Through the store's `mark_consolidated` rather than a raw
+        # UPDATE, the same call `update_document` makes.
+        await store.mark_consolidated(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=rescoped_ids, when=None)
+
+    return relabelled.updated

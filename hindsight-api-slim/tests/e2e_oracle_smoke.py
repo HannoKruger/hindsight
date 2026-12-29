@@ -18,7 +18,6 @@ import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -139,8 +138,8 @@ async def _run() -> None:
     # ------------------------------------------------------------------
     from hindsight_api import LocalSTEmbeddings, MemoryEngine, RequestContext
     from hindsight_api.engine.cross_encoder import LocalSTCrossEncoder
-    from hindsight_api.engine.memory_engine import Budget
-    from hindsight_api.engine.query_analyzer import DateparserQueryAnalyzer
+    from hindsight_api.engine.query_analyzer import Text2DateQueryAnalyzer
+    from hindsight_api.engine.response_models import Budget
     from hindsight_api.engine.task_backend import SyncTaskBackend
 
     print("  Loading local embeddings model (first run downloads ~90 MB) ...")
@@ -150,7 +149,7 @@ async def _run() -> None:
     cross_encoder = LocalSTCrossEncoder()
     await cross_encoder.initialize()
 
-    query_analyzer = DateparserQueryAnalyzer()
+    query_analyzer = Text2DateQueryAnalyzer()
 
     engine = MemoryEngine(
         db_url=oracle_url,
@@ -176,7 +175,7 @@ async def _run() -> None:
         # 2. Create bank
         # ------------------------------------------------------------------
         _log(2, total_steps, f"Creating bank '{bank_id}' ...")
-        profile = await engine.get_bank_profile(bank_id=bank_id, request_context=ctx)
+        profile = await engine.ensure_bank_profile(bank_id=bank_id, request_context=ctx)
         assert profile is not None, "Bank profile should not be None"
         assert profile["bank_id"] == bank_id
         print(f"    -> bank created: {profile['bank_id']}")

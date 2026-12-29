@@ -1,6 +1,6 @@
 [project]
 name = "hindsight-vapi"
-version = "0.1.0"
+version = "0.1.1"
 description = "Hindsight persistent memory integration for Vapi voice AI"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -31,9 +31,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://vectorize.io/hindsight"
+Homepage = "https://hindsight.ai"
 Repository = "https://github.com/vectorize-io/hindsight"
-Documentation = "https://hindsight.vectorize.io/sdks/integrations/vapi"
+Documentation = "https://hindsight.ai/oss/sdks/integrations/vapi"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

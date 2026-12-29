@@ -6,8 +6,15 @@ metadata:
   labels:
     {{- include "hindsight.api.labels" . | nindent 4 }}
 spec:
+  {{- with include "hindsight.revisionHistoryLimit" (dict "local" .Values.api.revisionHistoryLimit "root" .) }}
+  {{ . }}
+  {{- end }}
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.api.replicaCount }}
+  {{- end }}
+  {{- with .Values.api.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
   {{- end }}
   selector:
     matchLabels:
@@ -27,14 +34,26 @@ spec:
       {{- if .Values.serviceAccount.create }}
       serviceAccountName: {{ include "hindsight.serviceAccountName" . }}
       {{- end }}
+      {{- if kindIs "bool" .Values.api.automountServiceAccountToken }}
+      automountServiceAccountToken: {{ .Values.api.automountServiceAccountToken }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.api.extraInitContainers }}
+      initContainers:
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
       containers:
       - name: api
         securityContext:
           {{- toYaml .Values.securityContext | nindent 10 }}
         image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag | default .Values.version | default .Chart.AppVersion }}"
         imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+        {{- with .Values.api.command }}
+        command:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
         ports:
         - name: http
           containerPort: {{ .Values.api.service.targetPort }}
@@ -50,8 +69,8 @@ spec:
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: {{ include "hindsight.secretName" . }}
-              key: postgres-password
+              name: {{ .Values.postgresql.external.existingSecret | default (include "hindsight.secretName" .) }}
+              key: {{ .Values.postgresql.external.existingSecretPasswordKey | default "postgres-password" }}
         {{- end }}
         - name: HINDSIGHT_API_DATABASE_URL
           value: {{ include "hindsight.databaseUrl" . | quote }}
@@ -89,6 +108,13 @@ spec:
               key: {{ $key }}
         {{- end }}
         {{- end }}
+        {{- with .Values.api.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.api.startupProbe }}
+        startupProbe:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
         livenessProbe:
           {{- toYaml .Values.api.livenessProbe | nindent 10 }}
         readinessProbe:
@@ -105,6 +131,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- end }}
+      {{- with .Values.api.extraContainers }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
       {{- if or .Values.api.persistence.modelCache.enabled .Values.api.extraVolumes }}
       volumes:
       {{- if .Values.api.persistence.modelCache.enabled }}
@@ -123,6 +152,10 @@ spec:
       {{- with (.Values.api.affinity | default .Values.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.api.topologySpreadConstraints | default .Values.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "hindsight.topologySpreadConstraints" (dict "constraints" . "selectorLabels" (include "hindsight.api.selectorLabels" $)) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

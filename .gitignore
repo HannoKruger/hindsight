@@ -61,6 +61,7 @@ hindsight-dev/benchmarks/locomo/results/
 hindsight-dev/benchmarks/longmemeval/results/
 hindsight-dev/benchmarks/consolidation/results/
 hindsight-dev/benchmarks/perf/results/
+hindsight-dev/benchmarks/results/
 benchmarks/results/
 hindsight-cli/target
 hindsight-clients/rust/target
@@ -81,3 +82,5 @@ blog-post*
 # dependency, which has been removed. Never commit a lock here again.
 /hindsight-homelab/uv.lock
 .pytest_cache/
+# Embedded Postgres data of this checkout (tests, system tests, dev API)
+.local-db/

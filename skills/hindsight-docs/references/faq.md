@@ -15,7 +15,8 @@ Common questions and answers about Hindsight.
 - [Retain, recall, and reflect — what's the difference?](#whats-the-difference-between-retain-recall-and-reflect)
 - [When should I use recall vs reflect?](#when-should-i-use-recall-vs-reflect)
 - [When should I use mental models?](#when-should-i-use-mental-models)
-- [Mental model vs. knowledge page](#whats-the-difference-between-a-mental-model-and-a-knowledge-page)
+- [Mental model vs. page](#whats-the-difference-between-a-mental-model-and-a-page)
+- [Memory banks vs. knowledge banks](#whats-the-difference-between-a-memory-bank-and-a-knowledge-bank)
 - [Latency expectations](#whats-the-typical-latency-for-recall-operations)
 - [Tags, metadata, and entity labels](#does-hindsight-support-metadata-filtering)
 - [Controlling which memory types are recalled](#how-do-i-control-which-types-of-memories-are-recalled)
@@ -42,7 +43,7 @@ For a detailed comparison, see [RAG vs Memory](developer/rag-vs-hindsight.md).
 
 Hindsight is purpose-built for agent memory with unique advantages:
 
-- **State-of-the-art accuracy**: Ranked #1 LongMemEval benchmarks for agent memory (see [details](https://benchmarks.hindsight.vectorize.io/))
+- **State-of-the-art accuracy**: Ranked #1 LongMemEval benchmarks for agent memory (see [details](https://benchmarks.hindsight.ai/))
 - **Built on proven technology**: PostgreSQL - battle-tested, reliable, and widely understood
 - **Cloud-native architecture**: Designed for modern cloud deployments with horizontal scalability
 - **Flexible deployment**: Self-host or use Hindsight Cloud - works with any LLM provider
@@ -84,11 +85,15 @@ Browse all supported integrations in the Integrations Hub.
 - z.ai
 - opencode-go
 - Atlas Cloud
+- Meta Model API
 - Volcano Engine
 - OpenRouter
 - Requesty
 - OpenAI Codex
+- ChatGPT
 - Claude Code
+- Cursor
+- Antigravity
 - GitHub Copilot
 - AWS Bedrock
 - Fireworks AI
@@ -103,9 +108,9 @@ See [Models](developer/models.md) for the full list of supported providers, reco
 
 ### Which model should I use with Hindsight?
 
-The **[Model Leaderboard](https://benchmarks.hindsight.vectorize.io/)** benchmarks models across accuracy, speed, cost, and reliability for retain, reflect, and observation consolidation — it's the best place to find the right trade-off for your use case.
+The **[Model Leaderboard](https://benchmarks.hindsight.ai/)** benchmarks models across accuracy, speed, cost, and reliability for retain, reflect, and observation consolidation — it's the best place to find the right trade-off for your use case.
 
-[](https://benchmarks.hindsight.vectorize.io/)
+[](https://benchmarks.hindsight.ai/)
 
 See [Models](developer/models.md) for the full list of supported and tested models, provider defaults, and configuration examples.
 
@@ -115,7 +120,7 @@ See [Models](developer/models.md) for the full list of supported and tested mode
 
 No! You have two options:
 
-1. **Hindsight Cloud** - Fully managed service at [ui.hindsight.vectorize.io](https://ui.hindsight.vectorize.io)
+1. **Hindsight Cloud** - Fully managed service at [ui.hindsight.ai](https://ui.hindsight.ai)
 2. **Self-hosted** - Deploy on your own infrastructure using Docker or direct installation
 
 See [Installation](developer/installation.md) for self-hosting instructions.
@@ -233,11 +238,11 @@ You create a mental model with the question that defines it; Hindsight builds th
 
 ---
 
-### What's the difference between a mental model and a knowledge page?
+### What's the difference between a mental model and a page?
 
-A **knowledge page is a mental model** — the same engine, the same refresh behaviour — with two additions: a place in a folder tree, and a set of defaults tuned for documents rather than answers (built from observations only, refreshed incrementally after each consolidation, never influenced by other pages, and a larger content budget).
+A **page is a mental model** — the same engine, the same refresh behaviour — with two additions: a place in a folder tree, and a set of defaults tuned for documents rather than answers (built from observations only, refreshed incrementally after each consolidation, never influenced by other pages, and a larger content budget).
 
-| | Mental model | Knowledge page |
+| | Mental model | Page |
 |---|---|---|
 | Shape | A standing answer to a question | A markdown document with frontmatter |
 | Organization | Flat list, scoped by tags | Nested folders and pages |
@@ -245,9 +250,28 @@ A **knowledge page is a mental model** — the same engine, the same refresh beh
 | Refresh | Off by default | Delta refresh after each consolidation |
 | Typical consumer | Your application or an agent, by lookup | A person or agent browsing and reading |
 
-Use a plain mental model when something in your system looks up the answer. Use a knowledge page when the result is meant to be browsed and read directly, like a wiki. Anything you can configure on a mental model can be configured on a page.
+Use a plain mental model when something in your system looks up the answer. Use a page when the result is meant to be browsed and read directly, like a wiki. Anything you can configure on a mental model can be configured on a page.
 
-See [Mental Models](developer/api/mental-models.md) and the Knowledge Pages section of the developer docs.
+See [Mental Models](developer/api/mental-models.md) and the Pages section of the developer docs.
+
+---
+
+### What's the difference between a memory bank and a knowledge bank?
+
+A **memory bank** learns from what it is told. Retain sends the content to an LLM, which pulls out facts, people and dates, and consolidation turns those facts into observations. What you get back is what the bank *learned*, not the text you sent.
+
+A **knowledge bank** keeps the text. It is for content that is already right and must stay word for word: product manuals, policies, contracts, research papers, support articles, recorded calls, training videos.
+
+| | Memory bank | Knowledge bank |
+|---|---|---|
+| You send | conversations, notes, events | files and documents |
+| It stores | facts and observations an LLM wrote | the original files, split into passages |
+| You get back | facts, with their sources | passages, with their page or timestamp |
+| Uses an LLM | yes, on every retain | never |
+| Kinds of content | text, plus images through retain | PDF, image, audio, video, text, Office files |
+| Operations | retain, recall, reflect | ingest, search |
+
+The two work together: link a knowledge bank to a memory bank and reflect reads both. Knowledge banks and memory banks share one set of bank ids, so a knowledge bank cannot have the id of an existing memory bank.
 
 ---
 
@@ -428,4 +452,4 @@ Yes — by giving the consuming LLM better-grounded context to reason from. Thre
 
 ## Still have questions?
 
-Join our [Slack community](https://join.slack.com/t/hindsight-space/shared_invite/zt-3nhbm4w29-LeSJ5Ixi6j8PdiYOCPlOgg) or report issues on [GitHub](https://github.com/vectorize-io/hindsight/issues).
+Join our [Slack community](https://hindsight.ai/slack) or report issues on [GitHub](https://github.com/vectorize-io/hindsight/issues).

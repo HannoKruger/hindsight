@@ -37,7 +37,8 @@ Cross-device memory solves that by moving the bank behind the agent instead of i
 The easiest path is the Hermes memory setup wizard:
 
 ~~~bash
-hermes memory setup
+hermes plugins install hindsight
+hermes memory setup           # select "hindsight"
 ~~~
 
 Choose **Hindsight**, then choose **Cloud**.
@@ -124,4 +125,4 @@ Only when the workflow itself should share memory. Otherwise, keep banks separat
 
 - Read [move Hermes memory from local files to Hindsight Cloud](/guides/2026/04/20/guide-move-hermes-memory-from-local-files-to-hindsight-cloud)
 - Review [single bank vs multi-bank with Hindsight](/guides/2026/04/16/comparison-single-bank-vs-multi-bank-hindsight)
-- Start with [Hindsight Cloud](https://hindsight.vectorize.io)
+- Start with [Hindsight Cloud](https://hindsight.ai)

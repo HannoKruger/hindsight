@@ -140,15 +140,12 @@ class TestCoerceStoredBankOverrides:
         assert coerced["retain_strategies"]["chat"] == {"retain_structured_chunk_size": None}
 
     def test_coerced_mission_survives_prompt_assembly(self):
-        """The exact reported failure: a dict mission reaching prompt assembly."""
-        with pytest.raises(TypeError, match="expected string or bytes-like object"):
-            build_consolidation_input("facts", "observations", observations_mission=_BAD_MISSION)
-
+        """A dict mission is stored as JSON text, nested braces and all, and that text
+        reaches the consolidation prompt exactly as written (#3218, #7688)."""
         coerced = _coerce_stored_bank_overrides("bank1", {"observations_mission": _BAD_MISSION})
-        prompt = build_consolidation_input(
-            "facts", "observations", observations_mission=coerced["observations_mission"]
-        )
-        assert "only keep preferences" in prompt
+        mission = coerced["observations_mission"]
+        prompt = build_consolidation_input("facts", "observations", observations_mission=mission)
+        assert f"## MISSION\n\n{mission}\n\n" in prompt
 
 
 class TestFormatTaskError:
@@ -158,3 +155,49 @@ class TestFormatTaskError:
     def test_empty_message_still_identifies_the_exception(self):
         # The reported `Task execution failed: graph_maintenance, error: ` case.
         assert format_task_error(TimeoutError()) == "TimeoutError"
+
+
+class TestPagePageDefaultTrigger:
+    def test_valid_partial_trigger_passes(self):
+        from hindsight_api.config_resolver import _validate_page_default_trigger
+
+        _validate_page_default_trigger({"refresh_cron": "0 * * * *", "mode": "full"})
+
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            ({"refresh_crn": "0 * * * *"}, "unknown fields: refresh_crn"),
+            ({"refresh_cron": "not a cron"}, "refresh_cron"),
+            ({"mode": "sideways"}, "mode"),
+            ({"refresh_cron": "0 * * * *", "refresh_after_consolidation": True}, "mutually exclusive"),
+        ],
+    )
+    def test_invalid_trigger_raises(self, value, match):
+        from hindsight_api.config_resolver import _validate_page_default_trigger
+
+        with pytest.raises(ValueError, match=match):
+            _validate_page_default_trigger(value)
+
+
+class TestReflectDefaultOptions:
+    def test_valid_partial_options_pass(self):
+        from hindsight_api.config_resolver import _validate_reflect_default_options
+
+        _validate_reflect_default_options({"reflect_search_observations_max_tokens": 3000})
+
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            ({"observation_max_tokens": 3000}, "unknown fields: observation_max_tokens"),
+            ({"reflect_search_observations_max_tokens": 0}, "reflect_search_observations_max_tokens"),
+            (
+                {"reflect_search_observations_include_entities": "yes please"},
+                "reflect_search_observations_include_entities",
+            ),
+        ],
+    )
+    def test_invalid_options_raise(self, value, match):
+        from hindsight_api.config_resolver import _validate_reflect_default_options
+
+        with pytest.raises(ValueError, match=match):
+            _validate_reflect_default_options(value)

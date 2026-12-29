@@ -6,25 +6,74 @@ columns can't appear in GROUP BY).
 """
 
 import json
+import re
 import uuid as uuid_mod
 from datetime import UTC, datetime
+from typing import cast
 
 from .base import DatabaseConnection
 from .ops import (
+    ClaimedOperations,
     DataAccessOps,
     LinkExpansionRows,
     TagListingParts,
     UpdatedWindow,
-    document_serialization_sql,
-    graph_maintenance_bank_serialization_sql,
+    bank_serialization_sql,
+    key_serialization_sql,
+    memory_unit_columns,
 )
+from .oracle import ORACLE_IN_LIST_LIMIT, OracleConnection
 from .result import DictResultRow as ResultRow
+from .result import ResultRow as DatabaseResultRow
 
-ORACLE_IN_LIST_LIMIT = 1000
+# ORA-02291 on a memory_links -> memory_units FK: the link's endpoint was deleted.
+_VANISHED_UNIT_FK = re.compile(r"ORA-02291\b.*\.FK_ML_(?:FROM|TO)\)", re.IGNORECASE)
 
 
 class OracleOps(DataAccessOps):
     """Oracle-specific data access operations."""
+
+    async def fetch_reconcilable_batch_parents(self, conn: DatabaseConnection, table: str) -> list[DatabaseResultRow]:
+        # Same anti-join as PostgreSQL (see PostgreSQLOps for why it is an
+        # anti-join and why over-inclusive is the safe direction), with three
+        # Oracle-only details:
+        #   * operation_id is stored as RAW(16), so the CTE renders it back to
+        #     canonical dashed UUID text to compare against what the children
+        #     wrote into result_metadata. HEXTORAW on the child side would raise
+        #     on any value that is not 32 hex digits.
+        #   * `$.type()` keeps JSON_VALUE on an object root: a child whose
+        #     result_metadata is an array or scalar yields no match instead of an
+        #     error.
+        #   * COLLATE BINARY pins the comparison case-sensitive. A session with
+        #     NLS_COMP=LINGUISTIC and a case-insensitive NLS_SORT would otherwise
+        #     match an upper-cased UUID that the locked recheck's exact JSON
+        #     comparison rejects, which would strand the parent.
+        return await conn.fetch(
+            f"""
+            WITH pending_parents AS (
+                SELECT operation_id, bank_id, LOWER(RAWTOHEX(operation_id)) AS uuid_hex
+                FROM {table}
+                WHERE operation_type = 'batch_retain'
+                  AND status = 'pending'
+                  AND task_payload IS NULL
+            )
+            SELECT parent.operation_id, parent.bank_id
+            FROM pending_parents parent
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM {table} child
+                WHERE child.bank_id = parent.bank_id
+                  AND child.status NOT IN ('completed', 'failed')
+                  AND JSON_VALUE(child.result_metadata, '$.type()') = 'object'
+                  AND JSON_VALUE(child.result_metadata, '$.parent_operation_id') COLLATE BINARY =
+                      SUBSTR(parent.uuid_hex, 1, 8) || '-' ||
+                      SUBSTR(parent.uuid_hex, 9, 4) || '-' ||
+                      SUBSTR(parent.uuid_hex, 13, 4) || '-' ||
+                      SUBSTR(parent.uuid_hex, 17, 4) || '-' ||
+                      SUBSTR(parent.uuid_hex, 21, 12)
+            )
+            """
+        )
 
     async def bulk_upsert_chunks(
         self,
@@ -103,6 +152,7 @@ class OracleOps(DataAccessOps):
         tags_list: list[str],
         observation_scopes_list: list,
         text_signals_list: list,
+        attachment_ids_list: list,
         text_search_extension: str = "native",
     ) -> list[str]:
         table = self._get_mu_table()
@@ -130,18 +180,43 @@ class OracleOps(DataAccessOps):
                     tags_value,
                     observation_scopes_list[i],
                     text_signals_list[i],
+                    # Already a JSON string from the writes layer (the same
+                    # convention `tags_list` uses), and the column's IS JSON
+                    # check wants exactly that — pass it through rather than
+                    # encoding it twice.
+                    attachment_ids_list[i] or "[]",
                 )
             )
         await conn.executemany(
             f"""
             INSERT INTO {table} (id, bank_id, text, embedding, event_date, occurred_start,
                 occurred_end, mentioned_at, context, fact_type, metadata, chunk_id, document_id,
-                tags, observation_scopes, text_signals)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                tags, observation_scopes, text_signals, attachment_ids)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
             """,
             rows_data,
         )
         return unit_ids
+
+    async def delete_unit_links(
+        self,
+        conn: DatabaseConnection,
+        table: str,
+        bank_id: str,
+        unit_ids: list,
+        keep_link_types: list[str] | None = None,
+    ) -> None:
+        if not unit_ids:
+            return
+        # No ordered-lock form here (see prune_stale_cooccurrences): a plain delete.
+        keep = " AND NOT (link_type = ANY($3::text[]))" if keep_link_types else ""
+        await conn.execute(
+            f"DELETE FROM {table} WHERE bank_id = $2 "
+            f"AND (from_unit_id = ANY($1::uuid[]) OR to_unit_id = ANY($1::uuid[])){keep}",
+            unit_ids,
+            bank_id,
+            *([keep_link_types] if keep_link_types else []),
+        )
 
     async def bulk_insert_links(
         self,
@@ -150,29 +225,53 @@ class OracleOps(DataAccessOps):
         sorted_links: list[tuple],
         bank_id: str,
         nil_entity_uuid: str,
-        exists_clause: str,
         chunk_size: int = 5000,
     ) -> None:
-        # The backend rewrites ON CONFLICT DO NOTHING for duplicate suppression.
-        # WHERE EXISTS checks are intentionally skipped: executemany does not support
-        # correlated subqueries in this form, and callers guarantee unit validity.
-        from_ids = [lnk[0] for lnk in sorted_links]
-        to_ids = [lnk[1] for lnk in sorted_links]
-        types = [lnk[2] for lnk in sorted_links]
-        weights = [lnk[3] for lnk in sorted_links]
-        entity_ids = [lnk[4] for lnk in sorted_links]
-
-        await conn.executemany(
-            f"""
+        # A link can point at a unit read before this transaction (an ANN or
+        # temporal neighbor) that a concurrent writer — consolidation pruning, a
+        # document re-retain — has deleted since. Like PostgreSQL, such links are
+        # dropped instead of failing the whole batch with ORA-02291 (#6440). Oracle's
+        # FK is immediate, so the insert itself is the existence check: array DML with
+        # batcherrors=True sends one round-trip per chunk inside a savepoint, dropping
+        # only ORA-00001 duplicates and ORA-02291 on the unit FKs while rolling back
+        # and raising on any unexpected batch error. A link that does land holds back
+        # a concurrent DELETE of its endpoint until commit, so no window remains and
+        # no parent lock is needed. (A FOR UPDATE parent lock was tried first and
+        # dropped: Oracle's only row lock is exclusive, so concurrent retains linking
+        # to the same neighbors queued behind each other. One execute() per link came
+        # next and cost a round-trip each: 730 ms -> 108 ms for 300 links, #6587.)
+        if not sorted_links:
+            return
+        query = f"""
             INSERT INTO {table}
                 (from_unit_id, to_unit_id, link_type, weight, entity_id, bank_id)
             VALUES ($1, $2, $3, $4, $5, $6)
             ON CONFLICT (from_unit_id, to_unit_id, link_type,
                          COALESCE(entity_id, '{nil_entity_uuid}'::uuid))
             DO NOTHING
-            """,
-            [(from_ids[i], to_ids[i], types[i], weights[i], entity_ids[i], bank_id) for i in range(len(sorted_links))],
-        )
+            """
+        if isinstance(conn, OracleConnection):
+            step = max(1, chunk_size)
+            for start in range(0, len(sorted_links), step):
+                chunk = sorted_links[start : start + step]
+                rows = [
+                    (from_id, to_id, link_type, weight, entity_id, bank_id)
+                    for from_id, to_id, link_type, weight, entity_id in chunk
+                ]
+                await conn.executemany_filtered(
+                    query,
+                    rows,
+                    is_ignored_error=lambda err: bool(_VANISHED_UNIT_FK.search(str(getattr(err, "message", err)))),
+                )
+            return
+
+        # Any other DatabaseConnection has no batcherrors: one statement per link.
+        for from_id, to_id, link_type, weight, entity_id in sorted_links:
+            try:
+                await conn.execute(query, from_id, to_id, link_type, weight, entity_id, bank_id)
+            except Exception as e:
+                if not _VANISHED_UNIT_FK.search(str(e)):
+                    raise
 
     async def bulk_insert_entities(
         self,
@@ -235,7 +334,8 @@ class OracleOps(DataAccessOps):
                 orig_name,
             )
             if row:
-                results.append(row)
+                # `fetchrow` hands back the base row type; these tables are read as dicts.
+                results.append(cast(ResultRow, row))
         return results
 
     async def bulk_reassert_entities(
@@ -296,27 +396,20 @@ class OracleOps(DataAccessOps):
         if not unit_ids:
             return
         # Locking upsert (#3034), the Oracle analogue of the PG
-        # ``ON CONFLICT DO UPDATE``. The old IGNORE_ROW_ON_DUPKEY_INDEX insert
-        # skipped duplicates WITHOUT locking the existing row, so a mutation
-        # re-enqueueing an already-queued unit could not block a worker from
-        # concurrently claiming (deleting) that row and processing the unit's
-        # pre-mutation state — the re-enqueue signal was silently lost. MERGE
-        # WHEN MATCHED takes an exclusive row lock on the existing queue row
-        # (the SET is a deliberate no-op that preserves enqueued_at); WHEN NOT
-        # MATCHED inserts a fresh row. That serialises the mutation against the
-        # worker's claim for the same (bank_id, unit_id).
+        # ``ON CONFLICT DO UPDATE``: WHEN MATCHED keeps enqueued_at, clears any
+        # claim (so a worker relinking the unit right now leaves the row queued
+        # for one more pass) and takes the row's lock; WHEN NOT MATCHED inserts.
+        # Callers run it just before commit (#6417), so the lock is brief.
         #
-        # Sort to enforce a global (bank_id, unit_id) lock-acquisition order,
-        # matching claim_graph_maintenance_batch's delete order, so overlapping
-        # mutation/worker sets acquire the shared row locks ascending and cannot
-        # cycle.
+        # Sorted, so overlapping enqueues take the shared row locks ascending —
+        # the order the claim and the finishing delete use too — and cannot cycle.
         sorted_unit_ids = sorted(unit_ids)
         await conn.executemany(
             f"""
             MERGE INTO {table} q
             USING (SELECT $1 AS bank_id, $2 AS unit_id FROM dual) s
             ON (q.bank_id = s.bank_id AND q.unit_id = s.unit_id)
-            WHEN MATCHED THEN UPDATE SET q.enqueued_at = q.enqueued_at
+            WHEN MATCHED THEN UPDATE SET q.claimed_at = NULL
             WHEN NOT MATCHED THEN INSERT (bank_id, unit_id) VALUES (s.bank_id, s.unit_id)
             """,
             [(bank_id, uid) for uid in sorted_unit_ids],
@@ -328,56 +421,98 @@ class OracleOps(DataAccessOps):
         table: str,
         bank_id: str,
         limit: int,
+        claimed_at: datetime,
+        stale_before: datetime,
     ) -> list[str]:
-        # Two-step claim: select the batch, then delete by exact keys. Oracle's
-        # DELETE ... RETURNING doesn't accept a multi-row subquery, so we can't
-        # do it in one statement like the PG version.
+        # Pick the oldest claimable batch, then stamp it one row per statement in
+        # ascending unit_id order (an Oracle multi-row UPDATE locks in no set
+        # order). The stamp re-checks claimability, so a row another worker took
+        # in between is skipped; reading back by stamp returns what we got.
         rows = await conn.fetch(
             f"""
             SELECT unit_id FROM {table}
-            WHERE bank_id = $1
+            WHERE bank_id = $1 AND (claimed_at IS NULL OR claimed_at < $3)
             ORDER BY enqueued_at
             FETCH FIRST $2 ROWS ONLY
             """,
             bank_id,
             limit,
+            stale_before,
         )
-        # Ordered locking (#3034): the per-row DELETE takes the queue rows'
-        # exclusive locks in executemany array order. Sort the claimed keys by
-        # unit_id so those locks are acquired in the same (bank_id, unit_id)
-        # order the enqueue MERGE uses — overlapping mutation/worker sets then
-        # lock the shared rows ascending and cannot cycle. (The batch is still
-        # *chosen* oldest-first by enqueued_at above; only the lock/delete order
-        # is normalised.) The Pass 1 retry wrap in run_graph_maintenance_job is
-        # the ORA-00060 backstop for any residual interleaving.
-        claimed = sorted(str(row["unit_id"]) for row in rows)
-        if claimed:
-            await conn.executemany(
-                f"DELETE FROM {table} WHERE bank_id = $1 AND unit_id = $2",
-                [(bank_id, uid) for uid in claimed],
-            )
-        return claimed
+        if not rows:
+            return []
+        await conn.executemany(
+            f"""
+            UPDATE {table} SET claimed_at = $1
+            WHERE bank_id = $2 AND unit_id = $3 AND (claimed_at IS NULL OR claimed_at < $4)
+            """,
+            [(claimed_at, bank_id, uid, stale_before) for uid in sorted(str(r["unit_id"]) for r in rows)],
+        )
+        claimed = await conn.fetch(
+            f"SELECT unit_id FROM {table} WHERE bank_id = $1 AND claimed_at = $2",
+            bank_id,
+            claimed_at,
+        )
+        return sorted(str(r["unit_id"]) for r in claimed)
 
-    async def enqueue_entity_maintenance(
+    async def finish_graph_maintenance_batch(
         self,
         conn: DatabaseConnection,
         table: str,
+        bank_id: str,
+        unit_ids: list[str],
+        claimed_at: datetime,
+    ) -> None:
+        # One row per statement, ascending — the enqueue MERGE's lock order.
+        await conn.executemany(
+            f"DELETE FROM {table} WHERE bank_id = $1 AND unit_id = $2 AND claimed_at = $3",
+            [(bank_id, uid, claimed_at) for uid in sorted(unit_ids)],
+        )
+
+    async def release_entity_postings(
+        self,
+        conn: DatabaseConnection,
+        queue_table: str,
+        entities_table: str,
         ue_table: str,
+        units_table: str,
         bank_id: str,
         unit_ids: list,
     ) -> int:
         if not unit_ids:
             return 0
+        # One read for both halves: the ids are the queue candidates, the counts
+        # are what each entity is about to stop being mentioned by. Oracle can't
+        # express the whole thing as one statement the way the PG side does —
+        # MERGE has no RETURNING to hang the second write off — so it stays two
+        # executemany calls over this one result.
+        #
+        # The memories are locked first, so two transactions retiring one memory
+        # cannot both debit its postings (#6229, see the PG side for why the
+        # memory row is the lock that matters). One row per statement, in
+        # ascending id order: an Oracle SELECT ... FOR UPDATE locks every row it
+        # matches when the cursor opens, and ORDER BY does not govern that
+        # order, so a multi-row lock could take overlapping sets in different
+        # orders and cycle. Same per-row loop as bulk_reassert_entities.
+        # ponytail: one round trip per memory; a PL/SQL block if bulk deletes on
+        # Oracle get slow.
+        for unit_id in sorted(str(u) for u in unit_ids):
+            await conn.fetchrow(f"SELECT id FROM {units_table} WHERE id = $1 FOR UPDATE", unit_id)
         rows = await conn.fetch(
-            f"SELECT DISTINCT entity_id FROM {ue_table} WHERE unit_id = ANY($1::uuid[])",
+            f"""
+            SELECT entity_id, COUNT(*) AS n
+            FROM {ue_table}
+            WHERE unit_id = ANY($1::uuid[])
+            GROUP BY entity_id
+            """,
             unit_ids,
         )
-        # Sorted for the same reason as enqueue_graph_maintenance: the MERGE
-        # takes the (bank_id, entity_id) row locks in executemany array order,
-        # and claim_entity_maintenance_batch deletes in that same order, so
-        # overlapping mutation/worker sets cannot cycle.
-        candidates = sorted(str(row["entity_id"]) for row in rows)
-        if not candidates:
+        # Sorted for the same reason as enqueue_graph_maintenance: executemany
+        # takes the row locks in array order, and claim_entity_maintenance_batch
+        # deletes in that same order, so overlapping mutation/worker sets cannot
+        # cycle.
+        deltas = sorted((str(row["entity_id"]), int(row["n"])) for row in rows)
+        if not deltas:
             return 0
         # MERGE is the Oracle analogue of ON CONFLICT DO UPDATE: WHEN MATCHED
         # locks the existing queue row (the SET is a no-op preserving
@@ -385,15 +520,63 @@ class OracleOps(DataAccessOps):
         # instead of being silently dropped (#3034).
         await conn.executemany(
             f"""
-            MERGE INTO {table} q
+            MERGE INTO {queue_table} q
             USING (SELECT $1 AS bank_id, $2 AS entity_id FROM dual) s
             ON (q.bank_id = s.bank_id AND q.entity_id = s.entity_id)
             WHEN MATCHED THEN UPDATE SET q.enqueued_at = q.enqueued_at
             WHEN NOT MATCHED THEN INSERT (bank_id, entity_id) VALUES (s.bank_id, s.entity_id)
             """,
-            [(bank_id, eid) for eid in candidates],
+            [(bank_id, eid) for eid, _ in deltas],
         )
-        return len(candidates)
+        # Queue rows first, then entity rows — the order the drain takes them,
+        # which is what keeps a delete from cycling against a worker.
+        await conn.executemany(
+            f"""
+            UPDATE {entities_table}
+            SET mention_count = GREATEST(mention_count - $3, 0)
+            WHERE id = $1 AND bank_id = $2
+            """,
+            [(eid, bank_id, n) for eid, n in deltas],
+        )
+        return len(deltas)
+
+    async def restore_entity_postings(
+        self,
+        conn: DatabaseConnection,
+        ue_table: str,
+        entities_table: str,
+        bank_id: str,
+        unit_id: str,
+        entity_ids: list,
+    ) -> int:
+        if not entity_ids:
+            return 0
+        # Only entities that still exist can be posted to — some may have been
+        # swept as orphans while the memory sat archived — and only what is
+        # actually posted may be credited, so the surviving set is read first
+        # and drives both writes.
+        rows = await conn.fetch(
+            f"SELECT id FROM {entities_table} WHERE bank_id = $1 AND id = ANY($2::uuid[])",
+            bank_id,
+            entity_ids,
+        )
+        survivors = sorted(str(row["id"]) for row in rows)
+        if not survivors:
+            return 0
+        # Credits every survivor rather than only the rows the insert added, as
+        # the PG side does with RETURNING (MERGE/executemany has none). The two
+        # agree because a reverting unit has no postings left to conflict with —
+        # the cascade took them at invalidation — so DO NOTHING never fires. A
+        # caller that re-posted a unit whose postings survive would over-credit.
+        await conn.executemany(
+            f"INSERT INTO {ue_table} (unit_id, entity_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            [(unit_id, eid) for eid in survivors],
+        )
+        await conn.executemany(
+            f"UPDATE {entities_table} SET mention_count = mention_count + 1 WHERE id = $1 AND bank_id = $2",
+            [(eid, bank_id) for eid in survivors],
+        )
+        return len(survivors)
 
     async def claim_entity_maintenance_batch(
         self,
@@ -488,19 +671,15 @@ class OracleOps(DataAccessOps):
         mu_table: str,
         unit_ids: list[str],
     ) -> list[ResultRow]:
-        # No ANY() array binding; query each unit individually
+        # One query per 1000 ids, not one per id: the rewriter expands ANY($1) into an
+        # IN list, which Oracle caps at 1000 items (ORA-01795).
         rows: list[ResultRow] = []
-        for uid in unit_ids:
-            row = await conn.fetchrow(
-                f"""
-                SELECT id, event_date, fact_type
-                FROM {mu_table}
-                WHERE id = $1
-                """,
-                uid,
+        for start in range(0, len(unit_ids), ORACLE_IN_LIST_LIMIT):
+            batch = await conn.fetch(
+                f"SELECT id, event_date, fact_type FROM {mu_table} WHERE id = ANY($1)",
+                unit_ids[start : start + ORACLE_IN_LIST_LIMIT],
             )
-            if row:
-                rows.append(row)
+            rows.extend(cast(list[ResultRow], batch))
         return rows
 
     async def fetch_temporal_neighbors(
@@ -561,7 +740,7 @@ class OracleOps(DataAccessOps):
                 half_limit,
                 uid,
             )
-            rows.extend(unit_rows)
+            rows.extend(cast("list[ResultRow]", unit_rows))
         return rows
 
     def build_entity_expansion_cte(
@@ -603,9 +782,7 @@ class OracleOps(DataAccessOps):
                 GROUP BY t.unit_id
             ),
             entity_expanded AS (
-                SELECT mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                       mu.occurred_end, mu.mentioned_at,
-                       mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
+                SELECT {memory_unit_columns("mu", indent=23)},
                        es.score, 'entity' AS source
                 FROM entity_scores es
                 JOIN {mu_table} mu ON mu.id = es.unit_id
@@ -646,9 +823,7 @@ class OracleOps(DataAccessOps):
                 GROUP BY id
             ),
             semantic_expanded AS (
-                SELECT mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                       mu.occurred_end, mu.mentioned_at,
-                       mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
+                SELECT {memory_unit_columns("mu", indent=23)},
                        ss.score, 'semantic' AS source
                 FROM sem_scores ss
                 JOIN {mu_table} mu ON mu.id = ss.id
@@ -657,9 +832,7 @@ class OracleOps(DataAccessOps):
             ),
             causal_ranked AS (
                 SELECT
-                    mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                    mu.occurred_end, mu.mentioned_at,
-                    mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
+                    {memory_unit_columns("mu", indent=20)},
                     ml.weight AS score,
                     'causal' AS source,
                     ROW_NUMBER() OVER (PARTITION BY mu.id ORDER BY ml.weight DESC) AS rn_
@@ -671,8 +844,8 @@ class OracleOps(DataAccessOps):
                   {window.clause("mu")}
             ),
             causal_expanded AS (
-                SELECT id, text, context, event_date, occurred_start, occurred_end, mentioned_at,
-                       fact_type, document_id, chunk_id, tags, proof_count, score, source
+                SELECT {memory_unit_columns(indent=23)},
+                       score, source
                 FROM causal_ranked WHERE rn_ = 1
                 ORDER BY score DESC
                 FETCH FIRST $3 ROWS ONLY
@@ -697,24 +870,24 @@ class OracleOps(DataAccessOps):
         # Previously used JSON_TABLE to explode source_memory_ids CLOB. The junction
         # table approach uses standard SQL joins, identical to the PG backend.
         #
-        # Two PostgreSQL fixes are deliberately NOT mirrored here, because neither
-        # was measured against Oracle and both are tuned to PostgreSQL's planner:
-        #   - #3085 made PG score set-wise; the scoring below is still the
-        #     correlated per-observation COUNT(*). On Oracle that counts rows of
-        #     the indexed observation_sources junction table rather than scanning
-        #     an unpruned array, so it is a much weaker version of that problem.
-        #   - #3510 replaced PG's `DISTINCT` over a `LATERAL ... LIMIT` with a
-        #     row_number() window, because PostgreSQL cannot estimate the row count
-        #     of that shape and mis-planned the scoring join into a nested loop.
-        #     `connected_sources` below has the same shape, so the same collapse is
-        #     structurally possible, but Oracle's cardinality estimation differs and
-        #     no Oracle instance was available to measure it.
-        # If observation recall is reported slow on Oracle, start by capturing the
-        # plan for connected_sources and checking its estimated vs actual rows.
+        # Entity/source traversal and semantic/causal expansion run as ONE query
+        # (#3857): the observation entity arm is fused into the semantic/causal CTE
+        # query behind an 'entity' source discriminator, like the non-observation
+        # combined expansion, so a normal call performs one fetch instead of two.
+        # Every predicate, score expression, ordering, limit, and the window bind
+        # positions are preserved, and the caller splits the unioned rows by `source`.
+        #
+        # Like PostgreSQL (#3085, #3510), entity expansion ranks per-entity unit
+        # fan-out with ROW_NUMBER() rather than CROSS JOIN LATERAL and aggregates
+        # shared-source scores set-wise over observation_sources (hitting
+        # IDX_OBS_SOURCES_SOURCE_ID) before joining memory_units by PK. The old
+        # LATERAL + correlated EXISTS/COUNT(*) plan triggered nested loops across
+        # observations and timed out at >10s (>3.7M logical reads on ADB 26ai);
+        # this plan completes in ~0.25s (~6.5k logical reads) with identical output.
         from ..schema import fq_table
 
         obs_sources_table = fq_table("observation_sources")
-        entity_rows = await conn.fetch(
+        all_rows = await conn.fetch(
             f"""
             WITH seed_sources AS (
                 SELECT DISTINCT os.source_id
@@ -726,52 +899,43 @@ class OracleOps(DataAccessOps):
                 FROM seed_sources ss
                 JOIN {ue_table} ue_seed ON ue_seed.unit_id = ss.source_id
             ),
-            connected_sources AS (
-                SELECT DISTINCT t.unit_id AS source_id
+            entity_units_ranked AS (
+                SELECT ue_target.unit_id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY ue_target.entity_id
+                           ORDER BY ue_target.unit_id DESC
+                       ) AS rn
                 FROM source_entities se
-                CROSS JOIN LATERAL (
-                    SELECT ue_target.unit_id
-                    FROM {ue_table} ue_target
-                    WHERE ue_target.entity_id = se.entity_id
-                    ORDER BY ue_target.unit_id DESC
-                    FETCH FIRST {per_entity_limit} ROWS ONLY
-                ) t
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM seed_sources ss WHERE ss.source_id = t.unit_id
-                )
-            )
-            SELECT
-                mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                mu.occurred_end, mu.mentioned_at,
-                mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
-                (SELECT COUNT(*)
-                 FROM {obs_sources_table} os2
-                 WHERE os2.observation_id = mu.id
-                   AND os2.source_id IN (SELECT source_id FROM connected_sources)
-                ) AS score
-            FROM {mu_table} mu
-            WHERE mu.fact_type = 'observation'
-              AND mu.id != ALL($1::uuid[])
-              AND EXISTS (
-                  SELECT 1 FROM {obs_sources_table} os3
-                  WHERE os3.observation_id = mu.id
-                    AND os3.source_id IN (SELECT source_id FROM connected_sources)
-              )
-              {window.clause("mu")}
-            ORDER BY score DESC
-            FETCH FIRST $2 ROWS ONLY
-            """,
-            seed_ids,
-            budget,
-            *window.params,
-        )
-        logger.debug(f"[LinkExpansion] observation graph (Oracle): found {len(entity_rows)} connected observations")
-
-        # Semantic + causal for observations (Oracle path)
-        # Avoids GROUP BY CLOB and DISTINCT ON — mirrors _expand_world_facts Oracle strategy.
-        sem_causal_rows = await conn.fetch(
-            f"""
-            WITH sem_scores AS (
+                JOIN {ue_table} ue_target ON ue_target.entity_id = se.entity_id
+            ),
+            connected_sources AS (
+                SELECT DISTINCT eur.unit_id AS source_id
+                FROM entity_units_ranked eur
+                WHERE eur.rn <= {per_entity_limit}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM seed_sources ss WHERE ss.source_id = eur.unit_id
+                  )
+            ),
+            obs_scores AS (
+                SELECT os.observation_id, COUNT(DISTINCT cs.source_id) AS score
+                FROM connected_sources cs
+                JOIN {obs_sources_table} os ON os.source_id = cs.source_id
+                WHERE os.observation_id != ALL($1::uuid[])
+                GROUP BY os.observation_id
+            ),
+            observation_entity_expanded AS (
+                SELECT
+                    {memory_unit_columns("mu", indent=20)},
+                    s.score,
+                    'entity' AS source
+                FROM obs_scores s
+                JOIN {mu_table} mu ON mu.id = s.observation_id
+                WHERE mu.fact_type = 'observation'
+                  {window.clause("mu")}
+                ORDER BY s.score DESC
+                FETCH FIRST $2 ROWS ONLY
+            ),
+            sem_scores AS (
                 SELECT id, MAX(weight) AS score
                 FROM (
                     SELECT mu.id, ml.weight
@@ -791,9 +955,7 @@ class OracleOps(DataAccessOps):
                 GROUP BY id
             ),
             semantic_expanded AS (
-                SELECT mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                       mu.occurred_end, mu.mentioned_at,
-                       mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.proof_count,
+                SELECT {memory_unit_columns("mu", indent=23)},
                        ss.score, 'semantic' AS source
                 FROM sem_scores ss
                 JOIN {mu_table} mu ON mu.id = ss.id
@@ -802,9 +964,8 @@ class OracleOps(DataAccessOps):
             ),
             causal_ranked AS (
                 SELECT
-                    mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start,
-                    mu.occurred_end, mu.mentioned_at, mu.fact_type, mu.document_id,
-                    mu.chunk_id, mu.tags, mu.proof_count, ml.weight AS score,
+                    {memory_unit_columns("mu", indent=20)},
+                    ml.weight AS score,
                     'causal' AS source,
                     ROW_NUMBER() OVER (PARTITION BY mu.id ORDER BY ml.weight DESC) AS rn_
                 FROM {ml_table} ml
@@ -815,12 +976,14 @@ class OracleOps(DataAccessOps):
                   {window.clause("mu")}
             ),
             causal_expanded AS (
-                SELECT id, text, context, event_date, occurred_start, occurred_end, mentioned_at,
-                       fact_type, document_id, chunk_id, tags, proof_count, score, source
+                SELECT {memory_unit_columns(indent=23)},
+                       score, source
                 FROM causal_ranked WHERE rn_ = 1
                 ORDER BY score DESC
                 FETCH FIRST $2 ROWS ONLY
             )
+            SELECT * FROM observation_entity_expanded
+            UNION ALL
             SELECT * FROM semantic_expanded
             UNION ALL
             SELECT * FROM causal_expanded
@@ -829,10 +992,11 @@ class OracleOps(DataAccessOps):
             budget,
             *window.params,
         )
-
-        semantic_rows = [r for r in sem_causal_rows if r["source"] == "semantic"]
-        causal_rows = [r for r in sem_causal_rows if r["source"] == "causal"]
-        return LinkExpansionRows(entity=list(entity_rows), semantic=semantic_rows, causal=causal_rows)
+        entity_rows = [r for r in all_rows if r["source"] == "entity"]
+        logger.debug(f"[LinkExpansion] observation graph (Oracle): found {len(entity_rows)} connected observations")
+        semantic_rows = [r for r in all_rows if r["source"] == "semantic"]
+        causal_rows = [r for r in all_rows if r["source"] == "causal"]
+        return LinkExpansionRows(entity=entity_rows, semantic=semantic_rows, causal=causal_rows)
 
     def build_tag_listing_parts(self, mu_table: str) -> TagListingParts:
         return TagListingParts(
@@ -910,17 +1074,24 @@ class OracleOps(DataAccessOps):
             http_config_json,
         )
 
-    async def list_webhooks_for_bank(self, conn, table, bank_id):
+    async def list_webhooks_for_bank(self, conn, table, bank_id, limit, offset):
         return await conn.fetch(
             f"""
             SELECT id, bank_id, url, secret, event_types, enabled,
                    http_config::text, created_at::text, updated_at::text
             FROM {table}
             WHERE bank_id = $1
-            ORDER BY created_at
+            ORDER BY created_at, id
+            LIMIT $2 OFFSET $3
             """,
             bank_id,
+            limit,
+            offset,
         )
+
+    async def count_webhooks_for_bank(self, conn, table, bank_id):
+        row = await conn.fetchrow(f"SELECT COUNT(*) AS total FROM {table} WHERE bank_id = $1", bank_id)
+        return int(row["total"]) if row else 0
 
     async def get_webhooks_for_dispatch(self, conn, webhook_table, bank_id):
         return await conn.fetch(
@@ -1159,7 +1330,6 @@ class OracleOps(DataAccessOps):
         self,
         conn,
         table: str,
-        busy_bank_ids: list[str],
         claimed_ids: list,
         limit: int,
         priority_map: dict[str, int] | None,
@@ -1173,7 +1343,7 @@ class OracleOps(DataAccessOps):
             return []
 
         if not priority_map:
-            return await self._claim_consolidation_plain(conn, table, busy_bank_ids, claimed_ids, limit)
+            return await self._claim_consolidation_plain(conn, table, claimed_ids, limit)
 
         # --- Tiered claiming (same algorithm as PG) ---
         specific_by_priority: dict[int, list[str]] = {}
@@ -1201,7 +1371,6 @@ class OracleOps(DataAccessOps):
                 rows = await self._claim_consolidation_like(
                     conn,
                     table,
-                    busy_bank_ids,
                     claimed_ids,
                     remaining,
                     specific_by_priority[pri],
@@ -1215,7 +1384,6 @@ class OracleOps(DataAccessOps):
                 rows = await self._claim_consolidation_not_like(
                     conn,
                     table,
-                    busy_bank_ids,
                     claimed_ids,
                     remaining,
                     all_specific_sql,
@@ -1231,104 +1399,64 @@ class OracleOps(DataAccessOps):
         self,
         conn,
         table,
-        busy_bank_ids,
         claimed_ids,
         limit,
     ) -> list:
         """Claim consolidation tasks with default created_at ordering."""
-        exclude_ids = claimed_ids if claimed_ids else None
-        if busy_bank_ids:
-            if exclude_ids:
-                return await conn.fetch(
-                    f"""
-                    SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-                    FROM {table}
-                    WHERE status = 'pending'
-                      AND task_payload IS NOT NULL
-                      AND operation_type = 'consolidation'
-                      AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-                      AND bank_id != ALL($1::text[])
-                      AND operation_id != ALL($2::uuid[])
-                    ORDER BY created_at
-                    LIMIT $3
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    busy_bank_ids,
-                    exclude_ids,
-                    limit,
-                )
-            else:
-                return await conn.fetch(
-                    f"""
-                    SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-                    FROM {table}
-                    WHERE status = 'pending'
-                      AND task_payload IS NOT NULL
-                      AND operation_type = 'consolidation'
-                      AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-                      AND bank_id != ALL($1::text[])
-                    ORDER BY created_at
-                    LIMIT $2
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    busy_bank_ids,
-                    limit,
-                )
-        else:
-            if exclude_ids:
-                return await conn.fetch(
-                    f"""
-                    SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-                    FROM {table}
-                    WHERE status = 'pending'
-                      AND task_payload IS NOT NULL
-                      AND operation_type = 'consolidation'
-                      AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-                      AND operation_id != ALL($1::uuid[])
-                    ORDER BY created_at
-                    LIMIT $2
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    exclude_ids,
-                    limit,
-                )
-            else:
-                return await conn.fetch(
-                    f"""
-                    SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-                    FROM {table}
-                    WHERE status = 'pending'
-                      AND task_payload IS NOT NULL
-                      AND operation_type = 'consolidation'
-                      AND (next_retry_at IS NULL OR next_retry_at <= NOW())
-                    ORDER BY created_at
-                    LIMIT $1
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    limit,
-                )
+        if claimed_ids:
+            return await conn.fetch(
+                f"""
+                SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+                FROM {table} o
+                WHERE o.status = 'pending'
+                  AND o.task_payload IS NOT NULL
+                  AND o.operation_type = 'consolidation'
+                  AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+                  AND o.operation_id != ALL($1::uuid[])
+                  AND {bank_serialization_sql(table, "o", "consolidation")}
+                ORDER BY o.created_at
+                LIMIT $2
+                FOR UPDATE SKIP LOCKED
+                """,
+                claimed_ids,
+                limit,
+            )
+        return await conn.fetch(
+            f"""
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+            FROM {table} o
+            WHERE o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type = 'consolidation'
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o", "consolidation")}
+            ORDER BY o.created_at
+            LIMIT $1
+            FOR UPDATE SKIP LOCKED
+            """,
+            limit,
+        )
 
     async def _claim_consolidation_like(
         self,
         conn,
         table,
-        busy_bank_ids,
         claimed_ids,
         limit,
         sql_patterns,
     ) -> list:
         """Claim consolidation tasks from banks matching LIKE patterns."""
+        # bank_id is deliberately unqualified in the LIKE ANY / NOT LIKE ALL
+        # conditions here and in _claim_consolidation_not_like: db/oracle.py
+        # rewrites those forms by regex on a bare column name, so an "o."
+        # prefix would survive the rewrite as "o.(bank_id LIKE :p0 OR ...)".
+        # One table is in scope, so unqualified resolves to o.bank_id anyway.
         params: list = [sql_patterns]
         conditions = ["bank_id LIKE ANY($1::text[])"]
         idx = 2
 
-        if busy_bank_ids:
-            conditions.append(f"bank_id != ALL(${idx}::text[])")
-            params.append(busy_bank_ids)
-            idx += 1
-
         if claimed_ids:
-            conditions.append(f"operation_id != ALL(${idx}::uuid[])")
+            conditions.append(f"o.operation_id != ALL(${idx}::uuid[])")
             params.append(claimed_ids)
             idx += 1
 
@@ -1336,14 +1464,15 @@ class OracleOps(DataAccessOps):
         extra = " AND ".join(conditions)
         return await conn.fetch(
             f"""
-            SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-            FROM {table}
-            WHERE status = 'pending'
-              AND task_payload IS NOT NULL
-              AND operation_type = 'consolidation'
-              AND (next_retry_at IS NULL OR next_retry_at <= NOW())
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+            FROM {table} o
+            WHERE o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type = 'consolidation'
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o", "consolidation")}
               AND {extra}
-            ORDER BY created_at
+            ORDER BY o.created_at
             LIMIT ${idx}
             FOR UPDATE SKIP LOCKED
             """,
@@ -1354,7 +1483,6 @@ class OracleOps(DataAccessOps):
         self,
         conn,
         table,
-        busy_bank_ids,
         claimed_ids,
         limit,
         exclude_patterns,
@@ -1369,13 +1497,8 @@ class OracleOps(DataAccessOps):
             params.append(exclude_patterns)
             idx += 1
 
-        if busy_bank_ids:
-            conditions.append(f"bank_id != ALL(${idx}::text[])")
-            params.append(busy_bank_ids)
-            idx += 1
-
         if claimed_ids:
-            conditions.append(f"operation_id != ALL(${idx}::uuid[])")
+            conditions.append(f"o.operation_id != ALL(${idx}::uuid[])")
             params.append(claimed_ids)
             idx += 1
 
@@ -1383,17 +1506,93 @@ class OracleOps(DataAccessOps):
         extra_clause = (" AND " + " AND ".join(conditions)) if conditions else ""
         return await conn.fetch(
             f"""
-            SELECT operation_id, operation_type, task_payload, retry_count, serialization_key, bank_id
-            FROM {table}
-            WHERE status = 'pending'
-              AND task_payload IS NOT NULL
-              AND operation_type = 'consolidation'
-              AND (next_retry_at IS NULL OR next_retry_at <= NOW()){extra_clause}
-            ORDER BY created_at
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+            FROM {table} o
+            WHERE o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type = 'consolidation'
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o", "consolidation")}{extra_clause}
+            ORDER BY o.created_at
             LIMIT ${idx}
             FOR UPDATE SKIP LOCKED
             """,
             *params,
+        )
+
+    async def _claim_reserved_tasks(self, conn, table, limit, op_type) -> list:
+        """Claim rows of one operation type against that type's reserved pool."""
+        return await conn.fetch(
+            f"""
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+            FROM {table} o
+            WHERE o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type = $1
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o")}
+              AND {key_serialization_sql(table, "o")}
+            ORDER BY o.created_at
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+            """,
+            op_type,
+            limit,
+        )
+
+    async def _claim_shared_tasks(self, conn, table, claimed_ids, limit) -> list:
+        """Claim the shared pool oldest-first.
+
+        No bank rotation, unlike PostgreSQL (#3861). Two things rule the
+        rotation query out here rather than it being an oversight:
+
+        * Oracle rejects ``FETCH FIRST`` with ``FOR UPDATE`` (ORA-02014), so
+          ``db/oracle.py`` rewrites a limited claim into ``WHERE ROWNUM <= n``.
+          Oracle applies ``ROWNUM`` *before* ``ORDER BY``, so an ordered claim
+          returns an arbitrary n rows — a rotation ordered by ``bank_id`` would
+          land on whichever bank happens to be scanned first, which under bulk
+          ingest is overwhelmingly the bank the rotation exists to rotate away
+          from.
+        * That rewrite injects into the first ``WHERE`` it finds, which in a
+          CTE-based claim is the rotation branch, not the outer query.
+
+        Fixing that means reworking the ROWNUM rewrite, which the existing
+        ``created_at`` claim depends on just as much.
+        """
+        if claimed_ids:
+            return await conn.fetch(
+                f"""
+                SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+                FROM {table} o
+                WHERE o.status = 'pending'
+                  AND o.task_payload IS NOT NULL
+                  AND o.operation_type != 'consolidation'
+                  AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+                  AND o.operation_id != ALL($1::uuid[])
+                  AND {bank_serialization_sql(table, "o")}
+                  AND {key_serialization_sql(table, "o")}
+                ORDER BY o.created_at
+                LIMIT $2
+                FOR UPDATE SKIP LOCKED
+                """,
+                claimed_ids,
+                limit,
+            )
+        return await conn.fetch(
+            f"""
+            SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id, o.created_at
+            FROM {table} o
+            WHERE o.status = 'pending'
+              AND o.task_payload IS NOT NULL
+              AND o.operation_type != 'consolidation'
+              AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
+              AND {bank_serialization_sql(table, "o")}
+              AND {key_serialization_sql(table, "o")}
+            ORDER BY o.created_at
+            LIMIT $1
+            FOR UPDATE SKIP LOCKED
+            """,
+            limit,
         )
 
     async def claim_tasks(
@@ -1404,14 +1603,21 @@ class OracleOps(DataAccessOps):
         reserved_limits,
         shared_limit,
         *,
+        bank_cursor="",
         consolidation_bank_priority=None,
         document_settle_seconds=0,
     ):
-        """Oracle two-step claiming to avoid ORA-02014 with NOT EXISTS + FOR UPDATE."""
         if document_settle_seconds > 0:
             raise NotImplementedError("HINDSIGHT_API_RETAIN_DOCUMENT_SETTLE_SECONDS is supported on PostgreSQL only")
         all_rows = []
         claimed_ids = []
+
+        def _collect(rows) -> int:
+            """Record a claim query's rows, and report how many it returned."""
+            for row in rows:
+                claimed_ids.append(row["operation_id"])
+                all_rows.append(row)
+            return len(rows)
 
         # --- Phase 1: claim from reserved pools ---
         for op_type, limit in reserved_limits.items():
@@ -1419,124 +1625,46 @@ class OracleOps(DataAccessOps):
                 continue
 
             if op_type == "consolidation":
-                busy_banks = await conn.fetch(
-                    f"""
-                    SELECT DISTINCT bank_id FROM {table}
-                    WHERE operation_type = 'consolidation' AND status = 'processing'
-                    """,
-                )
-                busy_bank_ids = [r["bank_id"] for r in busy_banks]
-
-                rows = await self._claim_consolidation_tasks(
-                    conn,
-                    table,
-                    busy_bank_ids,
-                    claimed_ids,
-                    limit,
-                    consolidation_bank_priority,
+                _collect(
+                    await self._claim_consolidation_tasks(
+                        conn,
+                        table,
+                        claimed_ids,
+                        limit,
+                        consolidation_bank_priority,
+                    )
                 )
             else:
-                rows = await conn.fetch(
-                    f"""
-                    SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id
-                    FROM {table} o
-                    WHERE o.status = 'pending'
-                      AND o.task_payload IS NOT NULL
-                      AND o.operation_type = $1
-                      AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
-                      AND {graph_maintenance_bank_serialization_sql(table, "o")}
-                      AND {document_serialization_sql(table, "o")}
-                    ORDER BY o.created_at
-                    LIMIT $2
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    op_type,
-                    limit,
-                )
-
-            for row in rows:
-                claimed_ids.append(row["operation_id"])
-                all_rows.append(row)
+                _collect(await self._claim_reserved_tasks(conn, table, limit, op_type))
 
         # --- Phase 2: claim from shared pool ---
         remaining_shared = shared_limit
         if remaining_shared > 0:
             # 2a. Non-consolidation tasks. graph_maintenance stays in this
-            # created_at-ordered query — see graph_maintenance_bank_serialization_sql
+            # created_at-ordered query — see bank_serialization_sql
             # for why it is a predicate rather than a phase of its own.
-            if claimed_ids:
-                rows = await conn.fetch(
-                    f"""
-                    SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id
-                    FROM {table} o
-                    WHERE o.status = 'pending'
-                      AND o.task_payload IS NOT NULL
-                      AND o.operation_type != 'consolidation'
-                      AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
-                      AND o.operation_id != ALL($1::uuid[])
-                      AND {graph_maintenance_bank_serialization_sql(table, "o")}
-                      AND {document_serialization_sql(table, "o")}
-                    ORDER BY o.created_at
-                    LIMIT $2
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    claimed_ids,
-                    remaining_shared,
-                )
-            else:
-                rows = await conn.fetch(
-                    f"""
-                    SELECT o.operation_id, o.operation_type, o.task_payload, o.retry_count, o.serialization_key, o.bank_id
-                    FROM {table} o
-                    WHERE o.status = 'pending'
-                      AND o.task_payload IS NOT NULL
-                      AND o.operation_type != 'consolidation'
-                      AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
-                      AND {graph_maintenance_bank_serialization_sql(table, "o")}
-                      AND {document_serialization_sql(table, "o")}
-                    ORDER BY o.created_at
-                    LIMIT $1
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    remaining_shared,
-                )
-
-            for row in rows:
-                claimed_ids.append(row["operation_id"])
-                all_rows.append(row)
-            remaining_shared -= len(rows)
+            remaining_shared -= _collect(await self._claim_shared_tasks(conn, table, claimed_ids, remaining_shared))
 
             # 2b. Consolidation tasks (with bank-serialization + optional priority)
             if remaining_shared > 0:
-                busy_banks_2 = await conn.fetch(
-                    f"""
-                    SELECT DISTINCT bank_id FROM {table}
-                    WHERE operation_type = 'consolidation' AND status = 'processing'
-                    """,
+                _collect(
+                    await self._claim_consolidation_tasks(
+                        conn,
+                        table,
+                        claimed_ids,
+                        remaining_shared,
+                        consolidation_bank_priority,
+                    )
                 )
-                busy_bank_ids_2 = [r["bank_id"] for r in busy_banks_2]
-
-                rows = await self._claim_consolidation_tasks(
-                    conn,
-                    table,
-                    busy_bank_ids_2,
-                    claimed_ids,
-                    remaining_shared,
-                    consolidation_bank_priority,
-                )
-
-                for row in rows:
-                    claimed_ids.append(row["operation_id"])
-                    all_rows.append(row)
 
         if not all_rows:
-            return []
+            return ClaimedOperations(rows=[], next_bank_cursor=bank_cursor)
 
         # Mark all claimed rows as processing
         operation_ids = [row["operation_id"] for row in all_rows]
         await self.mark_operations_processing(conn, table, worker_id, operation_ids)
 
-        return all_rows
+        return ClaimedOperations(rows=all_rows, next_bank_cursor=bank_cursor)
 
     async def mark_operations_processing(
         self,
@@ -1572,14 +1700,14 @@ class OracleOps(DataAccessOps):
         # row-limited form Oracle accepts (a bare one raises ORA-02014).
         return await conn.fetch(
             f"""
-            SELECT operation_id, task_payload, retry_count
+            SELECT operation_id, task_payload, retry_count,
+                   CASE WHEN next_retry_at IS NULL OR next_retry_at <= NOW() THEN 1 ELSE 0 END AS ready
             FROM {table}
             WHERE status = 'pending'
               AND task_payload IS NOT NULL
               AND operation_type = 'retain'
               AND bank_id = $1
               AND serialization_key = $2
-              AND (next_retry_at IS NULL OR next_retry_at <= NOW())
             ORDER BY created_at, operation_id
             LIMIT $3
             FOR UPDATE SKIP LOCKED

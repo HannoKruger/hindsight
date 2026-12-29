@@ -25,13 +25,21 @@ from hindsight_api.engine.consolidation.consolidator import (
     _aggregate_source_fields,
     _DedupDecision,
     _DedupOutcome,
-    _execute_create_action,
-    _execute_update_action,
     _TemporalBounds,
     run_consolidation_job,
 )
+from hindsight_api.engine.memories import MemoriesExtension
 from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.response_models import MemoryFact
+from tests.consolidation_actions import (
+    dedup_reconcile_update,
+)
+from tests.consolidation_actions import (
+    execute_create_action as _execute_create_action,
+)
+from tests.consolidation_actions import (
+    execute_update_action as _execute_update_action,
+)
 
 EARLY = datetime(2020, 3, 1, tzinfo=timezone.utc)
 LATE = datetime(2021, 7, 4, 12, 30, tzinfo=timezone.utc)
@@ -146,7 +154,7 @@ async def test_dedup_create_fold_widens_bounds_of_the_twin(memory: MemoryEngine,
     ``occurred_start``/``occurred_end`` as NULL — the exact shape reported in the issue.
     """
     bank_id = f"test-temporal-fold-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     undated_fact = await _retain_fact(
         memory, request_context, observations_enabled, bank_id, "Alice moved to Berlin for work.", "Alice"
@@ -184,12 +192,102 @@ async def test_dedup_create_fold_widens_bounds_of_the_twin(memory: MemoryEngine,
     await memory.delete_bank(bank_id, request_context=request_context)
 
 
+async def _observation_texts(memory: MemoryEngine, request_context, bank_id: str) -> dict[str, str]:
+    """Observation id -> text, through the engine's read API (what the stats tests assert on)."""
+    listed = await memory.list_memory_units(bank_id, fact_type="observation", request_context=request_context)
+    return {str(item["id"]): item["text"] for item in listed["items"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
+async def test_dedup_create_fold_is_reported_as_a_merge(memory: MemoryEngine, request_context, observations_enabled):
+    """#7061: a CREATE folded into its twin wrote no observation, yet the job counted it as created
+    and ``observations_merged`` stayed 0 on every run, so a bank that merged looked like one that
+    only ever duplicated."""
+    bank_id = f"test-merge-stats-{uuid.uuid4().hex[:8]}"
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+
+    first = await _retain_fact(
+        memory, request_context, observations_enabled, bank_id, "Marta Ruiz leads engineering at Lumen.", "Marta"
+    )
+    await _seed_undated_observation(memory, bank_id, first, "Marta Ruiz leads engineering at Lumen.")
+    await _retain_fact(
+        memory, request_context, observations_enabled, bank_id, "Lumen's engineering is led by Ruiz.", "Ruiz."
+    )
+
+    with patch.object(
+        consolidator,
+        "_dedup_decision_from_response",
+        lambda _response: _DedupDecision(action="merge", text="Marta Ruiz leads engineering at Lumen.", reason="t"),
+    ):
+        result = await run_consolidation_job(memory_engine=memory, bank_id=bank_id, request_context=request_context)
+
+    assert len(await _observation_texts(memory, request_context, bank_id)) == 1, "the CREATE should have folded"
+    assert (result["observations_merged"], result["observations_created"]) == (1, 0), result
+
+    await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
+async def test_dedup_update_fold_is_reported_as_a_merge(memory: MemoryEngine, request_context, observations_enabled):
+    """#7061: an UPDATE whose rewritten observation folds into a twin is an update AND a merge."""
+    bank_id = f"test-merge-stats-upd-{uuid.uuid4().hex[:8]}"
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+
+    twin_fact = await _retain_fact(
+        memory, request_context, observations_enabled, bank_id, "Carla ran the Rome marathon.", "marathon"
+    )
+    old_fact = await _retain_fact(
+        memory, request_context, observations_enabled, bank_id, "Carla trains every morning.", "trains"
+    )
+    twin_text, old_text = "Carla ran the Rome marathon.", "Carla trains every morning."
+    for fact, text in ((twin_fact, twin_text), (old_fact, old_text)):
+        await _execute_create_action(
+            pool=await memory._get_backend(), memory_engine=memory, bank_id=bank_id, source_memory_ids=[fact], text=text
+        )
+    ids = {text: oid for oid, text in (await _observation_texts(memory, request_context, bank_id)).items()}
+    twin_id, updated_id = ids[twin_text], ids[old_text]
+    new_fact = await _retain_fact(
+        memory, request_context, observations_enabled, bank_id, "Carla trains at dawn for marathons.", "dawn"
+    )
+
+    async def scripted_llm(**_kwargs) -> consolidator._BatchLLMResult:
+        return consolidator._BatchLLMResult(
+            updates=[
+                consolidator._UpdateAction(
+                    observation_id=str(updated_id), text=twin_text, source_fact_ids=[str(new_fact)]
+                )
+            ]
+        )
+
+    # The rewritten observation lands on the twin and the adjudicator votes "merge".
+    with (
+        patch.object(consolidator, "_consolidate_batch_with_llm", scripted_llm),
+        patch.object(
+            consolidator,
+            "_dedup_adjudicate",
+            AsyncMock(
+                return_value=_DedupOutcome(
+                    best_id=str(twin_id), merged_text=twin_text, should_merge=True, best_text=twin_text
+                )
+            ),
+        ),
+    ):
+        result = await run_consolidation_job(memory_engine=memory, bank_id=bank_id, request_context=request_context)
+
+    assert list(await _observation_texts(memory, request_context, bank_id)) == [twin_id], "the updated row folds away"
+    assert (result["observations_updated"], result["observations_merged"]) == (1, 1), result
+
+    await memory.delete_bank(bank_id, request_context=request_context)
+
+
 @pytest.mark.asyncio
 @pytest.mark.memory_backend_incompatible
 async def test_update_widens_bounds_from_its_source_facts(memory: MemoryEngine, request_context, observations_enabled):
     """The ordinary UPDATE path inherits every temporal field from its sources, event_date included."""
     bank_id = f"test-temporal-update-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     undated_fact = await _retain_fact(
         memory, request_context, observations_enabled, bank_id, "Bob plays the cello.", "cello"
@@ -243,7 +341,7 @@ async def test_dedup_update_fold_unions_the_bounds_of_both_rows(
 ):
     """The UPDATE-time fold deletes the folded-from row, so the survivor must absorb its dates."""
     bank_id = f"test-temporal-updfold-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     twin_fact = await _retain_fact(
         memory, request_context, observations_enabled, bank_id, "Carla ran the Rome marathon.", "marathon"
@@ -284,7 +382,7 @@ async def test_dedup_update_fold_unions_the_bounds_of_both_rows(
             )
         ),
     ):
-        await consolidator._dedup_reconcile_update(
+        await dedup_reconcile_update(
             await memory._get_backend(),
             memory,
             bank_id,
@@ -344,15 +442,18 @@ async def test_store_owned_fold_merges_bounds_like_the_sql_path():
     store = types.SimpleNamespace(get_memories=AsyncMock(return_value=[stored]), upsert_observation=AsyncMock())
 
     with patch.object(consolidator.embedding_utils, "generate_embeddings_batch", AsyncMock(return_value=[[0.1, 0.2]])):
-        await consolidator._reconcile_merge_via_store(
+        # The store-owned fold is the base-class default; call it on the stub store.
+        await MemoriesExtension.fold_sources_into_observation(
             store,
             conn=object(),
-            memory_engine=types.SimpleNamespace(embeddings=object()),
+            fq_table=None,
             bank_id="bank-1",
             observation_id=str(uuid.uuid4()),
+            expected_text="twin",
             merged_text="merged",
-            add_source_ids=[uuid.uuid4()],
-            add_bounds=_TemporalBounds(event_date=EARLY, occurred_end=LATE, mentioned_at=LATE),
+            source_memory_ids=[uuid.uuid4()],
+            bounds=_TemporalBounds(event_date=EARLY, occurred_end=LATE, mentioned_at=LATE),
+            embeddings=object(),
         )
 
     record = store.upsert_observation.await_args.kwargs["record"]

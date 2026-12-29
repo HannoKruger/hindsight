@@ -14,6 +14,15 @@
  *   {harness}    the agent that wrote it       {bankId}   the bank being written to
  *   {sessionId}  the agent session             {timestamp} ISO-8601, resolved at retain time
  *   {channel}    $HINDSIGHT_CHANNEL_ID         {user}     $HINDSIGHT_USER_ID
+ *   {branch}     the checked-out branch (`detached` on a detached HEAD, `unknown` outside git)
+ *   {gitOwner} {gitRepoFullName} {repoUrl}  the repo's `origin`, credentials stripped
+ *                (core/git-remote.ts); `unknown` without a repo or an origin
+ *
+ * The branch is also stamped as `metadata.branch` on every live write by default, so a fact learnt
+ * on a feature branch that was never merged can be told apart from the project's current state
+ * (#6456). It is NOT a tag unless configured (`retainTags: ["branch:{branch}"]`). History imports
+ * pass `stampBranch: false`: the branch checked out today says nothing about where an old session
+ * ran.
  *
  * The built-in tags and metadata always win over configured ones. `harness` in particular is load-
  * bearing: the control plane resolves a document's agent logo from `metadata.harness` and the
@@ -21,8 +30,10 @@
  * looking at the documents list.
  */
 import { applyTemplate, type Resolvers } from "./template";
+import type { TagsMatch } from "./hindsight";
 import { log } from "./log";
-import { projectNameOf } from "./bank";
+import { BankResolutionError, nfc, originResolvers, projectNameOf, projectOrigin } from "./bank";
+import { gitBranch } from "./git";
 import { basename } from "node:path";
 
 /** Tag namespaces the plugin owns — see the filter in buildRetainStamp. */
@@ -38,45 +49,71 @@ export interface RetainStampContext {
   bankId: string;
   /** Agent session when the document comes from one; absent for non-session documents. */
   sessionId?: string;
+  /** Stamp `metadata.branch` (default true). False for imported history — see the module doc. */
+  stampBranch?: boolean;
 }
 
 export interface RetainStamp {
   tags: string[];
   metadata: Record<string, string>;
+  /** Resolved `retainContext`, or undefined when unconfigured so the caller keeps its default. */
+  context?: string;
 }
 
 export interface RetainStampConfig {
   retainTags?: string[];
   retainMetadata?: Record<string, string>;
+  retainContext?: string;
 }
 
-function resolversFor(ctx: RetainStampContext): Resolvers {
+/** The session's branch, looked up at most once. Like {gitProject}, a live directory git cannot
+ *  place falls back to where the session started. */
+function branchLookup(ctx: RetainStampContext): () => string | null {
+  let branch: string | null | undefined;
+  return () =>
+    branch === undefined
+      ? (branch =
+          (ctx.directory && gitBranch(ctx.directory)) ||
+          (ctx.sessionRoot && gitBranch(ctx.sessionRoot)) ||
+          null)
+      : branch;
+}
+
+function resolversFor(ctx: RetainStampContext, branchOf: () => string | null): Resolvers {
   return {
     // Worktree-aware like the bank id, so every linked worktree of a repo stamps the SAME name —
     // otherwise a shared bank ends up with `project:app` and `project:app-wt2` for one repository.
     gitProject: () => projectNameOf(ctx.directory, ctx.sessionRoot),
-    project: () => (ctx.directory ? basename(ctx.directory) : "unknown"),
+    project: () => (ctx.directory ? nfc(basename(ctx.directory)) : "unknown"),
     harness: () => ctx.harness,
     bankId: () => ctx.bankId,
     sessionId: () => ctx.sessionId ?? "unknown",
     timestamp: () => new Date().toISOString(),
     channel: () => process.env.HINDSIGHT_CHANNEL_ID || "default",
     user: () => process.env.HINDSIGHT_USER_ID || "anonymous",
+    branch: () => branchOf() ?? "unknown",
+    // Tolerant where the bank id is strict: a stamp that cannot read the origin says "unknown",
+    // like {branch}, instead of failing the write.
+    ...originResolvers(() => {
+      try {
+        return projectOrigin(ctx.directory, ctx.sessionRoot);
+      } catch (error) {
+        if (error instanceof BankResolutionError) return null;
+        throw error;
+      }
+    }),
   };
 }
 
 /**
- * Resolve the configured tags and metadata for one retain. Returns empty collections when neither
- * setting is configured, which is the default — this adds nothing to a retain unless asked.
+ * Resolve the configured tags and metadata for one retain. Unconfigured, the only thing added is
+ * `metadata.branch` (see the module doc).
  */
 export function buildRetainStamp(cfg: RetainStampConfig, ctx: RetainStampContext): RetainStamp {
-  const hasTags = Boolean(cfg.retainTags?.length);
-  const hasMetadata = Boolean(cfg.retainMetadata && Object.keys(cfg.retainMetadata).length);
-  if (!hasTags && !hasMetadata) return { tags: [], metadata: {} };
-
   // Built lazily and memoized: {gitProject} shells out to git, and a config using it in both a tag
   // and a metadata value should not pay for that twice per retain.
-  const base = resolversFor(ctx);
+  const branchOf = branchLookup(ctx);
+  const base = resolversFor(ctx, branchOf);
   const cache = new Map<string, string>();
   const resolvers: Resolvers = Object.fromEntries(
     Object.entries(base).map(([name, resolve]) => [
@@ -104,8 +141,43 @@ export function buildRetainStamp(cfg: RetainStampConfig, ctx: RetainStampContext
       return false;
     });
   const metadata: Record<string, string> = {};
+  // Outside a git repo there is no branch to record; the {branch} placeholder still says "unknown".
+  const current = ctx.stampBranch === false ? null : branchOf();
+  if (current) metadata.branch = current;
   for (const [key, value] of Object.entries(cfg.retainMetadata ?? {})) {
     metadata[key] = applyTemplate(value, resolvers, "retainMetadata");
   }
-  return { tags, metadata };
+  // Resolved to undefined rather than "" when a template collapses to nothing, so a bad template
+  // falls back to the caller's default instead of stripping the context off the retain entirely.
+  const context = cfg.retainContext?.trim()
+    ? applyTemplate(cfg.retainContext as string, resolvers, "retainContext").trim() || undefined
+    : undefined;
+  return { tags, metadata, context };
+}
+
+/**
+ * Resolve `recallTags` for one session (#4226): the same placeholders as `retainTags`, so a shared
+ * bank reads back exactly the tag it writes. `source:`/`harness:` entries are kept here: narrowing
+ * a READ to them is legitimate, only writing them is reserved.
+ */
+export function resolveRecallTags(
+  templates: string[],
+  ctx: RetainStampContext,
+  /** `recallTagGroups` (#7037): each group sharing a tag with the resolved list is added whole,
+   *  so a repo reads its sibling repos too. Groups are literal tags, not templates. */
+  groups: string[][] = [],
+  /** `recallTagsMatch`. Under "all"/"all_strict" a memory must carry EVERY tag, so adding a
+   *  group's tags would narrow recall to nothing instead of widening it: groups are skipped. */
+  match: TagsMatch = "any"
+): string[] {
+  if (!templates.length) return [];
+  const resolvers = resolversFor(ctx, branchLookup(ctx));
+  const tags = templates
+    .map((t) => applyTemplate(t, resolvers, "recallTags").trim())
+    .filter(Boolean);
+  if (match === "all" || match === "all_strict") return tags;
+  const own = new Set(tags);
+  const joined = groups.filter((g) => g.some((t) => own.has(t))).flat();
+  // No group matched: the list goes out exactly as resolved, as it did before groups existed.
+  return joined.length ? [...new Set([...tags, ...joined])] : tags;
 }

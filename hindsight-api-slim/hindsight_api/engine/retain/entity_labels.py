@@ -9,6 +9,7 @@ at retain time and stored as entities.
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, create_model
+from pydantic.fields import FieldInfo
 
 
 class LabelValue(BaseModel):
@@ -21,7 +22,7 @@ class LabelValue(BaseModel):
 class MapField(BaseModel):
     """A field within a map-type entity label group. Supports recursion via type='map'."""
 
-    type: Literal["text", "value", "multi-values", "map"] = "text"
+    type: Literal["text", "multi-text", "value", "multi-values", "map"] = "text"
     description: str = ""
     values: list[LabelValue] = []
     fields: dict[str, "MapField"] = {}
@@ -35,7 +36,7 @@ class LabelGroup(BaseModel):
 
     key: str
     description: str = ""
-    type: Literal["value", "multi-values", "text", "map"] = "value"
+    type: Literal["value", "multi-values", "text", "multi-text", "map"] = "value"
     optional: bool = True
     tag: bool = False
     values: list[LabelValue] = []
@@ -104,12 +105,30 @@ def _migrate_label_group(raw: dict) -> dict:
     return patched
 
 
+def migrate_entity_labels_input(value: Any) -> Any:
+    """Pydantic ``mode='before'`` hook: migrate legacy entity-label dicts before ``LabelGroup`` validation.
+
+    Keeps the request boundary accepting the legacy ``free_values``/``multi_value`` shape (translated to
+    the ``type`` field) that ``parse_entity_labels`` already tolerates on the storage-read side, so typing
+    the field as ``list[LabelGroup]`` (which publishes the schema in OpenAPI) does not drop those keys.
+
+    Also unwraps the ``{"attributes": [...]}`` envelope that ``parse_entity_labels`` accepts and the
+    config API stores, so a bank configured that way still exports its labels (#6057).
+    """
+    if isinstance(value, dict) and "attributes" in value:
+        value = value["attributes"]
+    if isinstance(value, list):
+        return [_migrate_label_group(item) if isinstance(item, dict) else item for item in value]
+    return value
+
+
 def _build_map_fields_model(fields: dict[str, MapField], model_name: str) -> type[BaseModel] | None:
     """
     Build a dynamic Pydantic model for a set of map fields (recursive).
 
     Each field becomes a typed Pydantic field based on its type:
     - text         → str | None
+    - multi-text   → list[str]  (open vocabulary)
     - value        → Literal[...] | None
     - multi-values → list[Literal[...]]
     - map          → list[NestedModel] (recursive)
@@ -132,6 +151,9 @@ def _build_map_fields_model(fields: dict[str, MapField], model_name: str) -> typ
                 )
         elif map_field.type == "text":
             model_fields[field_name] = (str | None, Field(default=None, description=description))
+        elif map_field.type == "multi-text":
+            # Open vocabulary: as many free-form strings as the content warrants
+            model_fields[field_name] = (list[str], Field(default_factory=list, description=description))
         else:
             # value / multi-values — enum-constrained
             if not map_field.values:
@@ -155,7 +177,7 @@ def _build_map_fields_model(fields: dict[str, MapField], model_name: str) -> typ
 
     if not model_fields:
         return None
-    return create_model(model_name, **model_fields)
+    return _create_keyed_model(model_name, model_fields)
 
 
 def _build_map_entity_model(group: LabelGroup) -> type[BaseModel] | None:
@@ -175,6 +197,7 @@ def build_labels_model(labels_cfg: EntityLabelsConfig) -> type[BaseModel] | None
 
     Each LabelGroup becomes a typed field based on its type:
     - type="text"                        → str | None  (always optional)
+    - type="multi-text"                  → list[str]    (open vocabulary, always optional)
     - type="value",   optional=True      → Literal["v1","v2"] | None
     - type="value",   optional=False     → Literal["v1","v2"]  (required)
     - type="multi-values"                → list[Literal["v1","v2"]]
@@ -202,6 +225,9 @@ def build_labels_model(labels_cfg: EntityLabelsConfig) -> type[BaseModel] | None
         elif group.type == "text":
             # Free-form: any string value accepted, always optional
             fields[group.key] = (str | None, Field(default=None, description=description))
+        elif group.type == "multi-text":
+            # Open vocabulary: any number of free-form strings, no Literal constraint
+            fields[group.key] = (list[str], Field(default_factory=list, description=description))
         else:
             # Enum-constrained: must have defined values
             if not group.values:
@@ -230,7 +256,31 @@ def build_labels_model(labels_cfg: EntityLabelsConfig) -> type[BaseModel] | None
     if not fields:
         return None
 
-    return create_model("Labels", **fields)
+    return _create_keyed_model("Labels", fields)
+
+
+def _create_keyed_model(model_name: str, fields_by_key: dict[str, tuple[Any, FieldInfo]]) -> type[BaseModel]:
+    """Build a model whose JSON keys are the user's label keys, whatever they are.
+
+    Pydantic refuses some attribute names (a leading underscore, ``model_config``,
+    ``model_dump``…), and label keys are user input, so each field gets a neutral
+    Python name and carries the label key as its alias. The JSON schema the LLM sees
+    and the keys it answers with stay the label keys (#7779).
+    """
+    model_fields: dict[str, Any] = {}
+    for index, (key, (annotation, field_info)) in enumerate(fields_by_key.items()):
+        # Rebuilt rather than given the alias in place: setting ``alias`` on an existing
+        # FieldInfo, or through ``FieldInfo.merge_field_infos``, is not picked up by
+        # ``create_model``. Only what the label builders set is carried over; a builder
+        # that starts passing another ``Field`` argument must add it here too.
+        keyed = Field(
+            default=field_info.default,
+            default_factory=field_info.default_factory,
+            description=field_info.description,
+            alias=key,
+        )
+        model_fields[f"field_{index}"] = (annotation, keyed)
+    return create_model(model_name, **model_fields)
 
 
 def _is_map_label_entity(text_lower: str, prefix: str, fields: dict[str, MapField]) -> bool:
@@ -250,13 +300,13 @@ def is_label_entity(text: str, labels_cfg: EntityLabelsConfig, labels_lookup: se
     Return True if entity text belongs to any configured label group.
 
     For enum groups: checks the pre-built lookup set.
-    For text groups: checks that the text starts with a known key prefix.
+    For text/multi-text groups: checks that the text starts with a known key prefix.
     For map groups: recursively checks ``key:field:...:value`` patterns.
     """
     if text.lower() in labels_lookup:
         return True
     for group in labels_cfg.attributes:
-        if group.type == "text" and group.key and text.lower().startswith(f"{group.key.lower()}:"):
+        if group.type in ("text", "multi-text") and group.key and text.lower().startswith(f"{group.key.lower()}:"):
             return True
         if group.type == "map" and group.key and group.fields:
             prefix = f"{group.key.lower()}:"
@@ -289,9 +339,91 @@ def build_labels_lookup(labels_cfg: EntityLabelsConfig | list | None) -> set[str
 
     valid = set()
     for group in labels_cfg.attributes:
-        if group.type in ("text", "map"):
-            continue  # text: no fixed vocabulary; map: uses three-level key:field:value strings
+        if group.type in ("text", "multi-text", "map"):
+            continue  # text/multi-text: no fixed vocabulary; map: uses three-level key:field:value strings
         for v in group.values:
             if group.key and v.value:
                 valid.add(f"{group.key}:{v.value}".lower())
     return valid
+
+
+def label_tag_keys(labels_cfg: "EntityLabelsConfig | dict | list | None") -> set[str]:
+    """The label group keys (lowercase) whose values are projected into a fact's tags.
+
+    A group flagged ``tag: true`` is mirrored out of the fact's entities and into its
+    ``tags`` array by ``_inject_label_tags``, so a ``key:value`` tag whose key is in this
+    set is *derived* from the unit's entities rather than supplied by the caller. Both
+    the projection itself and the re-retain path that must leave it alone read the set
+    from here, so a group's ``tag`` flag is honoured identically by the two.
+
+    Accepts EntityLabelsConfig or the raw config value.
+    """
+    if labels_cfg is None:
+        return set()
+    if not isinstance(labels_cfg, EntityLabelsConfig):
+        parsed = parse_entity_labels(labels_cfg)
+        if parsed is None:
+            return set()
+        labels_cfg = parsed
+    return {g.key.lower() for g in labels_cfg.attributes if g.tag and g.key}
+
+
+def label_tag_candidates(labels_cfg: "EntityLabelsConfig | dict | list | None") -> list[str]:
+    """Every tag the ``tag: true`` label groups could add to a fact, for a write-scope check.
+
+    A closed vocabulary yields one ``key:value`` per allowed value. An open one (text,
+    multi-text, map) can yield any value, so it is represented as ``key:*`` — which only a
+    caller allowed to write ``key:*`` (or ``*``) passes.
+    """
+    if labels_cfg is None:
+        return []
+    if not isinstance(labels_cfg, EntityLabelsConfig):
+        parsed = parse_entity_labels(labels_cfg)
+        if parsed is None:
+            return []
+        labels_cfg = parsed
+    out: list[str] = []
+    for group in labels_cfg.attributes:
+        if not (group.tag and group.key):
+            continue
+        if group.type in ("text", "multi-text", "map"):
+            out.append(f"{group.key}:*")
+        else:
+            out.extend(f"{group.key}:{v.value}" for v in group.values if v.value)
+    return out
+
+
+def split_label_tags(tags: "list[str] | None", keys: "set[str] | None") -> list[str]:
+    """The label-derived subset of ``tags`` — the entries ``label_tag_keys`` claims."""
+    if not tags or not keys:
+        return []
+    return [t for t in tags if ":" in t and t.split(":", 1)[0].lower() in keys]
+
+
+def relabelled_unit_tags(
+    existing: "list[str] | None",
+    new_document_tags: "list[str] | None",
+    previous_document_tags: "list[str] | None",
+    keys: "set[str] | None",
+) -> list[str]:
+    """A unit's tags after its document's tags change, when the unit itself is not re-extracted.
+
+    The change is applied as a change: the tags the document dropped leave the unit, the tags it
+    gained join it, and every other tag the unit carries stays. Those other tags are the unit's
+    own, given at extraction and never shown to anyone again — the ``entity_labels`` projection
+    (issues #4068, #6336) and whatever an extension's ``filter_retain_facts`` set (issue #6452),
+    including a tag the extension took away from the document's set. A document whose tags did
+    not change therefore leaves its units exactly as they are.
+
+    A label tag the current config claims is kept even when it equals a tag the document dropped.
+    ``previous_document_tags`` ``None`` (not readable) falls back to the document's new tags plus
+    the config-claimed label tags: without the old set nothing can tell the unit's own tags apart.
+    """
+    new = list(dict.fromkeys(new_document_tags or []))
+    by_config = set(split_label_tags(existing, keys))
+    if previous_document_tags is None:
+        return new + [t for t in dict.fromkeys(existing or []) if t in by_config and t not in new]
+    previous = set(previous_document_tags)
+    dropped = previous - set(new)
+    kept = [t for t in dict.fromkeys(existing or []) if t not in dropped or t in by_config]
+    return kept + [t for t in new if t not in previous and t not in kept]

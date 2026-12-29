@@ -7,8 +7,10 @@ structured information like temporal constraints.
 
 import logging
 import re
+import threading
 from abc import ABC, abstractmethod
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
+from typing import TYPE_CHECKING, Any, cast
 
 from dateparser.conf import Settings, apply_settings
 from pydantic import BaseModel, Field
@@ -19,7 +21,23 @@ from hindsight_api.engine.temporal_periods import (
     is_embedded_cjk_dateparser_match,
 )
 
+# Type only: importing text2date pulls in numpy (~100 ms), so load() imports it on first use.
+if TYPE_CHECKING:
+    from text2date import Parser, ProcessParser
+
 logger = logging.getLogger(__name__)
+
+
+def default_reference_date() -> datetime:
+    """The anchor relative expressions resolve against when no caller supplies one.
+
+    UTC, not the server's local wall clock. ``event_date`` is stored in UTC and
+    ``retrieve_temporal_combined_sql`` stamps a naive window as UTC, so a window
+    built from local midnight names a different day for part of every day on a
+    server outside UTC. Naive, to keep the returned window's shape unchanged.
+    """
+    return datetime.now(UTC).replace(tzinfo=None)
+
 
 # dateparser.search_dates over-matches: short common words that happen to be
 # weekday/month abbreviations in *some* language ("we"/"me"/"did" -> a weekday,
@@ -203,6 +221,30 @@ class QueryAnalysis(BaseModel):
     )
 
 
+# dateparser is not safe to enter from more than one thread at a time. Its
+# locale dictionaries, split/match regexes and sorted-word lists are built
+# lazily into *class-level* caches on ``dateparser.languages.dictionary
+# .Dictionary`` and friends, keyed by settings + language name. Two threads
+# that reach an unwarmed locale together mutate and iterate the same dicts
+# concurrently: the mild outcome is ``RuntimeError: dictionary changed size
+# during iteration`` / ``KeyError``, the bad one is a segfault inside the
+# ``regex`` extension, which is handed borrowed references into a dict another
+# thread is resizing.
+#
+# It is rare, because the threads have to interleave inside the cache build, but
+# it is a hard crash when it lands: SIGSEGV with the traceback bottoming out in
+# ``dateparser/languages/dictionary.py`` ``split`` -> ``_regex...so``.
+#
+# One process-wide lock around every entry into dateparser fixes both. It costs
+# nothing on the recall path, which already funnels through the single-worker
+# executor in ``search/temporal_extraction.py``; what it adds is protection for
+# the paths that do *not* go through that executor — ``load()`` (run on the
+# default unbounded executor at engine startup, once per engine) and any direct
+# ``analyze()`` caller. Re-entrant because ``load()`` warms the caches by
+# calling ``_find_dates`` while holding it.
+_DATEPARSER_LOCK = threading.RLock()
+
+
 class QueryAnalyzer(ABC):
     """
     Abstract base class for query analysis.
@@ -228,12 +270,80 @@ class QueryAnalyzer(ABC):
 
         Args:
             query: Natural language query to analyze
-            reference_date: Reference date for relative terms (defaults to now)
+            reference_date: Reference date for relative terms (defaults to the current UTC time)
 
         Returns:
             QueryAnalysis containing extracted information
         """
         pass
+
+
+class Text2DateQueryAnalyzer(QueryAnalyzer):
+    """
+    Query analyzer using text2date: a small model that reads the dates in a query, in 16 languages,
+    on numpy only (https://github.com/hindsightai/text2date, model hindsight-ai/hs-date-1).
+
+    The default. Recall takes one window, so a query naming several ranges ("May 2025 and June
+    2026") uses the first. Ranges are whole days, read on the caller's own clock date. A one-sided
+    range ("before 2020", "after May") gives no constraint, as with dateparser: the temporal arm
+    ranks by distance to the window's middle and needs both ends.
+
+    The model runs in a small child process (text2date.ProcessParser): in-process, its numpy steps
+    hold the GIL, so even from the temporal worker thread it stalled the event loop for 30-60 ms
+    with 64 recalls at once. The worker thread now only waits on a pipe. If the child cannot start,
+    the model runs in-process instead.
+
+    Performance:
+    - ~1ms per query, plus ~0.1ms for the pipe
+    - Loads a 10 MB model shipped inside the package (no download); the child takes ~0.5s to start
+    """
+
+    def __init__(self) -> None:
+        self._parser: ProcessParser | Parser | None = None
+        self._load_lock = threading.Lock()
+
+    def load(self) -> None:
+        with self._load_lock:  # the startup warm-up and the first recall can race here
+            if self._parser is not None:
+                return
+            from text2date import Parser, ProcessParser
+
+            parser = ProcessParser()
+            try:
+                parser.load()
+            except (OSError, RuntimeError) as e:
+                logger.warning(f"text2date worker process did not start ({e}); running the model in-process")
+                self._parser = Parser()
+            else:
+                self._parser = parser
+
+    def analyze(self, query: str, reference_date: datetime | None = None) -> QueryAnalysis:
+        if reference_date is None:
+            reference_date = default_reference_date()
+        self.load()
+        assert self._parser is not None
+        # text2date reads an aware datetime in UTC; "yesterday" means the caller's own yesterday.
+        ranges = self._parser.parse(query, reference_date.replace(tzinfo=None))
+        if not ranges or ranges[0].start is None or ranges[0].end is None:
+            return QueryAnalysis(temporal_constraint=None)
+        start = datetime.combine(ranges[0].start, time.min)
+        end = datetime.combine(ranges[0].end, time.max)
+        return QueryAnalysis(temporal_constraint=TemporalConstraint(start_date=start, end_date=end))
+
+
+def create_query_analyzer(name: str, languages: list[str] | None = None) -> QueryAnalyzer:
+    """The analyzer ``HINDSIGHT_API_QUERY_ANALYZER`` names: "text2date" (default) or "dateparser".
+
+    ``languages`` (``HINDSIGHT_API_QUERY_ANALYZER_LANGUAGES``) only applies to dateparser.
+    """
+    if name == "dateparser":
+        return DateparserQueryAnalyzer(languages=languages)
+    if languages:
+        logger.warning(
+            "HINDSIGHT_API_QUERY_ANALYZER_LANGUAGES only applies to HINDSIGHT_API_QUERY_ANALYZER=dateparser; "
+            f"ignored with '{name}', which reads every language it supports."
+        )
+    return Text2DateQueryAnalyzer()
 
 
 class DateparserQueryAnalyzer(QueryAnalyzer):
@@ -276,27 +386,39 @@ class DateparserQueryAnalyzer(QueryAnalyzer):
         from dateparser.search import _search_with_detection
         from dateparser.search.search import _ExactLanguageSearch
 
-        available = _search_with_detection.available_language_map
-        if self._languages is None:
-            self._locales = list(available.values())
-        else:
-            unknown = set(self._languages) - set(available)
-            if unknown:
-                raise ValueError("Unknown language(s): %s" % ", ".join(map(repr, sorted(unknown))))
-            self._locales = [available[code] for code in self._languages]
+        # Serialised against every other entry into dateparser: warming builds
+        # its process-global locale caches, and a second thread reading them
+        # mid-build is what segfaults the interpreter. See _DATEPARSER_LOCK.
+        with _DATEPARSER_LOCK:
+            if self._loaded:
+                return
 
-        # Our own instance rather than dateparser's module-level singleton:
-        # _ExactLanguageSearch caches the "current" locale on itself, so sharing
-        # it across callers is a data race the moment this runs off the event
-        # loop thread.
-        self._exact_search = _ExactLanguageSearch(_search_with_detection.loader)
-        self._loaded = True
+            available = _search_with_detection.available_language_map
+            if self._languages is None:
+                self._locales = list(available.values())
+            else:
+                unknown = set(self._languages) - set(available)
+                if unknown:
+                    raise ValueError("Unknown language(s): %s" % ", ".join(map(repr, sorted(unknown))))
+                self._locales = [available[code] for code in self._languages]
 
-        # Warm the lazily-built locale dictionaries and the character tables.
-        self._find_dates("today", settings=dateparser_settings)
+            # Our own instance rather than dateparser's module-level singleton:
+            # _ExactLanguageSearch caches the "current" locale on itself, so sharing
+            # it across callers is a data race the moment this runs off the event
+            # loop thread.
+            self._exact_search = _ExactLanguageSearch(_search_with_detection.loader)
+
+            # Warm the lazily-built locale dictionaries and the character tables.
+            self._find_dates("today", settings=dateparser_settings)
+
+            # Last: a concurrent load() must not return before the warm-up above
+            # has finished, and neither must a concurrent analyze() skip it.
+            self._loaded = True
 
     @apply_settings
-    def _find_dates(self, query: str, settings: "Settings | None" = None) -> list[tuple[str, datetime]] | None:
+    def _find_dates(
+        self, query: str, settings: "Settings | dict[str, Any] | None" = None
+    ) -> list[tuple[str, datetime]] | None:
         """``dateparser.search.search_dates`` without its redundant work.
 
         Same three steps as upstream — preprocess, detect the language, parse the
@@ -317,16 +439,27 @@ class DateparserQueryAnalyzer(QueryAnalyzer):
         # keyword-argument contract. Fall back rather than assert so a direct
         # call without the decorator still behaves like dateparser's own entry
         # points.
-        settings = settings or dateparser_defaults
+        settings = cast("Settings", settings or dateparser_defaults)
         check_settings(settings)
-        text = _search_with_detection.preprocess_text(query, self._languages)
-        # Settings populates its attributes dynamically, so this is a getattr
-        # rather than a plain access: the name is not statically visible.
-        default_languages = getattr(settings, "DEFAULT_LANGUAGES", None)
-        language = best_language(text, self._locales) or (default_languages[0] if default_languages else None)
-        if not language:
-            return None
-        return self._exact_search.search_parse(language, text, settings=settings) or None
+        # dateparser's caches are process-global and built lazily; only one
+        # thread may be inside them at a time. See _DATEPARSER_LOCK.
+        with _DATEPARSER_LOCK:
+            text = _search_with_detection.preprocess_text(query, self._languages)
+            # Settings populates its attributes dynamically, so this is a getattr
+            # rather than a plain access: the name is not statically visible.
+            default_languages = getattr(settings, "DEFAULT_LANGUAGES", None)
+            # `_locales` starts as None and is filled during `load()`, which runs first.
+            language = best_language(text, cast("list", self._locales)) or (
+                default_languages[0] if default_languages else None
+            )
+            if not language:
+                return None
+            results = self._exact_search.search_parse(language, text, settings=settings)
+            # Since dateparser 1.5.0 this private method returns (text, date, period)
+            # triples, while the public search_dates still returns pairs. Unpacking the
+            # triples as pairs raised on every dated query and recall silently lost its
+            # temporal constraint (#6359), so narrow them back to (text, date) here.
+            return [(r[0], r[1]) for r in results] or None
 
     def analyze(self, query: str, reference_date: datetime | None = None) -> QueryAnalysis:
         """
@@ -337,13 +470,13 @@ class DateparserQueryAnalyzer(QueryAnalyzer):
 
         Args:
             query: Natural language query (any language)
-            reference_date: Reference date for relative terms (defaults to now)
+            reference_date: Reference date for relative terms (defaults to the current UTC time)
 
         Returns:
             QueryAnalysis with temporal_constraint if found
         """
         if reference_date is None:
-            reference_date = datetime.now()
+            reference_date = default_reference_date()
 
         # Check for period expressions first (these need special handling)
         query_lower = query.lower()
@@ -448,18 +581,29 @@ class TransformerQueryAnalyzer(QueryAnalyzer):
         if self._model is not None:
             return
 
-        try:
-            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-        except ImportError:
-            raise ImportError(
-                "transformers is required for TransformerQueryAnalyzer. Install it with: pip install transformers"
-            )
+        from .local_device import LOCAL_MODEL_BUILD_LOCK, align_local_model_weights, prefetch_local_model
+
+        # Imports transformers; see LOCAL_MODEL_BUILD_LOCK.
+        with LOCAL_MODEL_BUILD_LOCK:
+            try:
+                from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+            except ImportError:
+                raise ImportError(
+                    "transformers is required for TransformerQueryAnalyzer. Install it with: pip install transformers"
+                )
 
         logger.info(f"Loading query analyzer model: {self.model_name}...")
-        self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-        self._model = AutoModelForSeq2SeqLM.from_pretrained(self.model_name)
-        self._model.to(self.device)
-        self._model.eval()
+        # Starts alongside the other local models; see LOCAL_MODEL_BUILD_LOCK.
+        prefetch_local_model(self.model_name)
+        with LOCAL_MODEL_BUILD_LOCK:
+            self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+            self._model = AutoModelForSeq2SeqLM.from_pretrained(self.model_name)
+            self._model.to(self.device)
+            self._model.eval()
+            # Zero-copy safetensors weights can land on a sub-element byte offset, which
+            # corrupts the CPU matmul (see engine/local_device.py). `.to()` is a no-op for a
+            # CPU model, so it does not launder the alignment.
+            align_local_model_weights(self._model, label=f"QueryAnalyzer[{self.model_name}]")
         logger.info("Query analyzer model loaded")
 
     def _load_model(self):
@@ -559,13 +703,13 @@ class TransformerQueryAnalyzer(QueryAnalyzer):
 
         Args:
             query: Natural language query
-            reference_date: Reference date for relative terms (defaults to now)
+            reference_date: Reference date for relative terms (defaults to the current UTC time)
 
         Returns:
             QueryAnalysis with temporal_constraint if found
         """
         if reference_date is None:
-            reference_date = datetime.now()
+            reference_date = default_reference_date()
 
         # Try rule-based extraction first (handles 90%+ of cases)
         result = self._extract_with_rules(query, reference_date)

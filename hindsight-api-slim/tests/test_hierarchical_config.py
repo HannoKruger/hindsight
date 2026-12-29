@@ -114,6 +114,7 @@ async def test_hierarchical_fields_categorization():
 
     # Verify configurable fields include behavioral settings (safe to modify)
     assert "retain_extraction_mode" in configurable
+    assert "retain_chunking" in configurable
     assert "retain_mission" in configurable
     assert "retain_custom_instructions" in configurable
     assert "retain_chunk_size" in configurable
@@ -137,21 +138,36 @@ async def test_hierarchical_fields_categorization():
     assert "retain_strategies" in configurable
     assert "max_observations_per_scope" in configurable
     assert "observation_scope_limits" in configurable
+    assert "default_observation_scopes" in configurable
+    assert "consolidation_strategies" in configurable
     assert "reflect_source_facts_max_tokens" in configurable
     assert "llm_gemini_safety_settings" in configurable
     assert "mcp_enabled_tools" in configurable
+    assert "mcp_server_instructions" in configurable
     assert "retain_chunk_batch_size" in configurable
     assert "enable_auto_consolidation" in configurable
+    assert "consolidation_use_decision_model" in configurable
+    assert "mental_model_delta_use_decision_model" in configurable
     assert "consolidation_llm_parallelism" in configurable
     assert "audit_log_enabled" in configurable
     assert "store_document_text" in configurable
+    assert "enable_text_search" in configurable
     assert "enable_temporal_retrieval" in configurable
     assert "enable_graph_retrieval" in configurable
     assert "enable_reranking" in configurable
+    assert "recall_prefer_observations" in configurable
+    assert "recall_decision_model_prune" in configurable
+    assert "recall_decision_model_dedup" in configurable
     assert "mental_model_min_refresh_interval_seconds" in configurable
+    assert "page_default_trigger" in configurable
+    assert "reflect_default_options" in configurable
+    assert "knowledge_banks" in configurable
+    assert "reflect_kb_search_media_types" in configurable
+    assert "reflect_kb_search_apply_tags" in configurable
+    assert "session_retention_days" in configurable
 
     # Verify count is correct
-    assert len(configurable) == 46
+    assert len(configurable) == 70
 
     # Verify credential fields (NEVER exposed)
     assert "llm_api_key" in credentials
@@ -179,7 +195,7 @@ async def test_config_hierarchy_resolution(memory, request_context):
 
     try:
         # Ensure bank exists in database
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         # Set up mock tenant extension with tenant-level config (use configurable fields only)
         tenant_config = {"retain_chunk_size": 5000, "retain_extraction_mode": "tenant-mode"}
@@ -449,7 +465,7 @@ async def test_retain_strategy_chunk_size_must_remain_below_max_completion_token
             {
                 "retain_strategies": {
                     "bad": {
-                        "retain_chunk_size": 64000,
+                        "retain_chunk_size": 400000,
                     },
                 },
             },
@@ -493,7 +509,7 @@ async def test_config_validation_rejects_static_fields(memory, request_context):
 
     try:
         # Ensure bank exists in database
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         resolver = ConfigResolver(backend=memory._backend)
 
@@ -537,7 +553,7 @@ async def test_config_validation_rejects_malformed_entity_labels(memory, request
     bank_id = "test-entity-labels-validation"
 
     try:
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         resolver = ConfigResolver(backend=memory._backend)
 
@@ -574,7 +590,7 @@ async def test_config_freshness_across_updates(memory, request_context):
 
     try:
         # Ensure bank exists in database
-        await memory.get_bank_profile(bank1, request_context=request_context)
+        await memory.ensure_bank_profile(bank1, request_context=request_context)
 
         resolver = ConfigResolver(backend=memory._backend)
 
@@ -622,7 +638,7 @@ async def test_update_bank_config_rejects_missing_bank(memory, request_context):
     with pytest.raises(BankConfigPersistenceConflictError, match="does not exist"):
         await resolver.update_bank_config(bank_id, {"enable_observations": False}, request_context)
 
-    profile = await memory.get_bank_profile(bank_id, request_context=request_context, create_if_missing=False)
+    profile = await memory.get_bank_profile(bank_id, request_context=request_context)
     assert profile is None
 
 
@@ -633,7 +649,7 @@ async def test_config_reset_to_defaults(memory, request_context):
 
     try:
         # Ensure bank exists in database
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         resolver = ConfigResolver(backend=memory._backend)
 
@@ -676,7 +692,7 @@ async def test_config_supports_both_key_formats(memory, request_context):
 
     try:
         # Ensure bank exists in database
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         resolver = ConfigResolver(backend=memory._backend)
 
@@ -716,7 +732,7 @@ async def test_config_only_configurable_fields_stored(memory, request_context):
 
     try:
         # Ensure bank exists in database
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         resolver = ConfigResolver(backend=memory._backend)
 
@@ -745,7 +761,7 @@ async def test_config_get_bank_config_no_static_or_credential_fields_leak(memory
 
     try:
         # Ensure bank exists in database
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         resolver = ConfigResolver(backend=memory._backend)
 
@@ -797,7 +813,7 @@ async def test_config_get_bank_config_no_static_or_credential_fields_leak(memory
             assert field in config, f"Expected configurable field '{field}' missing from config"
 
         # Should have a small number of configurable fields (not hundreds)
-        assert len(config) < 50, f"Too many fields returned: {len(config)}"
+        assert len(config) < 80, f"Too many fields returned: {len(config)}"
 
     finally:
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -834,7 +850,7 @@ async def test_config_permissions_system(memory, request_context):
 
     try:
         # Ensure bank exists in database
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         # Test 1: None = allow all configurable fields
         extension = PermissionTenantExtension(allowed_fields=None)
@@ -894,3 +910,17 @@ async def test_config_permissions_system(memory, request_context):
 
     finally:
         await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_retain_chunking_accepts_only_its_modes():
+    """A typo would otherwise be stored and silently run as fixed chunking."""
+    resolver = ConfigResolver(backend=FakeBankConfigBackend())
+
+    await resolver.update_bank_config("test-retain-chunking-mode-bank", {"retain_chunking": "scan"})
+    with pytest.raises(ValueError, match="Invalid retain_chunking 'scann'"):
+        await resolver.update_bank_config("test-retain-chunking-mode-bank", {"retain_chunking": "scann"})
+    with pytest.raises(ValueError, match="Invalid retain strategy 'sessions'.*Invalid retain_chunking 'Scan'"):
+        await resolver.update_bank_config(
+            "test-retain-chunking-mode-bank", {"retain_strategies": {"sessions": {"retain_chunking": "Scan"}}}
+        )

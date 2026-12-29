@@ -6,6 +6,10 @@ Verifies that audit entries are created for operations when audit logging is ena
 """
 
 import asyncio
+import json
+import re
+import uuid
+from pathlib import Path
 
 import httpx
 import pytest
@@ -13,6 +17,10 @@ import pytest_asyncio
 
 from hindsight_api.api import create_app
 from hindsight_api.config import get_config
+from hindsight_api.engine.audit import DESTRUCTIVE_ACTIONS
+from hindsight_api.engine.db_utils import acquire_with_retry
+from hindsight_api.engine.schema import fq_table
+from hindsight_api.mcp_tools import _ALL_TOOLS, _UNAUDITED_MCP_TOOLS
 from tests.conftest import enable_audit_default
 
 
@@ -127,11 +135,48 @@ async def test_audit_log_entry_fields(audit_api_client, bank_id):
     assert entry["bank_id"] == bank_id
     assert entry["started_at"] is not None
     assert entry["ended_at"] is not None
-    # Request should contain the recall parameters
-    assert entry["request"] is not None
-    assert "query" in entry["request"]
-    # Response should contain the recall results
-    assert entry["response"] is not None
+    # The list leaves the bodies out; the entry itself carries them
+    assert "request" not in entry and "response" not in entry
+    detail = await audit_api_client.get(f"/v1/default/banks/{bank_id}/audit-logs/{entry['id']}")
+    assert detail.status_code == 200
+    full = detail.json()
+    assert full["action"] == "recall"
+    assert "query" in full["request"]
+    assert full["response"] is not None
+
+
+@pytest.mark.asyncio
+async def test_audit_log_list_stays_small_with_large_bodies(audit_api_client, bank_id, memory):
+    """A page of huge entries stays small: only get-by-id loads a body."""
+    await audit_api_client.put(f"/v1/default/banks/{bank_id}", json={"name": "Audit Test Bank"})
+    big = "x" * 1_000_000
+    ids = [uuid.uuid4() for _ in range(5)]
+    backend = await memory._get_backend()
+    async with acquire_with_retry(backend) as conn:
+        for log_id in ids:
+            await conn.execute(
+                f"INSERT INTO {fq_table('audit_log')} (id, action, transport, bank_id, request, response) "
+                "VALUES ($1, 'retain', 'http', $2, $3, $3)",
+                log_id,
+                bank_id,
+                json.dumps({"content": big}),
+            )
+
+    listed = await audit_api_client.get(f"/v1/default/banks/{bank_id}/audit-logs", params={"action": "retain"})
+    assert listed.status_code == 200
+    assert listed.json()["total"] == 5
+    assert len(listed.content) < 10_000
+
+    detail = await audit_api_client.get(f"/v1/default/banks/{bank_id}/audit-logs/{ids[0]}")
+    assert detail.status_code == 200
+    assert detail.json()["request"]["content"] == big
+
+    # Unknown id, and a real id under another bank, are both 404
+    missing = await audit_api_client.get(f"/v1/default/banks/{bank_id}/audit-logs/{uuid.uuid4()}")
+    assert missing.status_code == 404
+    await audit_api_client.put(f"/v1/default/banks/{bank_id}_other", json={"name": "Other"})
+    other = await audit_api_client.get(f"/v1/default/banks/{bank_id}_other/audit-logs/{ids[0]}")
+    assert other.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -453,3 +498,102 @@ async def test_audit_log_ordered_by_most_recent(audit_api_client, bank_id):
     # Check descending order by started_at
     timestamps = [item["started_at"] for item in data["items"] if item["started_at"]]
     assert timestamps == sorted(timestamps, reverse=True), "Audit logs should be ordered most recent first"
+
+
+def test_control_plane_filter_offers_every_audited_action():
+    """The control plane's action filter is a hardcoded list; a new @audited route must join it."""
+    root = Path(__file__).resolve().parents[2]
+    http = (root / "hindsight-api-slim" / "hindsight_api" / "api" / "http.py").read_text()
+    audited = re.findall(r'^\s*@audited\(\s*"([a-z_]+)"', http, re.M)
+    assert len(audited) > 30
+    view = (root / "hindsight-control-plane" / "src" / "components" / "audit-logs-view.tsx").read_text()
+    offered = set(re.findall(r'value: "([a-z_]+)"', view))
+    assert [a for a in audited if a not in offered] == []
+    # Every MCP tool but the read-only ones is audited under its own name too.
+    assert sorted(_ALL_TOOLS - _UNAUDITED_MCP_TOOLS - offered) == []
+
+
+def test_destructive_actions_cover_every_delete_route():
+    """#5960: a new delete/clear/import route must log its destructive_op line, and the list has no typos."""
+    http = (Path(__file__).resolve().parents[1] / "hindsight_api" / "api" / "http.py").read_text()
+    audited = set(re.findall(r'^\s*@audited\(\s*"([a-z_]+)"', http, re.M))
+    # Removes an operation's record, not bank data.
+    not_destructive = {"delete_operation"}
+    removing = {a for a in audited if a.startswith(("delete_", "clear_", "import_"))} - not_destructive
+    assert sorted(removing - DESTRUCTIVE_ACTIONS) == []
+    assert sorted(DESTRUCTIVE_ACTIONS - audited - _ALL_TOOLS) == []
+
+
+@pytest.mark.asyncio
+async def test_destructive_ops_are_logged_with_audit_disabled(memory, caplog):
+    """#5960: a delete leaves a log line naming action and bank even when audit is off."""
+    memory._audit_logger._enabled = False
+    enable_audit_default(memory, False)
+
+    app = create_app(memory, initialize_memory=False)
+    transport = httpx.ASGITransport(app=app)
+    bid = f"audit_destructive_{uuid.uuid4().hex[:8]}"
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await client.put(f"/v1/default/banks/{bid}", json={"name": "Destructive"})
+        with caplog.at_level("INFO", logger="hindsight_api.engine.audit"):
+            await client.delete(f"/v1/default/banks/{bid}/memories")
+            await client.delete(f"/v1/default/banks/{bid}/documents/missing-doc")
+            await client.delete(f"/v1/default/banks/{bid}")
+
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("destructive_op ")]
+    for action, status in [("clear_memories", "ok"), ("delete_document", "error"), ("delete_bank", "ok")]:
+        assert any(
+            f"action={action} bank={bid} transport=http" in line and f"status={status}" in line for line in lines
+        ), (action, lines)
+    assert all("schema=" in line and "tenant=" in line for line in lines)
+
+
+async def _drive_page_routes(client: httpx.AsyncClient, bid: str) -> None:
+    """Create a folder and a page, rename the page, delete the folder — once on each path."""
+    await client.put(f"/v1/default/banks/{bid}", json={"name": "Pages"})
+    # (current path, deprecated alias): the page itself is created at the bare prefix on the new path.
+    for prefix, pages_path in (("pages", "pages"), ("knowledge-base", "knowledge-base/pages")):
+        folder = await client.post(f"/v1/default/banks/{bid}/{prefix}/folders", json={"name": f"F {prefix}"})
+        assert folder.status_code == 201, folder.text
+        folder_id = folder.json()["id"]
+        page = await client.post(
+            f"/v1/default/banks/{bid}/{pages_path}",
+            json={"name": f"P {prefix}", "source_query": "What is known?", "parent_id": folder_id},
+        )
+        assert page.status_code == 201, page.text
+        page_id = page.json()["page_id"]
+        renamed = await client.patch(f"/v1/default/banks/{bid}/{prefix}/nodes/{page_id}", json={"name": "Renamed"})
+        assert renamed.status_code == 200, renamed.text
+        # Deleting the folder takes its page (and the page's mental model) with it.
+        deleted = await client.delete(f"/v1/default/banks/{bid}/{prefix}/nodes/{folder_id}")
+        assert deleted.status_code == 200, deleted.text
+
+
+@pytest.mark.asyncio
+async def test_page_write_routes_are_audited(audit_api_client, bank_id):
+    """#7455: every page write leaves one audit entry, on the current path and the deprecated one."""
+    await _drive_page_routes(audit_api_client, bank_id)
+    await asyncio.sleep(1.0)
+
+    response = await audit_api_client.get(f"/v1/default/banks/{bank_id}/audit-logs", params={"limit": 100})
+    assert response.status_code == 200
+    actions = [item["action"] for item in response.json()["items"]]
+    for action in ("create_page_folder", "create_page", "update_page_node", "delete_page_node"):
+        assert actions.count(action) == 2, (action, actions)
+
+
+@pytest.mark.asyncio
+async def test_page_write_routes_not_audited_when_disabled(memory):
+    """#7455: with audit off, the page routes write no audit entry."""
+    memory._audit_logger._enabled = False
+    enable_audit_default(memory, False)
+
+    app = create_app(memory, initialize_memory=False)
+    transport = httpx.ASGITransport(app=app)
+    bid = f"audit_pages_off_{uuid.uuid4().hex[:8]}"
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await _drive_page_routes(client, bid)
+        await asyncio.sleep(0.5)
+        response = await client.get(f"/v1/default/banks/{bid}/audit-logs")
+    assert response.status_code == 200
+    assert response.json()["total"] == 0

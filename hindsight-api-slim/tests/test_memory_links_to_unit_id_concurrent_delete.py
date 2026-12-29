@@ -1,9 +1,8 @@
 """Regression for #1882 — the ``to_unit_id`` side of the memory_links FK race.
 
 Mirror of #1795 (which covered ``from_unit_id``). Temporal / ANN link inserts
-reference a **pre-existing neighbor** unit as ``to_unit_id`` and bulk-insert with
-``skip_exists_check=True`` (see ``create_temporal_links_batch_per_fact`` /
-``compute_semantic_links_ann``). The FK
+reference a **pre-existing neighbor** unit as ``to_unit_id`` (see
+``temporal_links_for_new_units`` / ``compute_semantic_links_ann``). The FK
 ``fk_memory_links_to_unit_id_memory_units`` is ``DEFERRABLE INITIALLY DEFERRED``
 (migration ``9f8e7d6c5b4a``), so the INSERT takes **no lock** on the parent
 ``memory_units`` row — the check is pushed to COMMIT. A concurrent committed
@@ -35,7 +34,7 @@ import pytest
 
 from hindsight_api.engine.db.ops_postgresql import PostgreSQLOps
 from hindsight_api.engine.db.postgresql import PostgresConnection
-from hindsight_api.engine.retain.link_utils import _bulk_insert_links
+from hindsight_api.engine.memories.pg.links import _bulk_insert_links
 
 # Asserts a raw memory_links row count around a concurrent delete; the graph read
 # path dedupes bidirectional edges, so the count is not reproducible through it.
@@ -78,7 +77,6 @@ async def test_to_unit_id_survives_concurrent_neighbor_delete(pg0_db_url):
             PostgresConnection(conn_a),
             [(from_id, neighbor_id, "temporal", 1.0, None)],
             bank_id=bank_id,
-            skip_exists_check=True,  # the racy path: no EXISTS guard
             ops=ops,
         )
 

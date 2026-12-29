@@ -81,8 +81,8 @@ class HindsightEmbedded:
             for the resolved provider.
         llm_base_url: Optional custom base URL for LLM API
         database_url: Optional database URL override (default: profile-specific pg0)
-        idle_timeout: Seconds before daemon auto-exits when idle. Omit to inherit
-            (daemon default: 0, disabled).
+        idle_timeout: Deprecated and ignored — the daemon no longer auto-exits
+            when idle. Still accepted so existing callers keep working.
         log_level: Daemon log level. Omit to inherit (daemon default: "info").
         ui: Whether to start the control plane web UI alongside the daemon (default: False)
         ui_port: Port for the UI. Defaults to daemon_port + 10000.
@@ -102,6 +102,7 @@ class HindsightEmbedded:
         ui: bool = False,
         ui_port: Optional[int] = None,
         ui_hostname: str = "0.0.0.0",
+        timeout: float = 300.0,
     ):
         """
         Initialize the embedded client (daemon starts on first use).
@@ -118,12 +119,12 @@ class HindsightEmbedded:
             llm_model: Model name to use. Omit to inherit.
             llm_base_url: Optional custom base URL for LLM API
             database_url: Optional database URL override
-            idle_timeout: Seconds before daemon auto-exits when idle (0 = disabled).
-                Omit to inherit.
+            idle_timeout: Deprecated and ignored (the daemon no longer auto-exits).
             log_level: Daemon log level. Omit to inherit.
             ui: Whether to start the control plane web UI alongside the daemon
             ui_port: Port for the UI (defaults to daemon_port + 10000)
             ui_hostname: Hostname to bind the UI to (defaults to "0.0.0.0")
+            timeout: Request timeout in seconds for calls to the daemon
         """
         self.profile = profile
 
@@ -158,6 +159,7 @@ class HindsightEmbedded:
             self.config["HINDSIGHT_EMBED_API_DATABASE_URL"] = database_url
 
         self._ui = ui
+        self._timeout = timeout
         self._ui_port = ui_port
         self._ui_hostname = ui_hostname
 
@@ -221,7 +223,7 @@ class HindsightEmbedded:
 
             # Get daemon URL and create client
             daemon_url = self._manager.get_url(self.profile)
-            self._client = Hindsight(base_url=daemon_url)
+            self._client = Hindsight(base_url=daemon_url, timeout=self._timeout)
             self._started = True
             logger.info(f"Connected to daemon at {daemon_url}")
 

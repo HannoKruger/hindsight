@@ -12,11 +12,19 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from hindsight_api.config import HindsightConfig
+from hindsight_api.engine.providers.openai_compatible_llm import batch_result_from_chat_completion
+from hindsight_api.engine.response_models import (
+    BatchRequestCounts,
+    BatchResult,
+    BatchStatus,
+    BatchSubmission,
+    TokenUsage,
+)
 from hindsight_api.engine.retain.fact_extraction import (
     RetainContent,
     extract_facts_from_contents,
@@ -25,6 +33,16 @@ from hindsight_api.engine.retain.fact_extraction import (
 from hindsight_api.worker.poller import WorkerPoller
 
 logger = logging.getLogger(__name__)
+
+
+def _status(batch_id: str, status: str = "completed", total: int = 1, completed: int = 1) -> BatchStatus:
+    return BatchStatus(
+        batch_id=batch_id, status=status, request_counts=BatchRequestCounts(total=total, completed=completed)
+    )
+
+
+def _usage(input_tokens: int = 100, output_tokens: int = 50) -> TokenUsage:
+    return TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=input_tokens + output_tokens)
 
 
 @pytest.fixture
@@ -100,93 +118,71 @@ async def test_batch_api_normal_flow(mock_llm_config, test_contents, hindsight_c
 
         # Mock submit_batch - returns batch metadata
         mock_llm_config._provider_impl.submit_batch = AsyncMock(
-            return_value={
-                "batch_id": batch_id,
-                "status": "validating",
-                "request_counts": {"total": 2, "completed": 0, "failed": 0},
-            }
+            return_value=BatchSubmission(batch_id=batch_id, status="validating")
         )
 
         # Mock get_batch_status - simulate polling sequence
         status_sequence = [
-            {"status": "in_progress", "request_counts": {"total": 2, "completed": 1, "failed": 0}},
-            {"status": "completed", "request_counts": {"total": 2, "completed": 2, "failed": 0}},
+            _status(batch_id, status="in_progress", total=2, completed=1),
+            _status(batch_id, total=2, completed=2),
         ]
         mock_llm_config._provider_impl.get_batch_status = AsyncMock(side_effect=status_sequence)
 
         # Mock retrieve_batch_results - returns fact extraction results
         mock_results = [
-            {
-                "custom_id": "chunk_0",
-                "response": {
-                    "body": {
-                        "choices": [
+            BatchResult(
+                custom_id="chunk_0",
+                content=json.dumps(
+                    {
+                        "facts": [
                             {
-                                "message": {
-                                    "content": json.dumps(
-                                        {
-                                            "facts": [
-                                                {
-                                                    "what": "Alice is a senior software engineer at TechCorp",
-                                                    "when": "present",
-                                                    "where": "TechCorp",
-                                                    "who": "Alice",
-                                                    "why": "Professional background information",
-                                                    "fact_type": "world",
-                                                    "fact_kind": "conversation",
-                                                }
-                                            ]
-                                        }
-                                    )
-                                }
+                                "what": "Alice is a senior software engineer at TechCorp",
+                                "when": "present",
+                                "where": "TechCorp",
+                                "who": "Alice",
+                                "why": "Professional background information",
+                                "fact_type": "world",
+                                "fact_kind": "conversation",
                             }
-                        ],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                        ]
                     }
-                },
-            },
-            {
-                "custom_id": "chunk_1",
-                "response": {
-                    "body": {
-                        "choices": [
+                ),
+                usage=_usage(),
+            ),
+            BatchResult(
+                custom_id="chunk_1",
+                content=json.dumps(
+                    {
+                        "facts": [
                             {
-                                "message": {
-                                    "content": json.dumps(
-                                        {
-                                            "facts": [
-                                                {
-                                                    "what": "Bob joined the team last month as a junior developer",
-                                                    "when": "last month",
-                                                    "where": "team",
-                                                    "who": "Bob",
-                                                    "why": "New team member information",
-                                                    "fact_type": "world",
-                                                    "fact_kind": "conversation",
-                                                }
-                                            ]
-                                        }
-                                    )
-                                }
+                                "what": "Bob joined the team last month as a junior developer",
+                                "when": "last month",
+                                "where": "team",
+                                "who": "Bob",
+                                "why": "New team member information",
+                                "fact_type": "world",
+                                "fact_kind": "conversation",
                             }
-                        ],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                        ]
                     }
-                },
-            },
+                ),
+                usage=_usage(),
+            ),
         ]
         mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(return_value=mock_results)
 
         # Call batch API extraction
-        facts, chunks, usage = await extract_facts_from_contents_batch_api(
+        extraction = await extract_facts_from_contents_batch_api(
             contents=test_contents,
             llm_config=mock_llm_config,
-            agent_name="test_agent",
             config=hindsight_config,
             pool=None,  # No DB pool for this test
             operation_id=None,
             schema=None,
         )
+        facts = extraction.facts
+        chunks = extraction.chunks
+        usage = extraction.usage
 
         # Verify results
         assert len(facts) == 2, "Should extract 2 facts (one per chunk)"
@@ -225,62 +221,136 @@ async def test_batch_api_accepts_top_level_fact_list(mock_llm_config, test_conte
     batch_id = "batch_top_level_facts"
     mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
     mock_llm_config._provider_impl.submit_batch = AsyncMock(
-        return_value={
-            "batch_id": batch_id,
-            "status": "validating",
-            "request_counts": {"total": 1, "completed": 0, "failed": 0},
-        }
+        return_value=BatchSubmission(batch_id=batch_id, status="validating")
     )
-    mock_llm_config._provider_impl.get_batch_status = AsyncMock(
-        return_value={"status": "completed", "request_counts": {"total": 1, "completed": 1, "failed": 0}}
-    )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch"))
     mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
         return_value=[
-            {
-                "custom_id": "chunk_0",
-                "response": {
-                    "body": {
-                        "choices": [
-                            {
-                                "message": {
-                                    "content": json.dumps(
-                                        [
-                                            {
-                                                "what": "Alice is a senior software engineer at TechCorp",
-                                                "when": "present",
-                                                "where": "TechCorp",
-                                                "who": "Alice",
-                                                "why": "Professional background information",
-                                                "fact_type": "world",
-                                                "fact_kind": "conversation",
-                                            }
-                                        ]
-                                    )
-                                }
-                            }
-                        ],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
-                    }
-                },
-            }
+            BatchResult(
+                custom_id="chunk_0",
+                content=json.dumps(
+                    [
+                        {
+                            "what": "Alice is a senior software engineer at TechCorp",
+                            "when": "present",
+                            "where": "TechCorp",
+                            "who": "Alice",
+                            "why": "Professional background information",
+                            "fact_type": "world",
+                            "fact_kind": "conversation",
+                        }
+                    ]
+                ),
+                usage=_usage(),
+            )
         ]
     )
 
-    facts, chunks, usage = await extract_facts_from_contents_batch_api(
+    extraction = await extract_facts_from_contents_batch_api(
         contents=[test_contents[0]],
         llm_config=mock_llm_config,
-        agent_name="test_agent",
+        config=hindsight_config,
+        pool=None,
+        operation_id=None,
+        schema=None,
+    )
+    facts = extraction.facts
+    chunks = extraction.chunks
+    usage = extraction.usage
+
+    assert len(facts) == 1
+    assert "Alice" in facts[0].fact_text
+    assert "Where: TechCorp" in facts[0].fact_text  # #6129
+    assert len(chunks) == 1
+    assert chunks[0].fact_count == 1
+    assert usage.total_tokens == 150
+
+
+@pytest.mark.asyncio
+async def test_batch_api_usage_keeps_cached_and_reasoning_tokens(mock_llm_config, test_contents, hindsight_config):
+    """The consumer sums each result's usage whole: cached prompt and reasoning tokens survive (#5487)."""
+    usage = TokenUsage(input_tokens=100, output_tokens=30, total_tokens=130, cached_tokens=80, thoughts_tokens=20)
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id="batch_usage", status="validating")
+    )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch"))
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[BatchResult(custom_id="chunk_0", content=json.dumps({"facts": []}), usage=usage)]
+    )
+
+    extraction = await extract_facts_from_contents_batch_api(
+        contents=[test_contents[0]],
+        llm_config=mock_llm_config,
         config=hindsight_config,
         pool=None,
         operation_id=None,
         schema=None,
     )
 
-    assert len(facts) == 1
-    assert "Alice" in facts[0].fact_text
-    assert len(chunks) == 1
-    assert chunks[0].fact_count == 1
-    assert usage.total_tokens == 150
+    assert extraction.usage == usage
+
+
+def test_batch_result_from_chat_completion_reads_typed_content_blocks_as_text():
+    """A batch line whose content is Mistral-style typed blocks reads as its text blocks (#6758)."""
+    result = batch_result_from_chat_completion(
+        "chunk_0",
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": [
+                            {"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]},
+                            {"type": "text", "text": '{"facts": []}'},
+                        ]
+                    }
+                }
+            ]
+        },
+    )
+
+    assert result.content == '{"facts": []}'
+
+
+def test_batch_result_from_chat_completion_reads_usage_like_a_live_call():
+    """An OpenAI batch output line's usage is read like a live call's: cached prompt
+    and reasoning tokens survive, and folded reasoning is split out of output (#5487)."""
+    result = batch_result_from_chat_completion(
+        "chunk_0",
+        {
+            "choices": [{"message": {"content": '{"facts": []}'}}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "prompt_tokens_details": {"cached_tokens": 80},
+                "completion_tokens_details": {"reasoning_tokens": 20},
+            },
+        },
+    )
+
+    assert result.custom_id == "chunk_0"
+    assert result.content == '{"facts": []}'
+    assert result.error is None
+    assert result.usage.input_tokens == 100
+    assert result.usage.cached_tokens == 80
+    assert result.usage.thoughts_tokens == 20
+    assert result.usage.output_tokens == 30  # reasoning folded into completion is split out
+
+
+@pytest.mark.parametrize(
+    ("body", "error", "expected"),
+    [
+        (None, {"code": "server_error", "message": "boom"}, "boom"),
+        # A non-2xx line: the body is an error response, not an empty completion.
+        ({"error": {"message": "Invalid request parameters"}}, None, "Invalid request parameters"),
+    ],
+)
+def test_batch_result_from_chat_completion_reports_a_failed_request(body, error, expected):
+    result = batch_result_from_chat_completion("chunk_0", body, error)
+
+    assert result.content is None
+    assert result.error is not None and expected in result.error
 
 
 @pytest.mark.asyncio
@@ -288,38 +358,136 @@ async def test_batch_api_rejects_top_level_non_fact_list(mock_llm_config, test_c
     """Batch extraction records malformed top-level lists instead of crashing."""
     batch_id = "batch_malformed_list"
     mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
-    mock_llm_config._provider_impl.submit_batch = AsyncMock(return_value={"batch_id": batch_id})
-    mock_llm_config._provider_impl.get_batch_status = AsyncMock(
-        return_value={"status": "completed", "request_counts": {"total": 1, "completed": 1, "failed": 0}}
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id=batch_id, status="validating")
     )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch"))
     mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
-        return_value=[
-            {
-                "custom_id": "chunk_0",
-                "response": {
-                    "body": {
-                        "choices": [{"message": {"content": json.dumps(["not a fact dict"])}}],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
-                    }
-                },
-            }
-        ]
+        return_value=[BatchResult(custom_id="chunk_0", content=json.dumps(["not a fact dict"]), usage=_usage())]
     )
 
-    facts, chunks, usage = await extract_facts_from_contents_batch_api(
+    extraction = await extract_facts_from_contents_batch_api(
         contents=[test_contents[0]],
         llm_config=mock_llm_config,
-        agent_name="test_agent",
         config=hindsight_config,
         pool=None,
         operation_id=None,
         schema=None,
     )
+    facts = extraction.facts
+    chunks = extraction.chunks
+    usage = extraction.usage
 
     assert facts == []
     assert len(chunks) == 1
     assert chunks[0].fact_count == 0
     assert usage.total_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_batch_api_records_schema_drifted_facts_as_extraction_errors(
+    mock_llm_config, test_contents, hindsight_config
+):
+    """Issue #3708.
+
+    A fact object carrying none of the text keys means the model ignored the
+    schema. The batch API cannot re-prompt one request, so the drop has to reach
+    the operation's extraction_errors instead of only the server log. A 'what'
+    that IS present but empty is the model saying "nothing here" — stays quiet.
+    """
+    batch_id = "batch_schema_drift"
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id=batch_id, status="validating")
+    )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch"))
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[
+            BatchResult(
+                custom_id="chunk_0",
+                content=json.dumps(
+                    {
+                        "facts": [
+                            {"when": "2024", "who": "Alice", "fact_type": "world"},
+                            {"what": "", "fact_type": "world"},
+                        ]
+                    }
+                ),
+                usage=_usage(),
+            )
+        ]
+    )
+
+    recorded = []
+
+    async def _capture(pool, operation_id, schema, errors):
+        recorded.append(errors)
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._write_batch_extraction_errors",
+        side_effect=_capture,
+    ):
+        extraction = await extract_facts_from_contents_batch_api(
+            contents=[test_contents[0]],
+            llm_config=mock_llm_config,
+            config=hindsight_config,
+            pool=None,
+            operation_id=None,
+            schema=None,
+        )
+        facts = extraction.facts
+        chunks = extraction.chunks
+
+    assert facts == []
+    assert chunks[0].fact_count == 0
+    assert len(recorded) == 1
+    # Only the fact with no text key at all is an error; the empty 'what' is not.
+    assert recorded[0].count == 1
+    # The message names the keys the model DID send (#5280): the batch path cannot
+    # re-ask, so this string is all an operator gets to recognise schema drift.
+    assert recorded[0].sample == [
+        "chunk_0: fact 0 has no 'what'/'factual_core'/'text' field; keys present: fact_type, when, who"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_batch_api_records_missing_facts_key_as_extraction_error(
+    mock_llm_config, test_contents, hindsight_config
+):
+    """Issue #5582: a reply with no top-level 'facts' list is a broken envelope,
+    not an empty extraction — it must reach extraction_errors, not pass as 0 facts."""
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id="batch_no_facts_key", status="validating")
+    )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch"))
+    wrapped = {"final": {"facts": [{"what": "Alice visited Paris", "fact_type": "world"}]}}
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[BatchResult(custom_id="chunk_0", content=json.dumps(wrapped), usage=_usage())]
+    )
+
+    recorded = []
+
+    async def _capture(pool, operation_id, schema, errors):
+        recorded.append(errors)
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._write_batch_extraction_errors",
+        side_effect=_capture,
+    ):
+        extraction = await extract_facts_from_contents_batch_api(
+            contents=[test_contents[0]],
+            llm_config=mock_llm_config,
+            config=hindsight_config,
+            pool=None,
+            operation_id=None,
+            schema=None,
+        )
+
+    assert extraction.facts == []
+    assert extraction.chunks[0].fact_count == 0
+    assert len(recorded) == 1
+    assert recorded[0].sample == ["chunk_0: LLM reply had no top-level 'facts' list (dict)"]
 
 
 @pytest.mark.asyncio
@@ -354,33 +522,25 @@ async def test_batch_api_recovers_fenced_and_control_char_json(mock_llm_config, 
         json.loads(unparseable_content)
 
     mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
-    mock_llm_config._provider_impl.submit_batch = AsyncMock(return_value={"batch_id": batch_id})
-    mock_llm_config._provider_impl.get_batch_status = AsyncMock(
-        return_value={"status": "completed", "request_counts": {"total": 1, "completed": 1, "failed": 0}}
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id=batch_id, status="validating")
     )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch"))
     mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
-        return_value=[
-            {
-                "custom_id": "chunk_0",
-                "response": {
-                    "body": {
-                        "choices": [{"message": {"content": unparseable_content}}],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
-                    }
-                },
-            }
-        ]
+        return_value=[BatchResult(custom_id="chunk_0", content=unparseable_content, usage=_usage())]
     )
 
-    facts, chunks, usage = await extract_facts_from_contents_batch_api(
+    extraction = await extract_facts_from_contents_batch_api(
         contents=[test_contents[0]],
         llm_config=mock_llm_config,
-        agent_name="test_agent",
         config=hindsight_config,
         pool=None,
         operation_id=None,
         schema=None,
     )
+    facts = extraction.facts
+    chunks = extraction.chunks
+    usage = extraction.usage
 
     # The facts are recovered rather than lost.
     assert len(facts) == 1
@@ -403,33 +563,25 @@ async def test_batch_api_unparseable_json_still_records_error(mock_llm_config, t
         json.loads(unparseable_content)
 
     mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
-    mock_llm_config._provider_impl.submit_batch = AsyncMock(return_value={"batch_id": batch_id})
-    mock_llm_config._provider_impl.get_batch_status = AsyncMock(
-        return_value={"status": "completed", "request_counts": {"total": 1, "completed": 1, "failed": 0}}
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id=batch_id, status="validating")
     )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch"))
     mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
-        return_value=[
-            {
-                "custom_id": "chunk_0",
-                "response": {
-                    "body": {
-                        "choices": [{"message": {"content": unparseable_content}}],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
-                    }
-                },
-            }
-        ]
+        return_value=[BatchResult(custom_id="chunk_0", content=unparseable_content, usage=_usage())]
     )
 
-    facts, chunks, usage = await extract_facts_from_contents_batch_api(
+    extraction = await extract_facts_from_contents_batch_api(
         contents=[test_contents[0]],
         llm_config=mock_llm_config,
-        agent_name="test_agent",
         config=hindsight_config,
         pool=None,
         operation_id=None,
         schema=None,
     )
+    facts = extraction.facts
+    chunks = extraction.chunks
+    usage = extraction.usage
 
     assert facts == []
     assert len(chunks) == 1
@@ -445,7 +597,7 @@ async def test_batch_api_crash_recovery(mock_llm_config, test_contents, hindsigh
 
     try:
         # Ensure bank exists
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         # Setup: Store batch_id in async_operations table (simulates partial execution)
         batch_id = "batch_recovered_456"
@@ -478,85 +630,64 @@ async def test_batch_api_crash_recovery(mock_llm_config, test_contents, hindsigh
 
         # Mock get_batch_status - batch already in progress
         mock_llm_config._provider_impl.get_batch_status = AsyncMock(
-            return_value={
-                "status": "completed",
-                "request_counts": {"total": 2, "completed": 2, "failed": 0},
-            }
+            return_value=_status(batch_id, total=2, completed=2)
         )
 
         # Mock retrieve_batch_results
         mock_results = [
-            {
-                "custom_id": "chunk_0",
-                "response": {
-                    "body": {
-                        "choices": [
+            BatchResult(
+                custom_id="chunk_0",
+                content=json.dumps(
+                    {
+                        "facts": [
                             {
-                                "message": {
-                                    "content": json.dumps(
-                                        {
-                                            "facts": [
-                                                {
-                                                    "what": "Alice is a senior software engineer",
-                                                    "when": "present",
-                                                    "where": "TechCorp",
-                                                    "who": "Alice",
-                                                    "why": "Background",
-                                                    "fact_type": "world",
-                                                    "fact_kind": "conversation",
-                                                }
-                                            ]
-                                        }
-                                    )
-                                }
+                                "what": "Alice is a senior software engineer",
+                                "when": "present",
+                                "where": "TechCorp",
+                                "who": "Alice",
+                                "why": "Background",
+                                "fact_type": "world",
+                                "fact_kind": "conversation",
                             }
-                        ],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                        ]
                     }
-                },
-            },
-            {
-                "custom_id": "chunk_1",
-                "response": {
-                    "body": {
-                        "choices": [
+                ),
+                usage=_usage(),
+            ),
+            BatchResult(
+                custom_id="chunk_1",
+                content=json.dumps(
+                    {
+                        "facts": [
                             {
-                                "message": {
-                                    "content": json.dumps(
-                                        {
-                                            "facts": [
-                                                {
-                                                    "what": "Bob is a junior developer",
-                                                    "when": "last month",
-                                                    "where": "team",
-                                                    "who": "Bob",
-                                                    "why": "New member",
-                                                    "fact_type": "world",
-                                                    "fact_kind": "conversation",
-                                                }
-                                            ]
-                                        }
-                                    )
-                                }
+                                "what": "Bob is a junior developer",
+                                "when": "last month",
+                                "where": "team",
+                                "who": "Bob",
+                                "why": "New member",
+                                "fact_type": "world",
+                                "fact_kind": "conversation",
                             }
-                        ],
-                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                        ]
                     }
-                },
-            },
+                ),
+                usage=_usage(),
+            ),
         ]
         mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(return_value=mock_results)
 
         # Call batch API extraction with operation_id (crash recovery scenario)
-        facts, chunks, usage = await extract_facts_from_contents_batch_api(
+        extraction = await extract_facts_from_contents_batch_api(
             contents=test_contents,
             llm_config=mock_llm_config,
-            agent_name="test_agent",
             config=hindsight_config,
             pool=pool,
             operation_id=operation_id,  # Provides crash recovery context
             schema=schema,
         )
+        facts = extraction.facts
+        chunks = extraction.chunks
+        usage = extraction.usage
 
         # Verify results
         assert len(facts) == 2, "Should extract 2 facts after recovery"
@@ -589,7 +720,7 @@ async def test_batch_api_records_non_fatal_extraction_errors(
     operation_id = str(uuid.uuid4())
 
     try:
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
         pool = memory._pool
         schema = request_context.tenant_id
 
@@ -608,56 +739,47 @@ async def test_batch_api_records_non_fatal_extraction_errors(
 
         batch_id = "batch_partial_errors"
         mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
-        mock_llm_config._provider_impl.submit_batch = AsyncMock(return_value={"batch_id": batch_id})
+        mock_llm_config._provider_impl.submit_batch = AsyncMock(
+            return_value=BatchSubmission(batch_id=batch_id, status="validating")
+        )
         mock_llm_config._provider_impl.get_batch_status = AsyncMock(
-            return_value={
-                "status": "completed",
-                "request_counts": {"total": 2, "completed": 2, "failed": 0},
-            }
+            return_value=_status(batch_id, total=2, completed=2)
         )
         mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
             return_value=[
-                {
-                    "custom_id": "chunk_0",
-                    "response": {
-                        "body": {
-                            "choices": [
+                BatchResult(
+                    custom_id="chunk_0",
+                    content=json.dumps(
+                        {
+                            "facts": [
                                 {
-                                    "message": {
-                                        "content": json.dumps(
-                                            {
-                                                "facts": [
-                                                    {
-                                                        "what": "Alice is a senior software engineer",
-                                                        "when": "present",
-                                                        "where": "TechCorp",
-                                                        "who": "Alice",
-                                                        "why": "Background",
-                                                        "fact_type": "world",
-                                                        "fact_kind": "conversation",
-                                                    }
-                                                ]
-                                            }
-                                        )
-                                    }
+                                    "what": "Alice is a senior software engineer",
+                                    "when": "present",
+                                    "where": "TechCorp",
+                                    "who": "Alice",
+                                    "why": "Background",
+                                    "fact_type": "world",
+                                    "fact_kind": "conversation",
                                 }
-                            ],
-                            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                            ]
                         }
-                    },
-                }
+                    ),
+                    usage=_usage(),
+                )
             ]
         )
 
-        facts, chunks, usage = await extract_facts_from_contents_batch_api(
+        extraction = await extract_facts_from_contents_batch_api(
             contents=test_contents,
             llm_config=mock_llm_config,
-            agent_name="test_agent",
             config=hindsight_config,
             pool=pool,
             operation_id=operation_id,
             schema=schema,
         )
+        facts = extraction.facts
+        chunks = extraction.chunks
+        usage = extraction.usage
 
         assert len(facts) == 1
         assert len(chunks) == 2
@@ -696,7 +818,6 @@ async def test_batch_api_raises_for_unsupported_provider(mock_llm_config, test_c
         await extract_facts_from_contents_batch_api(
             contents=test_contents,
             llm_config=mock_llm_config,
-            agent_name="test_agent",
             config=hindsight_config,
             pool=None,
             operation_id=None,
@@ -714,7 +835,7 @@ async def test_worker_batch_recovery(memory, request_context):
 
     try:
         # Ensure bank exists
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
 
         pool = memory._pool
         schema = request_context.tenant_id
@@ -803,35 +924,25 @@ async def test_batch_api_via_extract_facts_from_contents(
         # Mock batch API support
         mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
         mock_llm_config._provider_impl.submit_batch = AsyncMock(
-            return_value={"batch_id": "batch_123", "status": "validating", "request_counts": {}}
+            return_value=BatchSubmission(batch_id="batch_123", status="validating")
         )
-        mock_llm_config._provider_impl.get_batch_status = AsyncMock(
-            return_value={"status": "completed", "request_counts": {"total": 1, "completed": 1, "failed": 0}}
-        )
+        mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch"))
         mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
-            return_value=[
-                {
-                    "custom_id": "chunk_0",
-                    "response": {
-                        "body": {
-                            "choices": [{"message": {"content": json.dumps({"facts": []})}}],
-                            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-                        }
-                    },
-                }
-            ]
+            return_value=[BatchResult(custom_id="chunk_0", content=json.dumps({"facts": []}), usage=_usage(10, 5))]
         )
 
         # Call main extract_facts_from_contents (should route to batch API)
-        facts, chunks, usage = await extract_facts_from_contents(
+        extraction = await extract_facts_from_contents(
             contents=test_contents,
             llm_config=mock_llm_config,
-            agent_name="test_agent",
             config=hindsight_config,
             pool=None,
             operation_id=None,
             schema=None,
         )
+        facts = extraction.facts
+        chunks = extraction.chunks
+        usage = extraction.usage
 
         # Verify batch API was called
         mock_llm_config._provider_impl.submit_batch.assert_called_once()
@@ -844,3 +955,143 @@ async def test_batch_api_via_extract_facts_from_contents(
             await memory.delete_bank(bank_id, request_context=request_context)
         except Exception:
             pass
+
+
+@pytest.mark.asyncio
+async def test_batch_api_sanitizes_model_authored_text(mock_llm_config, hindsight_config):
+    """Batch results bypass ``LLMProvider.call``, so they need their own scrub (#3729).
+
+    A model can write ``\\udXXX`` in any string field of a batch response. The raw
+    JSONL carries harmless ASCII; the surrogate is born when the batch path parses it,
+    and from there the fact text and the entity names go straight to the embedder,
+    the reranker and an asyncpg bind.
+    """
+    batch_id = "batch_surrogate"
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id=batch_id, status="validating")
+    )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch"))
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[
+            BatchResult(
+                custom_id="chunk_0",
+                content='{"facts": [{"what": "Alex laughed \ud83d", "when": "N/A", '
+                '"where": "N/A", "who": "Alex", "why": "N/A", "fact_type": "world", '
+                '"fact_kind": "conversation", "entities": ["Al\ud83dex"]}]}',
+                usage=_usage(10, 5),
+            )
+        ]
+    )
+
+    extraction = await extract_facts_from_contents_batch_api(
+        contents=[RetainContent(content="Alex laughed at the joke.")],
+        llm_config=mock_llm_config,
+        config=hindsight_config,
+        pool=None,
+        operation_id=None,
+        schema=None,
+    )
+    facts = extraction.facts
+
+    assert len(facts) == 1
+    assert facts[0].fact_text.encode("utf-8")  # raised UnicodeEncodeError before the fix
+    assert "Alex laughed" in facts[0].fact_text
+    assert facts[0].entities == ["Alex"]
+
+
+def _one_fact(what: str) -> str:
+    return json.dumps({"facts": [{"what": what, "fact_type": "world", "fact_kind": "conversation"}]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_first", [True, False])
+async def test_batch_api_rejects_duplicate_and_unexpected_custom_ids(
+    mock_llm_config, test_contents, hindsight_config, error_first
+):
+    """Issue #6439: a custom_id returned twice is ambiguous — whichever comes last must not
+    decide the chunk's facts. It, and any id nobody asked for, is an extraction error, while
+    a sibling chunk with exactly one result is still kept."""
+    duplicates = [
+        BatchResult(custom_id="chunk_0", error="server_error"),
+        BatchResult(custom_id="chunk_0", content=_one_fact("Alice visited Paris"), usage=_usage()),
+    ]
+    if not error_first:
+        duplicates.reverse()
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id="batch_dupes", status="validating")
+    )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(return_value=_status("batch_dupes"))
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[
+            *duplicates,
+            BatchResult(custom_id="chunk_1", content=_one_fact("Bob lives in Rome"), usage=_usage()),
+            BatchResult(custom_id="chunk_99", content=_one_fact("Nobody asked for this"), usage=_usage()),
+        ]
+    )
+
+    recorded = []
+
+    async def _capture(pool, operation_id, schema, errors):
+        recorded.append(errors)
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._write_batch_extraction_errors",
+        side_effect=_capture,
+    ):
+        extraction = await extract_facts_from_contents_batch_api(
+            contents=test_contents,
+            llm_config=mock_llm_config,
+            config=hindsight_config,
+            pool=None,
+            operation_id=None,
+            schema=None,
+        )
+
+    assert len(extraction.facts) == 1
+    assert "Bob" in extraction.facts[0].fact_text
+    assert extraction.chunks[0].fact_count == 0
+    assert extraction.chunks[1].fact_count == 1
+    assert len(recorded) == 1
+    assert sorted(recorded[0].sample) == [
+        "chunk_0: provider returned 2 results for this request",
+        "chunk_99: provider returned a result for a request that was never sent",
+    ]
+
+
+async def test_batch_api_labels_a_cut_chunk_with_its_place_in_the_document(mock_llm_config, hindsight_config):
+    """A chunk already cut from a longer document keeps its place in the prompt, not "1/1" (#7305)."""
+    mock_llm_config._provider_impl.supports_batch_api = AsyncMock(return_value=True)
+    mock_llm_config._provider_impl.submit_batch = AsyncMock(
+        return_value=BatchSubmission(batch_id="batch_label", status="validating")
+    )
+    mock_llm_config._provider_impl.get_batch_status = AsyncMock(
+        return_value=_status("batch_label", total=2, completed=2)
+    )
+    mock_llm_config._provider_impl.retrieve_batch_results = AsyncMock(
+        return_value=[
+            BatchResult(custom_id=f"chunk_{i}", content=json.dumps({"facts": []}), usage=_usage()) for i in range(2)
+        ]
+    )
+    event_date = datetime(2024, 1, 15, tzinfo=timezone.utc)
+    contents = [
+        RetainContent(
+            content="Step 9: test the level.", event_date=event_date, document_chunk_index=2, document_chunk_count=5
+        ),
+        RetainContent(content="Alice moved to Rome.", event_date=event_date),
+    ]
+
+    await extract_facts_from_contents_batch_api(
+        contents=contents,
+        llm_config=mock_llm_config,
+        config=hindsight_config,
+        pool=None,
+        operation_id=None,
+        schema=None,
+    )
+
+    requests = mock_llm_config._provider_impl.submit_batch.call_args.args[0]
+    user_messages = [r.body["messages"][-1]["content"] for r in requests]
+    assert "Chunk: 3/5" in user_messages[0]
+    assert "Chunk: 1/1" in user_messages[1]

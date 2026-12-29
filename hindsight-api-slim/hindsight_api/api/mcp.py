@@ -4,21 +4,34 @@ import json
 import logging
 import os
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 from fastmcp import FastMCP
+from starlette.applications import Starlette
 
 from hindsight_api import MemoryEngine
 from hindsight_api import __version__ as HINDSIGHT_VERSION
 from hindsight_api.api.passthrough_headers import collect_passthrough_headers
-from hindsight_api.config import DEFAULT_MCP_RECALL_DESCRIPTION, DEFAULT_MCP_RETAIN_DESCRIPTION, _get_raw_config
-from hindsight_api.engine.memory_engine import _current_schema
+from hindsight_api.config import (
+    DEFAULT_MCP_RECALL_DESCRIPTION,
+    DEFAULT_MCP_RETAIN_DESCRIPTION,
+    _get_raw_config,
+    get_config,
+)
 from hindsight_api.extensions import MCPExtension, load_extension
 from hindsight_api.extensions.tenant import AuthenticationError
-from hindsight_api.mcp_tools import _ALL_TOOLS, MCPToolsConfig, register_mcp_tools
+from hindsight_api.mcp_tools import (
+    _ALL_TOOLS,
+    _KNOWLEDGE_TOOLS,
+    MCPToolsConfig,
+    canonical_tool_names,
+    register_mcp_tools,
+)
 from hindsight_api.models import RequestContext
+from hindsight_api.schema_context import _current_schema
 
-# Configure logging from HINDSIGHT_API_LOG_LEVEL environment variable
-_log_level_str = os.environ.get("HINDSIGHT_API_LOG_LEVEL", "info").lower()
+# Configure logging from the resolved config (HINDSIGHT_API_LOG_LEVEL).
+_log_level_str = get_config().log_level.lower()
 _log_level_map = {
     "critical": logging.CRITICAL,
     "error": logging.ERROR,
@@ -38,7 +51,7 @@ DEFAULT_BANK_ID = os.environ.get("HINDSIGHT_MCP_BANK_ID", "default")
 
 # Legacy MCP authentication token (for backwards compatibility)
 # If set, this token is checked first before TenantExtension auth
-MCP_AUTH_TOKEN = os.environ.get("HINDSIGHT_API_MCP_AUTH_TOKEN")
+MCP_AUTH_TOKEN = get_config().mcp_auth_token
 
 # Context variable to hold the current bank_id
 _current_bank_id: ContextVar[str | None] = ContextVar("current_bank_id", default=None)
@@ -106,7 +119,7 @@ def _build_mcp_tool_descriptions(extra_instructions: str | None) -> tuple[str | 
     return DEFAULT_MCP_RETAIN_DESCRIPTION + suffix, DEFAULT_MCP_RECALL_DESCRIPTION + suffix
 
 
-def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True) -> FastMCP:
+def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True, knowledge_bank: bool = False) -> FastMCP:
     """
     Create and configure the Hindsight MCP server.
 
@@ -114,6 +127,8 @@ def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True) -> FastMCP:
         memory: MemoryEngine instance (required)
         multi_bank: If True, expose all tools with bank_id parameters (default).
                    If False, only expose bank-scoped tools without bank_id parameters.
+        knowledge_bank: With multi_bank False, serve one knowledge bank (/mcp/kb/{bank_id}/)
+                   instead of one memory bank: only the knowledge-bank tools.
 
     Returns:
         Configured FastMCP server instance
@@ -130,6 +145,7 @@ def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True) -> FastMCP:
             "recall",
             "reflect",
             "list_mental_models",
+            "search_mental_models",
             "get_mental_model",
             "create_mental_model",
             "update_mental_model",
@@ -145,6 +161,7 @@ def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True) -> FastMCP:
             "invalidate_memory",
             "list_documents",
             "get_document",
+            "update_document",
             "delete_document",
             "list_operations",
             "get_operation",
@@ -154,21 +171,32 @@ def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True) -> FastMCP:
             "update_bank",
             "delete_bank",
             "clear_memories",
-            "get_knowledge_base_tree",
-            "search_knowledge_base",
-            "get_knowledge_page",
-            "create_knowledge_folder",
-            "create_knowledge_page",
-            "update_knowledge_node",
-            "delete_knowledge_node",
+            "get_page_tree",
+            "search_pages",
+            "get_page",
+            "create_page_folder",
+            "create_page",
+            "update_page_node",
+            "delete_page_node",
+            "list_sessions",
+            "search_sessions",
+            "get_session",
         }
     )
     base_tools: frozenset[str] | None = None if multi_bank else _SINGLE_BANK_TOOLS
+    if knowledge_bank and not multi_bank:
+        base_tools = _KNOWLEDGE_TOOLS - {"list_knowledge_banks", "create_knowledge_bank"}
 
     # Apply global mcp_enabled_tools filter (env-level allowlist)
     if global_config.mcp_enabled_tools is not None:
-        allowed = frozenset(global_config.mcp_enabled_tools)
+        allowed = frozenset(canonical_tool_names(global_config.mcp_enabled_tools))
         base_tools = (base_tools if base_tools is not None else _ALL_TOOLS) & allowed
+        if not base_tools:
+            logger.warning(
+                "MCP enabled-tools allowlist %s matches no built-in tool this endpoint offers; "
+                "no built-in MCP tools are registered",
+                sorted(global_config.mcp_enabled_tools),
+            )
 
     retain_description, recall_description = _build_mcp_tool_descriptions(
         getattr(global_config, "mcp_instructions", None)
@@ -183,7 +211,9 @@ def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True) -> FastMCP:
         mcp_authenticated_resolver=get_current_mcp_authenticated,  # Propagate MCP pre-auth flag
         extra_headers_resolver=get_current_extra_headers,  # Propagate allowlisted headers to extensions
         include_bank_id_param=multi_bank,
-        tools=base_tools,
+        # `set(...)`: the parameter declares a mutable set and `base_tools` is frozen. Copying is
+        # what the callee's declaration asks for, and it cannot then alias our constant.
+        tools=set(base_tools) if base_tools is not None else None,
         retain_description=retain_description,
         recall_description=recall_description,
     )
@@ -372,6 +402,8 @@ class MCPMiddleware:
         single_bank_app=None,
         multi_bank_server=None,
         single_bank_server=None,
+        knowledge_bank_app=None,
+        knowledge_bank_server=None,
     ):
         self.app = app
         self.prefix = prefix
@@ -384,6 +416,8 @@ class MCPMiddleware:
             self.single_bank_app = single_bank_app
             self.multi_bank_server = multi_bank_server
             self.single_bank_server = single_bank_server
+            self.knowledge_bank_app = knowledge_bank_app
+            self.knowledge_bank_server = knowledge_bank_server
         else:
             # Create servers internally (for direct construction / tests)
             global_config = _get_raw_config()
@@ -392,6 +426,8 @@ class MCPMiddleware:
             self.multi_bank_app = self.multi_bank_server.http_app(path="/", stateless_http=stateless)
             self.single_bank_server = create_mcp_server(memory, multi_bank=False)
             self.single_bank_app = self.single_bank_server.http_app(path="/", stateless_http=stateless)
+            self.knowledge_bank_server = create_mcp_server(memory, multi_bank=False, knowledge_bank=True)
+            self.knowledge_bank_app = self.knowledge_bank_server.http_app(path="/", stateless_http=stateless)
 
     def _get_header(self, scope: dict, name: str) -> str | None:
         """Extract a header value from ASGI scope."""
@@ -456,12 +492,23 @@ class MCPMiddleware:
         auth_api_key_id: str | None = None
         mcp_pre_authenticated = False
         if MCP_AUTH_TOKEN:
-            # Legacy authentication mode - validate against static token
+            # Legacy authentication mode - validate against static token.
+            # A 401 must carry a Bearer challenge (RFC 6750 §3), or MCP clients abort
+            # instead of falling back to discovery (#6497). No resource_metadata: this
+            # mode serves no /.well-known/oauth-protected-resource to point at. The header
+            # name is lowercase because ASGI requires it and _send_error passes names as given.
             if not auth_token:
-                await self._send_error(send, 401, "Authorization header required")
+                await self._send_error(
+                    send, 401, "Authorization header required", extra_headers={"www-authenticate": "Bearer"}
+                )
                 return
             if auth_token != MCP_AUTH_TOKEN:
-                await self._send_error(send, 401, "Invalid authentication token")
+                await self._send_error(
+                    send,
+                    401,
+                    "Invalid authentication token",
+                    extra_headers={"www-authenticate": 'Bearer error="invalid_token"'},
+                )
                 return
             # Legacy mode: mark as pre-authenticated so tenant extension won't re-validate
             tenant_context = None
@@ -490,6 +537,17 @@ class MCPMiddleware:
         bank_id_from_path = False
         new_path = path
 
+        # /kb/{bank_id}/... is one knowledge bank. Its own prefix, not a lookup of the bank's
+        # kind, so a client sees the same tools on an address whatever the bank holds. A
+        # memory bank named "kb" keeps /mcp/kb/ itself: only a further segment means a
+        # knowledge bank. (The servers speak streamable HTTP only, so there is no SSE
+        # /mcp/kb/messages path for that bank to lose.)
+        knowledge_path = False
+        kb_parts = path.split("/", 3)  # "", "kb", bank_id, rest
+        if len(kb_parts) >= 3 and kb_parts[1] == "kb" and kb_parts[2] and self.knowledge_bank_app is not None:
+            knowledge_path = True
+            path = "/" + "/".join(kb_parts[2:])
+
         # First, try to extract from path: /{bank_id}/...
         if path.startswith("/") and len(path) > 1:
             parts = path[1:].split("/", 1)
@@ -510,7 +568,33 @@ class MCPMiddleware:
         # Select the appropriate MCP app based on how bank_id was provided:
         # - Path-based bank_id → single-bank app (no bank_id param, scoped tools)
         # - Header/env bank_id → multi-bank app (bank_id param, all tools)
-        target_app = self.single_bank_app if bank_id_from_path else self.multi_bank_app
+        if knowledge_path:
+            target_app = self.knowledge_bank_app
+        else:
+            target_app = self.single_bank_app if bank_id_from_path else self.multi_bank_app
+
+        # An alias is resolved here, where the id ENTERS the process, exactly as the
+        # HTTP route class does for a routed path (see api/unknown_params.py). Doing
+        # it once at the edge means the contextvar below — and therefore every tool
+        # that reads it — only ever holds a bank's own id. The schema contextvar is
+        # already set above, which the per-schema alias lookup needs.
+        # Best-effort: a lookup that cannot run must not turn a session for a real
+        # bank into a failed connection, and an unresolved id behaves as it did
+        # before aliases existed.
+        try:
+            bank_id = await self.memory.resolve_bank_alias(
+                bank_id,
+                request_context=RequestContext(
+                    api_key=auth_token,
+                    mcp_authenticated=mcp_pre_authenticated,
+                    extra_headers=dict(passthrough_headers),
+                ),
+            )
+        except AuthenticationError:
+            # Expected on unauthenticated requests: auth rejects them later anyway.
+            logger.debug("Bank alias resolution skipped for %r: not authenticated", bank_id)
+        except Exception:
+            logger.warning("Bank alias resolution failed for %r; using it as-is", bank_id, exc_info=True)
 
         # Set bank_id, api_key, tenant_id, api_key_id, and mcp_authenticated context
         bank_id_token = _current_bank_id.set(bank_id)
@@ -542,6 +626,7 @@ class MCPMiddleware:
             # Only rewrite SSE (text/event-stream) responses to avoid corrupting tool results
             # that might contain the literal string "data: /messages".
             is_sse_response = False
+            endpoint_prefix = "/kb" if knowledge_path else ""
 
             async def send_wrapper(message):
                 nonlocal is_sse_response
@@ -554,7 +639,7 @@ class MCPMiddleware:
                     body = message.get("body", b"")
                     if body and b"/messages" in body:
                         # Rewrite /messages to /{bank_id}/messages in SSE endpoint event
-                        body = body.replace(b"data: /messages", f"data: /{bank_id}/messages".encode())
+                        body = body.replace(b"data: /messages", f"data: {endpoint_prefix}/{bank_id}/messages".encode())
                         message = {**message, "body": body}
                 await send(message)
 
@@ -609,23 +694,37 @@ class MCPMiddleware:
         )
 
 
-def create_mcp_servers(memory: MemoryEngine):
-    """Create multi-bank and single-bank MCP servers and their Starlette apps.
+@dataclass
+class MCPServers:
+    """The three MCP servers and their Starlette apps; the apps' lifespans are chained into the main app's."""
+
+    multi_bank_server: FastMCP
+    multi_bank_app: Starlette
+    single_bank_server: FastMCP
+    single_bank_app: Starlette
+    knowledge_bank_server: FastMCP
+    knowledge_bank_app: Starlette
+
+
+def create_mcp_servers(memory: MemoryEngine) -> MCPServers:
+    """Create the multi-bank, single-bank and knowledge-bank MCP servers and their Starlette apps.
 
     Returns the servers and apps separately so lifespans can be chained before
     the middleware wraps the main app.
-
-    Returns:
-        Tuple of (multi_bank_server, single_bank_server, multi_bank_app, single_bank_app)
     """
     global_config = _get_raw_config()
     stateless = global_config.mcp_stateless
 
     multi_bank_server = create_mcp_server(memory, multi_bank=True)
-    multi_bank_app = multi_bank_server.http_app(path="/", stateless_http=stateless)
-
     single_bank_server = create_mcp_server(memory, multi_bank=False)
-    single_bank_app = single_bank_server.http_app(path="/", stateless_http=stateless)
+    knowledge_bank_server = create_mcp_server(memory, multi_bank=False, knowledge_bank=True)
 
     logger.info(f"MCP servers created (stateless_http={stateless})")
-    return multi_bank_server, single_bank_server, multi_bank_app, single_bank_app
+    return MCPServers(
+        multi_bank_server=multi_bank_server,
+        multi_bank_app=multi_bank_server.http_app(path="/", stateless_http=stateless),
+        single_bank_server=single_bank_server,
+        single_bank_app=single_bank_server.http_app(path="/", stateless_http=stateless),
+        knowledge_bank_server=knowledge_bank_server,
+        knowledge_bank_app=knowledge_bank_server.http_app(path="/", stateless_http=stateless),
+    )

@@ -136,6 +136,46 @@ async def test_shared_and_distinct_document_ids_sync(memory, request_context):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["sync", "async"])
+async def test_item_without_document_id_not_absorbed(memory, request_context, queued):
+    """An item without a document_id next to ONE item that has one gets its own
+    document; it is not folded into the other item's document, whose replace
+    would otherwise delete its facts too (issue #4931). The queued and in-process
+    paths must agree."""
+    bank_id = f"test_idless_not_absorbed_{uuid.uuid4().hex}"
+    contents = [
+        {"content": "Alice works at Google", "document_id": "report-2024"},
+        {"content": "Bob loves Python"},
+    ]
+    try:
+        if queued:
+            submitted = await memory.submit_async_retain(
+                bank_id=bank_id, contents=contents, request_context=request_context
+            )
+            # SyncTaskBackend runs the children on submit.
+            await asyncio.sleep(0.1)
+            status = await memory.get_operation_status(
+                bank_id=bank_id, operation_id=submitted["operation_id"], request_context=request_context
+            )
+            assert status["status"] == "completed"
+        else:
+            result = await memory.retain_batch_async(
+                bank_id=bank_id, contents=contents, request_context=request_context
+            )
+            assert len(result) == 2
+            assert result[1]
+
+        docs = await memory.list_documents(bank_id=bank_id, request_context=request_context)
+        assert docs["total"] == 2
+
+        report = await memory.get_document("report-2024", bank_id, request_context=request_context)
+        assert "Alice works at Google" in report["original_text"]
+        assert "Bob loves Python" not in report["original_text"]
+    finally:
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
 async def test_shared_document_id_folds_sync_large_batch(memory, request_context):
     """A shared-document batch large enough to exceed the auto-split token
     threshold still folds into one document with NO lost content. Splitting one
@@ -598,11 +638,10 @@ async def test_retain_outcome_metadata_records_zero_counts(memory, request_conte
     """Completed retain operations expose explicit zero outcome counters."""
     from hindsight_api.engine.response_models import TokenUsage
     from hindsight_api.engine.retain import fact_extraction
+    from hindsight_api.engine.retain.types import ExtractionResult
 
-    async def empty_extract_facts_from_contents(
-        *args: object, **kwargs: object
-    ) -> tuple[list[object], list[object], TokenUsage]:
-        return [], [], TokenUsage()
+    async def empty_extract_facts_from_contents(*args: object, **kwargs: object) -> ExtractionResult:
+        return ExtractionResult([], [], TokenUsage())
 
     monkeypatch.setattr(fact_extraction, "extract_facts_from_contents", empty_extract_facts_from_contents)
 
@@ -634,10 +673,10 @@ async def test_all_degenerate_facts_still_persist_document_chunks(memory, reques
     """Filtering every extracted fact must not turn an extracted chunk into the zero-extraction fast path."""
     from hindsight_api.engine.response_models import TokenUsage
     from hindsight_api.engine.retain import fact_extraction
-    from hindsight_api.engine.retain.types import ChunkMetadata, ExtractedFact
+    from hindsight_api.engine.retain.types import ChunkMetadata, ExtractedFact, ExtractionResult
 
     async def degenerate_extract_facts_from_contents(contents, *_args, **_kwargs):
-        return (
+        return ExtractionResult(
             [ExtractedFact(fact_text="...", fact_type="world", content_index=0, chunk_index=0)],
             [ChunkMetadata(chunk_text=contents[0].content, fact_count=1, content_index=0, chunk_index=0)],
             TokenUsage(),
@@ -669,14 +708,16 @@ async def test_streaming_offsets_chunk_local_causal_fact_indices(memory, request
     """Causal targets from independently extracted chunks must stay within their source chunk."""
     from hindsight_api.engine.response_models import TokenUsage
     from hindsight_api.engine.retain import fact_extraction
-    from hindsight_api.engine.retain.types import CausalRelation, ChunkMetadata, ExtractedFact
+    from hindsight_api.engine.retain.types import CausalRelation, ChunkMetadata, ExtractedFact, ExtractionResult
 
     chunks = ["first-streaming-chunk", "second-streaming-chunk"]
-    monkeypatch.setattr(fact_extraction, "chunk_text", lambda *_args, **_kwargs: chunks)
+    # Patch the generator, not `chunk_text`: retain streams its chunks since #3756, and
+    # `chunk_text` is `list(iter_chunks(...))`, so this stubs both forms at once.
+    monkeypatch.setattr(fact_extraction, "iter_chunks", lambda *_args, **_kwargs: iter(chunks))
 
     async def extract_chunk_facts(contents, *_args, **_kwargs):
         chunk_text = contents[0].content
-        return (
+        return ExtractionResult(
             [
                 ExtractedFact(fact_text=f"{chunk_text} cause", fact_type="world", chunk_index=0),
                 ExtractedFact(
@@ -736,10 +777,12 @@ async def test_degenerate_fact_preserves_later_chunk_provenance(memory, request_
     """
     from hindsight_api.engine.response_models import TokenUsage
     from hindsight_api.engine.retain import fact_extraction
-    from hindsight_api.engine.retain.types import ChunkMetadata, ExtractedFact
+    from hindsight_api.engine.retain.types import ChunkMetadata, ExtractedFact, ExtractionResult
 
     chunks = ["chunk-zero-source", "chunk-one-source"]
-    monkeypatch.setattr(fact_extraction, "chunk_text", lambda *_args, **_kwargs: chunks)
+    # Patch the generator, not `chunk_text`: retain streams its chunks since #3756, and
+    # `chunk_text` is `list(iter_chunks(...))`, so this stubs both forms at once.
+    monkeypatch.setattr(fact_extraction, "iter_chunks", lambda *_args, **_kwargs: iter(chunks))
 
     real_fact_by_chunk = {chunks[0]: "chunk zero real fact", chunks[1]: "chunk one real fact"}
 
@@ -749,7 +792,7 @@ async def test_degenerate_fact_preserves_later_chunk_provenance(memory, request_
             ExtractedFact(fact_text=real_fact_by_chunk[chunk_text], fact_type="world", chunk_index=0),
             ExtractedFact(fact_text="...", fact_type="world", chunk_index=0),
         ]
-        return (
+        return ExtractionResult(
             facts,
             [ChunkMetadata(chunk_text=chunk_text, fact_count=len(facts), content_index=0, chunk_index=0)],
             TokenUsage(),
@@ -1208,6 +1251,66 @@ async def test_request_context_retry_count_propagated_to_validator(memory_no_llm
     }
     await memory_no_llm_verify._handle_batch_retain(task_dict_no_retry)
     assert captured["retry_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_request_context_operation_id_propagated_to_validator(memory_no_llm_verify, request_context):
+    """_handle_batch_retain forwards the task's _operation_id as
+    RequestContext.operation_id, so a validator can act on the exact operation
+    it is deciding about. Missing (a direct, non-worker call) surfaces as None.
+    """
+    from hindsight_api.extensions import (
+        OperationValidatorExtension,
+        RecallContext,
+        ReflectContext,
+        RetainContext,
+        ValidationResult,
+    )
+
+    captured: dict[str, str | None] = {}
+
+    class CapturingValidator(OperationValidatorExtension):
+        def __init__(self):
+            super().__init__({})
+
+        async def validate_retain(self, ctx: RetainContext) -> ValidationResult:
+            captured["operation_id"] = ctx.request_context.operation_id
+            return ValidationResult.accept()
+
+        async def validate_recall(self, ctx: RecallContext) -> ValidationResult:
+            return ValidationResult.accept()
+
+        async def validate_reflect(self, ctx: ReflectContext) -> ValidationResult:
+            return ValidationResult.accept()
+
+    memory_no_llm_verify._operation_validator = CapturingValidator()
+
+    bank_id = f"test-opid-propagate-{uuid.uuid4().hex[:8]}"
+    pool = await memory_no_llm_verify._get_pool()
+    await _ensure_bank(pool, bank_id)
+
+    operation_id = str(uuid.uuid4())
+    await memory_no_llm_verify._handle_batch_retain(
+        {
+            "type": "batch_retain",
+            "bank_id": bank_id,
+            "contents": [{"content": "operation-id propagate test"}],
+            "_tenant_id": "default",
+            "_operation_id": operation_id,
+        }
+    )
+    assert captured["operation_id"] == operation_id
+
+    captured.clear()
+    await memory_no_llm_verify._handle_batch_retain(
+        {
+            "type": "batch_retain",
+            "bank_id": bank_id,
+            "contents": [{"content": "operation-id propagate default test"}],
+            "_tenant_id": "default",
+        }
+    )
+    assert captured["operation_id"] is None
 
 
 @pytest.mark.asyncio
@@ -1703,3 +1806,132 @@ async def test_multi_document_batch_does_not_misattribute_document_id(memory, re
     # parent nor the child resolves to a single document_id.
     assert ops, "expected operations for the batch"
     assert all(op["document_id"] is None for op in ops)
+
+
+# --- NUL / lone surrogate in a queued item (PR #3908) ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_retain_survives_nul_and_surrogate_in_any_field(memory, request_context, monkeypatch):
+    """A queued item carrying U+0000 must be stored, not 500 on the jsonb INSERT.
+
+    ``submit_async_retain`` serializes the whole item into
+    ``async_operations.task_payload::jsonb``. PostgreSQL stores U+0000 in neither
+    ``text`` nor ``jsonb`` and asyncpg cannot UTF-8-encode a lone surrogate, so
+    before the ingress scrub one such character *anywhere* in the item — content,
+    a tag, a nested metadata value, even a metadata key — aborted that INSERT with
+    ``UntranslatableCharacterError``. The request returned 500 and the memory was
+    never queued; the failure is deterministic for that payload, so a retrying
+    client re-sent it forever.
+    """
+    nul = "\u0000"
+    surrogate = "\ud83d"
+
+    bank_id = f"test_nul_payload_{uuid.uuid4().hex[:8]}"
+    pool = await memory._get_pool()
+    await _ensure_bank(pool, bank_id)
+
+    # Structural assertion on the committed rows — no need to drive the pipeline.
+    async def noop_submit_task(_task_dict):
+        return None
+
+    monkeypatch.setattr(memory._task_backend, "submit_task", noop_submit_task)
+
+    document_id = f"doc-{uuid.uuid4().hex[:8]}"
+    result = await memory.submit_async_retain(
+        bank_id=bank_id,
+        contents=[
+            {
+                "content": f"Alice{nul} joined the {surrogate}team.",
+                "context": f"team{nul} meeting",
+                "document_id": f"{document_id}{nul}",
+                "metadata": {f"so{nul}urce": f"sl{nul}ack", "nested": [f"a{nul}b"]},
+                "tags": [f"te{nul}am"],
+            }
+        ],
+        document_tags=[f"batch{nul}"],
+        request_context=request_context,
+    )
+
+    assert result["operation_id"]
+
+    # Read the committed row directly: the assertion is about what reached the
+    # jsonb column, which no engine read method exposes (the surrounding tests in
+    # this file inspect task_payload the same way).
+    children = await pool.fetch(
+        """
+        SELECT task_payload
+        FROM async_operations
+        WHERE bank_id = $1 AND operation_type = 'retain'
+        """,
+        bank_id,
+    )
+    assert len(children) == 1
+    payload = children[0]["task_payload"]
+    payload = json.loads(payload) if isinstance(payload, str) else payload
+
+    item = payload["contents"][0]
+    assert item["content"] == "Alice joined the team."
+    assert item["context"] == "team meeting"
+    assert item["document_id"] == document_id
+    assert item["metadata"] == {"source": "slack", "nested": ["ab"]}
+    assert item["tags"] == ["team"]
+    assert payload["document_tags"] == ["batch"]
+    # Nothing hostile may remain anywhere in the round-tripped payload.
+    assert nul not in json.dumps(payload)
+    assert surrogate not in json.dumps(payload)
+
+
+# ── retrying a deferred operation runs it now ───────────────────────────────
+# A provider can report a quota reset days out (#5684). Retry is the user's way
+# to run a parked operation now instead of waiting out a stale window.
+
+
+@pytest.mark.asyncio
+async def test_retry_deferred_operation_clears_next_retry_at(memory, request_context):
+    from hindsight_api.engine.db_utils import acquire_with_retry
+
+    bank_id = f"retry-deferred-{uuid.uuid4().hex[:8]}"
+    op_id = uuid.uuid4()
+    backend = await memory._get_backend()
+    async with acquire_with_retry(backend) as conn:
+        await conn.execute("INSERT INTO banks (bank_id, name) VALUES ($1, $1)", bank_id)
+        await conn.execute(
+            "INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, next_retry_at) "
+            "VALUES ($1, $2, 'retain', 'pending', $3::jsonb, NOW() + INTERVAL '3 days')",
+            op_id,
+            bank_id,
+            json.dumps({"contents": []}),
+        )
+
+    result = await memory.retry_operation(bank_id, str(op_id), request_context=request_context)
+    assert result["success"] is True
+
+    async with acquire_with_retry(backend) as conn:
+        row = await conn.fetchrow("SELECT status, next_retry_at FROM async_operations WHERE operation_id = $1", op_id)
+    assert row["status"] == "pending"
+    assert row["next_retry_at"] is None, "retry must release the park so a worker claims it now"
+
+
+@pytest.mark.asyncio
+async def test_retry_queued_operation_is_rejected(memory, request_context):
+    # A plain queued op (no future next_retry_at) is not deferred: nothing to do.
+    from hindsight_api.engine.db_utils import acquire_with_retry
+    from hindsight_api.extensions import OperationValidationError
+
+    bank_id = f"retry-deferred-{uuid.uuid4().hex[:8]}"
+    op_id = uuid.uuid4()
+    backend = await memory._get_backend()
+    async with acquire_with_retry(backend) as conn:
+        await conn.execute("INSERT INTO banks (bank_id, name) VALUES ($1, $1)", bank_id)
+        await conn.execute(
+            "INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload) "
+            "VALUES ($1, $2, 'retain', 'pending', $3::jsonb)",
+            op_id,
+            bank_id,
+            json.dumps({"contents": []}),
+        )
+
+    with pytest.raises(OperationValidationError) as exc:
+        await memory.retry_operation(bank_id, str(op_id), request_context=request_context)
+    assert exc.value.status_code == 409

@@ -11,9 +11,15 @@ import type {
   AddBankBackgroundData,
   AddBankBackgroundErrors,
   AddBankBackgroundResponses,
+  AppendSessionData,
+  AppendSessionErrors,
+  AppendSessionResponses,
   AuditLogStatsData,
   AuditLogStatsErrors,
   AuditLogStatsResponses,
+  CancelKnowledgeBankOperationData,
+  CancelKnowledgeBankOperationErrors,
+  CancelKnowledgeBankOperationResponses,
   CancelOperationData,
   CancelOperationErrors,
   CancelOperationResponses,
@@ -29,9 +35,18 @@ import type {
   ClearObservationsData,
   ClearObservationsErrors,
   ClearObservationsResponses,
+  CloneBankData,
+  CloneBankErrors,
+  CloneBankResponses,
+  CreateBankAliasData,
+  CreateBankAliasErrors,
+  CreateBankAliasResponses,
   CreateDirectiveData,
   CreateDirectiveErrors,
   CreateDirectiveResponses,
+  CreateKnowledgeBankData,
+  CreateKnowledgeBankErrors,
+  CreateKnowledgeBankResponses,
   CreateKnowledgeFolderData,
   CreateKnowledgeFolderErrors,
   CreateKnowledgeFolderResponses,
@@ -44,9 +59,18 @@ import type {
   CreateOrUpdateBankData,
   CreateOrUpdateBankErrors,
   CreateOrUpdateBankResponses,
+  CreatePageData,
+  CreatePageErrors,
+  CreatePageFolderData,
+  CreatePageFolderErrors,
+  CreatePageFolderResponses,
+  CreatePageResponses,
   CreateWebhookData,
   CreateWebhookErrors,
   CreateWebhookResponses,
+  DeleteBankAliasData,
+  DeleteBankAliasErrors,
+  DeleteBankAliasResponses,
   DeleteBankData,
   DeleteBankErrors,
   DeleteBankResponses,
@@ -56,6 +80,18 @@ import type {
   DeleteDocumentData,
   DeleteDocumentErrors,
   DeleteDocumentResponses,
+  DeleteDocumentsData,
+  DeleteDocumentsErrors,
+  DeleteDocumentsResponses,
+  DeleteKnowledgeBankData,
+  DeleteKnowledgeBankErrors,
+  DeleteKnowledgeBankOperationData,
+  DeleteKnowledgeBankOperationErrors,
+  DeleteKnowledgeBankOperationResponses,
+  DeleteKnowledgeBankResponses,
+  DeleteKnowledgeDocumentData,
+  DeleteKnowledgeDocumentErrors,
+  DeleteKnowledgeDocumentResponses,
   DeleteKnowledgeNodeData,
   DeleteKnowledgeNodeErrors,
   DeleteKnowledgeNodeResponses,
@@ -65,6 +101,12 @@ import type {
   DeleteOperationData,
   DeleteOperationErrors,
   DeleteOperationResponses,
+  DeletePageNodeData,
+  DeletePageNodeErrors,
+  DeletePageNodeResponses,
+  DeleteSessionData,
+  DeleteSessionErrors,
+  DeleteSessionResponses,
   DeleteWebhookData,
   DeleteWebhookErrors,
   DeleteWebhookResponses,
@@ -80,6 +122,9 @@ import type {
   ExportBankTemplateData,
   ExportBankTemplateErrors,
   ExportBankTemplateResponses,
+  ExportBankTransferData,
+  ExportBankTransferErrors,
+  ExportBankTransferResponses,
   ExportDocumentsData,
   ExportDocumentsErrors,
   ExportDocumentsResponses,
@@ -89,12 +134,21 @@ import type {
   ExportKnowledgeBaseData,
   ExportKnowledgeBaseErrors,
   ExportKnowledgeBaseResponses,
+  ExportPagesData,
+  ExportPagesErrors,
+  ExportPagesResponses,
   FileRetainData,
   FileRetainErrors,
   FileRetainResponses,
   GetAgentStatsData,
   GetAgentStatsErrors,
   GetAgentStatsResponses,
+  GetAuditLogData,
+  GetAuditLogErrors,
+  GetAuditLogResponses,
+  GetBankAttachmentData,
+  GetBankAttachmentErrors,
+  GetBankAttachmentResponses,
   GetBankConfigData,
   GetBankConfigErrors,
   GetBankConfigResponses,
@@ -111,6 +165,9 @@ import type {
   GetDirectiveResponses,
   GetDocumentData,
   GetDocumentErrors,
+  GetDocumentHistoryData,
+  GetDocumentHistoryErrors,
+  GetDocumentHistoryResponses,
   GetDocumentResponses,
   GetEntityData,
   GetEntityErrors,
@@ -121,14 +178,41 @@ import type {
   GetGraphData,
   GetGraphErrors,
   GetGraphResponses,
+  GetKnowledgeBankConfigData,
+  GetKnowledgeBankConfigErrors,
+  GetKnowledgeBankConfigResponses,
+  GetKnowledgeBankData,
+  GetKnowledgeBankErrors,
+  GetKnowledgeBankOperationData,
+  GetKnowledgeBankOperationErrors,
+  GetKnowledgeBankOperationResponses,
+  GetKnowledgeBankResponses,
+  GetKnowledgeBankTimeseriesData,
+  GetKnowledgeBankTimeseriesErrors,
+  GetKnowledgeBankTimeseriesResponses,
   GetKnowledgeBaseTreeData,
   GetKnowledgeBaseTreeErrors,
   GetKnowledgeBaseTreeResponses,
+  GetKnowledgeDocumentData,
+  GetKnowledgeDocumentErrors,
+  GetKnowledgeDocumentFileData,
+  GetKnowledgeDocumentFileErrors,
+  GetKnowledgeDocumentFileResponses,
+  GetKnowledgeDocumentResponses,
   GetKnowledgePageData,
   GetKnowledgePageErrors,
   GetKnowledgePageResponses,
+  GetKnowledgePassageMediaData,
+  GetKnowledgePassageMediaErrors,
+  GetKnowledgePassageMediaResponses,
   GetLivenessData,
   GetLivenessResponses,
+  GetLlmRequestData,
+  GetLlmRequestErrors,
+  GetLlmRequestResponses,
+  GetMemoriesData,
+  GetMemoriesErrors,
+  GetMemoriesResponses,
   GetMemoriesTimeseriesData,
   GetMemoriesTimeseriesErrors,
   GetMemoriesTimeseriesResponses,
@@ -144,11 +228,29 @@ import type {
   GetObservationHistoryData,
   GetObservationHistoryErrors,
   GetObservationHistoryResponses,
+  GetObservationTreeData,
+  GetObservationTreeErrors,
+  GetObservationTreeResponses,
   GetOperationStatusData,
   GetOperationStatusErrors,
   GetOperationStatusResponses,
+  GetPageData,
+  GetPageErrors,
+  GetPageResponses,
+  GetPageTreeData,
+  GetPageTreeErrors,
+  GetPageTreeResponses,
   GetReadinessData,
   GetReadinessResponses,
+  GetSessionActivityData,
+  GetSessionActivityErrors,
+  GetSessionActivityResponses,
+  GetSessionData,
+  GetSessionErrors,
+  GetSessionResponses,
+  GetStatsSummaryData,
+  GetStatsSummaryErrors,
+  GetStatsSummaryResponses,
   GetVersionData,
   GetVersionResponses,
   HealthEndpointHealthGetData,
@@ -156,12 +258,27 @@ import type {
   ImportBankTemplateData,
   ImportBankTemplateErrors,
   ImportBankTemplateResponses,
+  ImportBankTransferData,
+  ImportBankTransferErrors,
+  ImportBankTransferResponses,
   ImportDocumentsData,
   ImportDocumentsErrors,
   ImportDocumentsResponses,
+  IngestKnowledgeFilesData,
+  IngestKnowledgeFilesErrors,
+  IngestKnowledgeFilesResponses,
+  IngestKnowledgeTextsData,
+  IngestKnowledgeTextsErrors,
+  IngestKnowledgeTextsResponses,
+  InvalidateMemoriesData,
+  InvalidateMemoriesErrors,
+  InvalidateMemoriesResponses,
   ListAuditLogsData,
   ListAuditLogsErrors,
   ListAuditLogsResponses,
+  ListBankAliasesData,
+  ListBankAliasesErrors,
+  ListBankAliasesResponses,
   ListBanksData,
   ListBanksErrors,
   ListBanksResponses,
@@ -177,6 +294,18 @@ import type {
   ListEntitiesData,
   ListEntitiesErrors,
   ListEntitiesResponses,
+  ListKnowledgeBankOperationsData,
+  ListKnowledgeBankOperationsErrors,
+  ListKnowledgeBankOperationsResponses,
+  ListKnowledgeBanksData,
+  ListKnowledgeBanksErrors,
+  ListKnowledgeBanksResponses,
+  ListKnowledgeBankTagsData,
+  ListKnowledgeBankTagsErrors,
+  ListKnowledgeBankTagsResponses,
+  ListKnowledgeDocumentsData,
+  ListKnowledgeDocumentsErrors,
+  ListKnowledgeDocumentsResponses,
   ListLlmRequestsData,
   ListLlmRequestsErrors,
   ListLlmRequestsResponses,
@@ -192,6 +321,12 @@ import type {
   ListOperationsData,
   ListOperationsErrors,
   ListOperationsResponses,
+  ListSessionsData,
+  ListSessionsErrors,
+  ListSessionsResponses,
+  ListSessionTurnsData,
+  ListSessionTurnsErrors,
+  ListSessionTurnsResponses,
   ListTagsData,
   ListTagsErrors,
   ListTagsResponses,
@@ -206,6 +341,12 @@ import type {
   LlmRequestStatsResponses,
   MetricsEndpointMetricsGetData,
   MetricsEndpointMetricsGetResponses,
+  PreviewConsolidationStrategiesData,
+  PreviewConsolidationStrategiesErrors,
+  PreviewConsolidationStrategiesResponses,
+  PreviewPromptData,
+  PreviewPromptErrors,
+  PreviewPromptResponses,
   RecallMemoriesData,
   RecallMemoriesErrors,
   RecallMemoriesResponses,
@@ -227,15 +368,36 @@ import type {
   ResetBankConfigData,
   ResetBankConfigErrors,
   ResetBankConfigResponses,
+  ResetKnowledgeBankConfigData,
+  ResetKnowledgeBankConfigErrors,
+  ResetKnowledgeBankConfigResponses,
   RetainMemoriesData,
   RetainMemoriesErrors,
   RetainMemoriesResponses,
+  RetryKnowledgeBankOperationData,
+  RetryKnowledgeBankOperationErrors,
+  RetryKnowledgeBankOperationResponses,
   RetryOperationData,
   RetryOperationErrors,
   RetryOperationResponses,
+  SearchKnowledgeBankData,
+  SearchKnowledgeBankErrors,
+  SearchKnowledgeBankResponses,
   SearchKnowledgeBaseData,
   SearchKnowledgeBaseErrors,
   SearchKnowledgeBaseResponses,
+  SearchMentalModelsData,
+  SearchMentalModelsErrors,
+  SearchMentalModelsResponses,
+  SearchPagesData,
+  SearchPagesErrors,
+  SearchPagesResponses,
+  SearchSessionsData,
+  SearchSessionsErrors,
+  SearchSessionsResponses,
+  SetBankAliasPrimaryData,
+  SetBankAliasPrimaryErrors,
+  SetBankAliasPrimaryResponses,
   TestBankLlmData,
   TestBankLlmErrors,
   TestBankLlmResponses,
@@ -257,6 +419,9 @@ import type {
   UpdateDocumentData,
   UpdateDocumentErrors,
   UpdateDocumentResponses,
+  UpdateKnowledgeBankConfigData,
+  UpdateKnowledgeBankConfigErrors,
+  UpdateKnowledgeBankConfigResponses,
   UpdateKnowledgeNodeData,
   UpdateKnowledgeNodeErrors,
   UpdateKnowledgeNodeResponses,
@@ -266,6 +431,12 @@ import type {
   UpdateMentalModelData,
   UpdateMentalModelErrors,
   UpdateMentalModelResponses,
+  UpdatePageNodeData,
+  UpdatePageNodeErrors,
+  UpdatePageNodeResponses,
+  UpdateSessionData,
+  UpdateSessionErrors,
+  UpdateSessionResponses,
   UpdateWebhookData,
   UpdateWebhookErrors,
   UpdateWebhookResponses,
@@ -288,6 +459,312 @@ export type Options<
    */
   meta?: Record<string, unknown>;
 };
+
+/**
+ * List knowledge banks
+ */
+export const listKnowledgeBanks = <ThrowOnError extends boolean = false>(
+  options?: Options<ListKnowledgeBanksData, ThrowOnError>
+) =>
+  (options?.client ?? client).get<
+    ListKnowledgeBanksResponses,
+    ListKnowledgeBanksErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks", ...options });
+
+/**
+ * Create a knowledge bank
+ */
+export const createKnowledgeBank = <ThrowOnError extends boolean = false>(
+  options: Options<CreateKnowledgeBankData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    CreateKnowledgeBankResponses,
+    CreateKnowledgeBankErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/knowledge-banks",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a knowledge bank and everything in it
+ */
+export const deleteKnowledgeBank = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteKnowledgeBankData, ThrowOnError>
+) =>
+  (options.client ?? client).delete<
+    DeleteKnowledgeBankResponses,
+    DeleteKnowledgeBankErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}", ...options });
+
+/**
+ * Get a knowledge bank
+ */
+export const getKnowledgeBank = <ThrowOnError extends boolean = false>(
+  options: Options<GetKnowledgeBankData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetKnowledgeBankResponses, GetKnowledgeBankErrors, ThrowOnError>({
+    url: "/v1/default/knowledge-banks/{bank_id}",
+    ...options,
+  });
+
+/**
+ * Reset a knowledge bank's ingest settings to the server's
+ */
+export const resetKnowledgeBankConfig = <ThrowOnError extends boolean = false>(
+  options: Options<ResetKnowledgeBankConfigData, ThrowOnError>
+) =>
+  (options.client ?? client).delete<
+    ResetKnowledgeBankConfigResponses,
+    ResetKnowledgeBankConfigErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/config", ...options });
+
+/**
+ * Get a knowledge bank's ingest settings
+ */
+export const getKnowledgeBankConfig = <ThrowOnError extends boolean = false>(
+  options: Options<GetKnowledgeBankConfigData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetKnowledgeBankConfigResponses,
+    GetKnowledgeBankConfigErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/config", ...options });
+
+/**
+ * Override a knowledge bank's ingest settings
+ */
+export const updateKnowledgeBankConfig = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateKnowledgeBankConfigData, ThrowOnError>
+) =>
+  (options.client ?? client).patch<
+    UpdateKnowledgeBankConfigResponses,
+    UpdateKnowledgeBankConfigErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/knowledge-banks/{bank_id}/config",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Documents and passages added over time
+ */
+export const getKnowledgeBankTimeseries = <ThrowOnError extends boolean = false>(
+  options: Options<GetKnowledgeBankTimeseriesData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetKnowledgeBankTimeseriesResponses,
+    GetKnowledgeBankTimeseriesErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/stats/timeseries", ...options });
+
+/**
+ * Ingest files (PDF, images, audio, video, text, Office)
+ *
+ * Each file becomes one document, chunked into passages (or pre-processed first by the extension its ingestion strategy maps its type to) and embedded in the background. Poll the operation (GET /v1/default/knowledge-banks/{bank_id}/operations/{operation_id}), or the document's status, to know when it is searchable.
+ */
+export const ingestKnowledgeFiles = <ThrowOnError extends boolean = false>(
+  options: Options<IngestKnowledgeFilesData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    IngestKnowledgeFilesResponses,
+    IngestKnowledgeFilesErrors,
+    ThrowOnError
+  >({
+    ...formDataBodySerializer,
+    url: "/v1/default/knowledge-banks/{bank_id}/files/ingest",
+    ...options,
+    headers: {
+      "Content-Type": null,
+      ...options.headers,
+    },
+  });
+
+/**
+ * Ingest text documents
+ *
+ * Synchronous by default: returns once every document is searchable. With `async: true` each document is queued instead (202) and its operation returned.
+ */
+export const ingestKnowledgeTexts = <ThrowOnError extends boolean = false>(
+  options: Options<IngestKnowledgeTextsData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    IngestKnowledgeTextsResponses,
+    IngestKnowledgeTextsErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/knowledge-banks/{bank_id}/ingest",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List documents
+ */
+export const listKnowledgeDocuments = <ThrowOnError extends boolean = false>(
+  options: Options<ListKnowledgeDocumentsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    ListKnowledgeDocumentsResponses,
+    ListKnowledgeDocumentsErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/documents", ...options });
+
+/**
+ * Download a document's original file
+ */
+export const getKnowledgeDocumentFile = <ThrowOnError extends boolean = false>(
+  options: Options<GetKnowledgeDocumentFileData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetKnowledgeDocumentFileResponses,
+    GetKnowledgeDocumentFileErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/file", ...options });
+
+/**
+ * Stream a passage's media (page image, image, audio or video window)
+ */
+export const getKnowledgePassageMedia = <ThrowOnError extends boolean = false>(
+  options: Options<GetKnowledgePassageMediaData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetKnowledgePassageMediaResponses,
+    GetKnowledgePassageMediaErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/passages/{index}/media",
+    ...options,
+  });
+
+/**
+ * Delete a document
+ */
+export const deleteKnowledgeDocument = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteKnowledgeDocumentData, ThrowOnError>
+) =>
+  (options.client ?? client).delete<
+    DeleteKnowledgeDocumentResponses,
+    DeleteKnowledgeDocumentErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}", ...options });
+
+/**
+ * Get a document and its passages
+ */
+export const getKnowledgeDocument = <ThrowOnError extends boolean = false>(
+  options: Options<GetKnowledgeDocumentData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetKnowledgeDocumentResponses,
+    GetKnowledgeDocumentErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}", ...options });
+
+/**
+ * List a knowledge bank's background operations, most recent first
+ */
+export const listKnowledgeBankOperations = <ThrowOnError extends boolean = false>(
+  options: Options<ListKnowledgeBankOperationsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    ListKnowledgeBankOperationsResponses,
+    ListKnowledgeBankOperationsErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/operations", ...options });
+
+/**
+ * Cancel a pending or in-flight knowledge bank operation
+ */
+export const cancelKnowledgeBankOperation = <ThrowOnError extends boolean = false>(
+  options: Options<CancelKnowledgeBankOperationData, ThrowOnError>
+) =>
+  (options.client ?? client).delete<
+    CancelKnowledgeBankOperationResponses,
+    CancelKnowledgeBankOperationErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/operations/{operation_id}", ...options });
+
+/**
+ * Get a knowledge bank operation's status
+ */
+export const getKnowledgeBankOperation = <ThrowOnError extends boolean = false>(
+  options: Options<GetKnowledgeBankOperationData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetKnowledgeBankOperationResponses,
+    GetKnowledgeBankOperationErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/operations/{operation_id}", ...options });
+
+/**
+ * Retry a failed or cancelled knowledge bank operation
+ */
+export const retryKnowledgeBankOperation = <ThrowOnError extends boolean = false>(
+  options: Options<RetryKnowledgeBankOperationData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    RetryKnowledgeBankOperationResponses,
+    RetryKnowledgeBankOperationErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/operations/{operation_id}/retry", ...options });
+
+/**
+ * Delete a finished knowledge bank operation's record
+ */
+export const deleteKnowledgeBankOperation = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteKnowledgeBankOperationData, ThrowOnError>
+) =>
+  (options.client ?? client).delete<
+    DeleteKnowledgeBankOperationResponses,
+    DeleteKnowledgeBankOperationErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/operations/{operation_id}/delete", ...options });
+
+/**
+ * List a knowledge bank's document tags, with how many documents carry each
+ */
+export const listKnowledgeBankTags = <ThrowOnError extends boolean = false>(
+  options: Options<ListKnowledgeBankTagsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    ListKnowledgeBankTagsResponses,
+    ListKnowledgeBankTagsErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/tags", ...options });
+
+/**
+ * Search passages by meaning: a text, image or video query, alone or combined
+ */
+export const searchKnowledgeBank = <ThrowOnError extends boolean = false>(
+  options: Options<SearchKnowledgeBankData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    SearchKnowledgeBankResponses,
+    SearchKnowledgeBankErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/knowledge-banks/{bank_id}/search",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
 
 /**
  * Health check endpoint
@@ -370,7 +847,7 @@ export const getGraph = <ThrowOnError extends boolean = false>(
 /**
  * List memory units
  *
- * List memory units with pagination and optional full-text search. Supports filtering by type, source document, and linked entity ID. Results are sorted by most recent first (mentioned_at DESC, then created_at DESC).
+ * List memory units with pagination and an optional substring filter (`q`). Supports filtering by type, source document, linked entity ID, and a time window. Results are sorted by most recent first (mentioned_at DESC, then created_at DESC) unless a time window selects another axis.
  */
 export const listMemories = <ThrowOnError extends boolean = false>(
   options: Options<ListMemoriesData, ThrowOnError>
@@ -394,6 +871,61 @@ export const dryRunExtractMemories = <ThrowOnError extends boolean = false>(
     ThrowOnError
   >({
     url: "/v1/default/banks/{bank_id}/memories/dry-run-extract",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Preview an operation's prompts (no LLM call)
+ *
+ * Render the exact system and user messages retain, consolidation or reflect would send for this bank, without calling an LLM, reading memories, or changing anything. Everything that shapes the prompt comes from the bank; the runtime data an operation would be given is a fixed placeholder. Both messages are returned: retain and consolidation keep their system prompt bank-agnostic (one provider-side cache serves every bank) and carry the mission in the user message instead.
+ */
+export const previewPrompt = <ThrowOnError extends boolean = false>(
+  options: Options<PreviewPromptData, ThrowOnError>
+) =>
+  (options.client ?? client).post<PreviewPromptResponses, PreviewPromptErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/prompts/preview",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get memory units by ID
+ *
+ * Get up to 100 memory units by ID in one request, each with the same fields GET /memories/{memory_id} returns, keyed by ID. An ID that does not exist or is outside the caller's access is listed in `missing` and does not stop the others. A malformed ID fails the request with 400.
+ */
+export const getMemories = <ThrowOnError extends boolean = false>(
+  options: Options<GetMemoriesData, ThrowOnError>
+) =>
+  (options.client ?? client).post<GetMemoriesResponses, GetMemoriesErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/memories/get",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Invalidate memory units
+ *
+ * Invalidate up to 1000 world/experience memories in one request, each exactly as PATCH /memories/{memory_id} with state 'invalidated' does (archived, excluded from recall, reversible one at a time with state 'valid'). The work runs in one transaction and queues consolidation and graph maintenance once. Each ID gets a status; an unknown ID does not stop the others. A malformed ID fails the request with 400.
+ */
+export const invalidateMemories = <ThrowOnError extends boolean = false>(
+  options: Options<InvalidateMemoriesData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    InvalidateMemoriesResponses,
+    InvalidateMemoriesErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/banks/{bank_id}/memories/invalidate",
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -547,6 +1079,19 @@ export const getMemoriesTimeseries = <ThrowOnError extends boolean = false>(
   >({ url: "/v1/default/banks/{bank_id}/stats/memories-timeseries", ...options });
 
 /**
+ * Memories over a window, summed up
+ *
+ * Aggregates of a bank's memories and documents between two dates, computed in the database: counts per UTC hour by fact type, documents and their coding agents, the most mentioned entities, the strongest observation and the first memory. No memory list crosses the wire. Every answer but the hours is optional: null when the memory store can't give it within bounded work.
+ */
+export const getStatsSummary = <ThrowOnError extends boolean = false>(
+  options: Options<GetStatsSummaryData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetStatsSummaryResponses, GetStatsSummaryErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/stats/summary",
+    ...options,
+  });
+
+/**
  * List entities
  *
  * List all entities (people, organizations, etc.) known by the bank, ordered by mention count. Supports pagination.
@@ -558,6 +1103,20 @@ export const listEntities = <ThrowOnError extends boolean = false>(
     url: "/v1/default/banks/{bank_id}/entities",
     ...options,
   });
+
+/**
+ * Get the observation tree
+ *
+ * The bank's observations, everything it has learned, as a bundle of markdown files an agent can list, read and grep like any folder, or that can be exported and mounted. Observations are grouped by the entities they are about into a bounded tree of topics: each topic is one file listing every observation in it, and each folder has an `index.md` with its topics and best-supported observations. The bundle follows the Open Knowledge Format (https://okf.md/spec/). Built on request, deterministically, so a file keeps its path as the bank changes. Experimental.
+ */
+export const getObservationTree = <ThrowOnError extends boolean = false>(
+  options: Options<GetObservationTreeData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetObservationTreeResponses,
+    GetObservationTreeErrors,
+    ThrowOnError
+  >({ url: "/v1/default/banks/{bank_id}/observations/tree", ...options });
 
 /**
  * Get entity co-occurrence graph
@@ -636,6 +1195,20 @@ export const createMentalModel = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Hybrid search over mental models (BM25 + vector)
+ *
+ * Hybrid search across all of a bank's mental models, including the ones that back pages: a full-text (BM25) match and a vector-similarity match, Reciprocal-Rank-Fusion fused. No reranker — tuned for latency.
+ */
+export const searchMentalModels = <ThrowOnError extends boolean = false>(
+  options: Options<SearchMentalModelsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    SearchMentalModelsResponses,
+    SearchMentalModelsErrors,
+    ThrowOnError
+  >({ url: "/v1/default/banks/{bank_id}/mental-models/search", ...options });
+
+/**
  * Delete mental model
  *
  * Delete a mental model.
@@ -700,7 +1273,7 @@ export const getMentalModelHistory = <ThrowOnError extends boolean = false>(
 /**
  * Refresh mental model
  *
- * Submit an async task to re-run the source query through reflect and update the content.
+ * Submit an async task to re-run the source query through reflect and update the content. With no body the refresh runs in the model's own `trigger.mode`. Send `{"mode": "full"}` for a full refresh: the content is regenerated from scratch this once (to clear the drift delta edits accumulate) while the stored trigger keeps its mode. Unlike clearing the model first, a full refresh that fails leaves the previous content in place.
  */
 export const refreshMentalModel = <ThrowOnError extends boolean = false>(
   options: Options<RefreshMentalModelData, ThrowOnError>
@@ -709,7 +1282,14 @@ export const refreshMentalModel = <ThrowOnError extends boolean = false>(
     RefreshMentalModelResponses,
     RefreshMentalModelErrors,
     ThrowOnError
-  >({ url: "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/refresh", ...options });
+  >({
+    url: "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/refresh",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
 
 /**
  * Dry-run mental model refresh (preview, no persistence)
@@ -746,9 +1326,11 @@ export const clearMentalModel = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Get the knowledge-base tree
+ * Get the page tree (deprecated path)
  *
- * Return the knowledge base as a nested tree of folders and pages.
+ * Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/tree`; same request and response. Removed in 2.x.
+ *
+ * @deprecated
  */
 export const getKnowledgeBaseTree = <ThrowOnError extends boolean = false>(
   options: Options<GetKnowledgeBaseTreeData, ThrowOnError>
@@ -760,9 +1342,24 @@ export const getKnowledgeBaseTree = <ThrowOnError extends boolean = false>(
   >({ url: "/v1/default/banks/{bank_id}/knowledge-base/tree", ...options });
 
 /**
- * Create a knowledge-base folder
+ * Get the page tree
  *
- * Create a folder, optionally nested under a parent folder.
+ * Return a bank's pages as a nested tree of folders and pages.
+ */
+export const getPageTree = <ThrowOnError extends boolean = false>(
+  options: Options<GetPageTreeData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetPageTreeResponses, GetPageTreeErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/pages/tree",
+    ...options,
+  });
+
+/**
+ * Create a folder (deprecated path)
+ *
+ * Deprecated alias of `POST /v1/default/banks/{bank_id}/pages/folders`; same request and response. Removed in 2.x.
+ *
+ * @deprecated
  */
 export const createKnowledgeFolder = <ThrowOnError extends boolean = false>(
   options: Options<CreateKnowledgeFolderData, ThrowOnError>
@@ -781,9 +1378,28 @@ export const createKnowledgeFolder = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Create a knowledge-base page
+ * Create a folder
  *
- * Create a page (a mental model + tree node). Content is generated asynchronously; use the returned operation_id to track completion.
+ * Create a folder, optionally nested under a parent folder.
+ */
+export const createPageFolder = <ThrowOnError extends boolean = false>(
+  options: Options<CreatePageFolderData, ThrowOnError>
+) =>
+  (options.client ?? client).post<CreatePageFolderResponses, CreatePageFolderErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/pages/folders",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Create a page (deprecated path)
+ *
+ * Deprecated alias of `POST /v1/default/banks/{bank_id}/pages`; same request and response. Removed in 2.x.
+ *
+ * @deprecated
  */
 export const createKnowledgePage = <ThrowOnError extends boolean = false>(
   options: Options<CreateKnowledgePageData, ThrowOnError>
@@ -802,9 +1418,28 @@ export const createKnowledgePage = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Export the knowledge base as a markdown bundle
+ * Create a page
  *
- * Return a portable markdown bundle: a nested index.md, one <id>.md per page, and history logs.
+ * Create a page (a mental model + tree node). Content is generated asynchronously; use the returned operation_id to track completion.
+ */
+export const createPage = <ThrowOnError extends boolean = false>(
+  options: Options<CreatePageData, ThrowOnError>
+) =>
+  (options.client ?? client).post<CreatePageResponses, CreatePageErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/pages",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Export the pages as a markdown bundle (deprecated path)
+ *
+ * Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/export`; same request and response. Removed in 2.x.
+ *
+ * @deprecated
  */
 export const exportKnowledgeBase = <ThrowOnError extends boolean = false>(
   options: Options<ExportKnowledgeBaseData, ThrowOnError>
@@ -816,9 +1451,24 @@ export const exportKnowledgeBase = <ThrowOnError extends boolean = false>(
   >({ url: "/v1/default/banks/{bank_id}/knowledge-base/export", ...options });
 
 /**
- * Hybrid search over knowledge pages (BM25 + vector)
+ * Export the pages as a markdown bundle
  *
- * Doc-level hybrid search across a bank's knowledge pages: a full-text (BM25) match and a vector-similarity match, Reciprocal-Rank-Fusion fused. No reranker — tuned for latency.
+ * Return a portable markdown bundle: a nested index.md, one <id>.md per page, and history logs.
+ */
+export const exportPages = <ThrowOnError extends boolean = false>(
+  options: Options<ExportPagesData, ThrowOnError>
+) =>
+  (options.client ?? client).get<ExportPagesResponses, ExportPagesErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/pages/export",
+    ...options,
+  });
+
+/**
+ * Hybrid search over pages (BM25 + vector) (deprecated path)
+ *
+ * Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/search`; same request and response. Removed in 2.x.
+ *
+ * @deprecated
  */
 export const searchKnowledgeBase = <ThrowOnError extends boolean = false>(
   options: Options<SearchKnowledgeBaseData, ThrowOnError>
@@ -830,9 +1480,24 @@ export const searchKnowledgeBase = <ThrowOnError extends boolean = false>(
   >({ url: "/v1/default/banks/{bank_id}/knowledge-base/search", ...options });
 
 /**
- * Get a knowledge-base page
+ * Hybrid search over pages (BM25 + vector)
  *
- * Return a single page as a markdown document (frontmatter + markdown body).
+ * Doc-level hybrid search across a bank's pages: a full-text (BM25) match and a vector-similarity match, Reciprocal-Rank-Fusion fused. No reranker — tuned for latency.
+ */
+export const searchPages = <ThrowOnError extends boolean = false>(
+  options: Options<SearchPagesData, ThrowOnError>
+) =>
+  (options.client ?? client).get<SearchPagesResponses, SearchPagesErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/pages/search",
+    ...options,
+  });
+
+/**
+ * Get a page (deprecated path)
+ *
+ * Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/{page_id}`; same request and response. Removed in 2.x.
+ *
+ * @deprecated
  */
 export const getKnowledgePage = <ThrowOnError extends boolean = false>(
   options: Options<GetKnowledgePageData, ThrowOnError>
@@ -843,9 +1508,24 @@ export const getKnowledgePage = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Delete a knowledge-base node
+ * Get a page
  *
- * Delete a folder or page and its whole subtree (pages' mental models are removed too).
+ * Return a single page as a markdown document (frontmatter + markdown body).
+ */
+export const getPage = <ThrowOnError extends boolean = false>(
+  options: Options<GetPageData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetPageResponses, GetPageErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/pages/{page_id}",
+    ...options,
+  });
+
+/**
+ * Delete a page node (deprecated path)
+ *
+ * Deprecated alias of `DELETE /v1/default/banks/{bank_id}/pages/nodes/{node_id}`; same request and response. Removed in 2.x.
+ *
+ * @deprecated
  */
 export const deleteKnowledgeNode = <ThrowOnError extends boolean = false>(
   options: Options<DeleteKnowledgeNodeData, ThrowOnError>
@@ -857,9 +1537,11 @@ export const deleteKnowledgeNode = <ThrowOnError extends boolean = false>(
   >({ url: "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}", ...options });
 
 /**
- * Rename/move a knowledge-base node or update a page's options
+ * Rename/move a page node or update a page's options (deprecated path)
  *
- * Rename a node (set `name`), move it under another folder (set `parent_id`, null for the root), and/or update a page's options (`source_query`, `tags`, `max_tokens`, `trigger`). Changing `source_query` schedules an async refresh so the page rebuilds against the new question. `trigger` is applied as a patch: the fields you send are updated and the rest keep the page's current values.
+ * Deprecated alias of `PATCH /v1/default/banks/{bank_id}/pages/nodes/{node_id}`; same request and response. Removed in 2.x.
+ *
+ * @deprecated
  */
 export const updateKnowledgeNode = <ThrowOnError extends boolean = false>(
   options: Options<UpdateKnowledgeNodeData, ThrowOnError>
@@ -870,6 +1552,36 @@ export const updateKnowledgeNode = <ThrowOnError extends boolean = false>(
     ThrowOnError
   >({
     url: "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Delete a page node
+ *
+ * Delete a folder or page and its whole subtree (pages' mental models are removed too).
+ */
+export const deletePageNode = <ThrowOnError extends boolean = false>(
+  options: Options<DeletePageNodeData, ThrowOnError>
+) =>
+  (options.client ?? client).delete<DeletePageNodeResponses, DeletePageNodeErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
+    ...options,
+  });
+
+/**
+ * Rename/move a page node or update a page's options
+ *
+ * Rename a node (set `name`), move it under another folder (set `parent_id`, null for the root), and/or update a page's options (`source_query`, `tags`, `max_tokens`, `trigger`). Changing `source_query` schedules an async refresh so the page rebuilds against the new question. `trigger` is applied as a patch: the fields you send are updated and the rest keep the page's current values.
+ */
+export const updatePageNode = <ThrowOnError extends boolean = false>(
+  options: Options<UpdatePageNodeData, ThrowOnError>
+) =>
+  (options.client ?? client).patch<UpdatePageNodeResponses, UpdatePageNodeErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -953,7 +1665,7 @@ export const updateDirective = <ThrowOnError extends boolean = false>(
 /**
  * List documents
  *
- * List documents with pagination and optional search, most recently written first (`updated_at` descending). Documents are the source content from which memory units are extracted.
+ * List documents with pagination, optional search, and an optional time window. Most recently written first (`updated_at` descending) unless `time_field` selects another axis. Documents are the source content from which memory units are extracted.
  */
 export const listDocuments = <ThrowOnError extends boolean = false>(
   options: Options<ListDocumentsData, ThrowOnError>
@@ -976,6 +1688,139 @@ export const listDocumentChunks = <ThrowOnError extends boolean = false>(
     ListDocumentChunksErrors,
     ThrowOnError
   >({ url: "/v1/default/banks/{bank_id}/documents/{document_id}/chunks", ...options });
+
+/**
+ * Delete a session
+ *
+ * Delete the session, with its moments, thoughts and turns. The document it saved into the bank stays (delete it as a document); memories extracted from it are not touched.
+ */
+export const deleteSession = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteSessionData, ThrowOnError>
+) =>
+  (options.client ?? client).delete<DeleteSessionResponses, DeleteSessionErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}",
+    ...options,
+  });
+
+/**
+ * Get a session
+ *
+ * The session's summary, the request the agent is working on, its latest moments, and its thoughts with what the agent made of each.
+ */
+export const getSession = <ThrowOnError extends boolean = false>(
+  options: Options<GetSessionData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetSessionResponses, GetSessionErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}",
+    ...options,
+  });
+
+/**
+ * Change a session's flags
+ *
+ * Turn `document`, `thoughts`, `drop_saved_turns` or `index_tool_output` on or off. The flags left out stay as they are.
+ */
+export const updateSession = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateSessionData, ThrowOnError>
+) =>
+  (options.client ?? client).patch<UpdateSessionResponses, UpdateSessionErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Append to a live session
+ *
+ * Send the messages of a live session since the last append, and get back Hindsight's thoughts. The session is created on its first append.
+ *
+ * Safe to retry: each message carries the client's own `id`, and a message already stored is skipped. Messages are stored in the order sent, after the session's earlier ones.
+ *
+ * Each message is stored as a turn of the session, numbered by `seq`. With `thoughts` on, each moment (a user's request, or a batch of the agent's work) is checked against memory in the background. The append never waits for it: a thought comes back with a later append (one with no messages only fetches thoughts). `acked_thought` is the `seq` of the last thought this client delivered; the response carries the thoughts after it.
+ */
+export const appendSession = <ThrowOnError extends boolean = false>(
+  options: Options<AppendSessionData, ThrowOnError>
+) =>
+  (options.client ?? client).post<AppendSessionResponses, AppendSessionErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List sessions
+ *
+ * The bank's sessions, most recently active first.
+ */
+export const listSessions = <ThrowOnError extends boolean = false>(
+  options: Options<ListSessionsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<ListSessionsResponses, ListSessionsErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions",
+    ...options,
+  });
+
+/**
+ * Search sessions
+ *
+ * The turns of the bank's sessions whose words match `q`, best first (BM25 on the server's text-search backend), each with the words around the match. Read the turns around a hit with `GET .../sessions/{session_id}/turns`. Text search only: no embeddings.
+ */
+export const searchSessions = <ThrowOnError extends boolean = false>(
+  options: Options<SearchSessionsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<SearchSessionsResponses, SearchSessionsErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/search",
+    ...options,
+  });
+
+/**
+ * Session activity over time
+ *
+ * How many turns were said (the user's prompts by default, `role=any` for every turn) and how many thoughts were written, by the agent's verdict, per time bucket, across the bank's sessions or one of them: what a chart of the days needs, in one call. Only buckets with something in them are listed.
+ */
+export const getSessionActivity = <ThrowOnError extends boolean = false>(
+  options: Options<GetSessionActivityData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetSessionActivityResponses,
+    GetSessionActivityErrors,
+    ThrowOnError
+  >({ url: "/v1/default/banks/{bank_id}/sessions/activity", ...options });
+
+/**
+ * Read a session's turns
+ *
+ * The session's turns in `seq` order, each typed by its role: what the user said, what the assistant said and the tools it called, and each tool's output. Turns a save deleted (`drop_saved_turns`) are not there.
+ */
+export const listSessionTurns = <ThrowOnError extends boolean = false>(
+  options: Options<ListSessionTurnsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<ListSessionTurnsResponses, ListSessionTurnsErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}/turns",
+    ...options,
+  });
+
+/**
+ * Get document change history
+ *
+ * What each change to a document did, newest first: every retain, append and reprocess (facts added and removed), every fact edit, invalidation, restore, delete, retag and per-fact observation clear (observations removed), and every consolidation run (observations created, updated and removed). Observations are rebuilt, not versioned, so this is the only record of the ones a change removed. Ids and counts only, with each id list capped at 100.
+ *
+ * Rebuilt from the bank's async operations, which carry these events: it reaches back only as far as operations are kept (HINDSIGHT_API_OPERATION_RETENTION_DAYS, unlimited by default), and a change that ran without an operation is not in it — a synchronous retain (async=false), or a fact edit, delete or retag while auto-consolidation is off. A fact edit, delete or retag is recorded on the consolidation operation it queues. Clearing every observation in the bank is not listed. total, limit and offset count operations, not events.
+ */
+export const getDocumentHistory = <ThrowOnError extends boolean = false>(
+  options: Options<GetDocumentHistoryData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetDocumentHistoryResponses,
+    GetDocumentHistoryErrors,
+    ThrowOnError
+  >({ url: "/v1/default/banks/{bank_id}/documents/{document_id}/history", ...options });
 
 /**
  * Reprocess document
@@ -1029,9 +1874,15 @@ export const getDocument = <ThrowOnError extends boolean = false>(
  *
  * Update mutable fields on a document without re-processing its content.
  *
- * **Tags** (`tags`): Propagated to all associated memory units. Observations derived from those units are invalidated and queued for re-consolidation under the new tags. Co-source memories from other documents that shared those observations are also reset.
+ * **Tags** (`tags`): The array REPLACES the document's tags, it is not merged into them — send the complete set you want the document to end up with, and any tag you leave out is dropped. An empty array (`[]`) therefore clears every tag.
  *
- * At least one field must be provided.
+ * **Partial tag change** (`add_tags`, `remove_tags`): adds or removes only the listed tags and keeps the rest, e.g. `{"add_tags": ["team-c"], "remove_tags": ["team-a"]}`. Removals apply first. Cannot be combined with `tags` (422). A request with none of `tags`, `add_tags`, `remove_tags` or `observation_scopes` is rejected (422).
+ *
+ * The new tags are propagated to all associated memory units.
+ *
+ * **Observation scopes** (`observation_scopes`): Replaces how the document's memories are scoped during consolidation, with the same values retain accepts. Use it to move a bank whose documents were retained under per-session tags to `shared` without re-extracting anything. It is also what a later reprocess of the document retains with.
+ *
+ * A memory is re-consolidated only when the change moves the observation scopes it resolves to: its observations are deleted and it is queued again, along with co-source memories from other documents that shared those observations. A change that resolves to the same scopes (a tag change under `shared`, `combined` over one tag vs `[[that tag]]`, re-sending the current values) keeps every observation and queues nothing.
  */
 export const updateDocument = <ThrowOnError extends boolean = false>(
   options: Options<UpdateDocumentData, ThrowOnError>
@@ -1072,6 +1923,27 @@ export const getChunk = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Delete documents in bulk
+ *
+ * Delete every document that matches a filter — `document_ids`, `id_prefix`, `tags` and/or `metadata` (all given filters must match; at least one is required) — with the same cascade as deleting one document: its memory units, their links, and the observations built on them.
+ *
+ * With `dry_run: true` nothing changes and the response carries the counts the delete would remove: documents, memory units, observations, and surviving facts from other documents that go back to consolidation. Counts are over the whole selection, so an observation built on two selected documents counts once.
+ *
+ * Otherwise the delete runs as one background operation: it returns an `operation_id` to poll at GET /v1/default/banks/{bank_id}/operations/{operation_id}, whose result_metadata carries the same counts as batches complete. It works through the documents in batches and queues one graph maintenance at the end, instead of one per document. Re-sending the request is safe: documents already gone are skipped. This operation cannot be undone.
+ */
+export const deleteDocuments = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteDocumentsData, ThrowOnError>
+) =>
+  (options.client ?? client).post<DeleteDocumentsResponses, DeleteDocumentsErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/documents/delete",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * List async operations
  *
  * Get a list of async operations for a specific agent, with optional filtering by status and operation type. Results are sorted by most recent first.
@@ -1085,9 +1957,9 @@ export const listOperations = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Cancel a pending async operation
+ * Cancel a pending or in-flight async operation
  *
- * Cancel a pending async operation by removing it from the queue
+ * Cancel a queued or running async operation. A 'pending' operation is never started. A 'processing' one is cancelled cooperatively: the row is marked 'cancelled' immediately and the worker running it stops at its next checkpoint, so work already in flight may finish the batch it is on. This also clears operations stranded in 'processing' by a crashed worker. Returns 409 for operations that already reached a terminal state.
  */
 export const cancelOperation = <ThrowOnError extends boolean = false>(
   options: Options<CancelOperationData, ThrowOnError>
@@ -1114,7 +1986,7 @@ export const getOperationStatus = <ThrowOnError extends boolean = false>(
 /**
  * Retry a failed async operation
  *
- * Re-queue a failed async operation so the worker picks it up again
+ * Re-queue a failed or cancelled async operation so the worker picks it up again. On a deferred operation (pending with a future next_retry_at), runs it now.
  */
 export const retryOperation = <ThrowOnError extends boolean = false>(
   options: Options<RetryOperationData, ThrowOnError>
@@ -1138,9 +2010,9 @@ export const deleteOperation = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Get memory bank profile
+ * Get memory bank profile (removed — use GET .../config)
  *
- * Get disposition traits and mission for a memory bank. Returns 404 if the bank does not exist.
+ * **Removed.** The bank profile endpoints have been removed. Disposition traits and the reflect mission are bank configuration: read them from GET /v1/default/banks/{bank_id}/config as `disposition_skepticism`, `disposition_literalism`, `disposition_empathy` and `reflect_mission`, and write them with PATCH /v1/default/banks/{bank_id}/config. The `name` field this endpoint also returned was a display-only label; read it from GET /v1/default/banks.
  *
  * @deprecated
  */
@@ -1153,9 +2025,9 @@ export const getBankProfile = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Update memory bank disposition
+ * Update memory bank disposition (removed — use PATCH .../config)
  *
- * Update bank's disposition traits (skepticism, literalism, empathy)
+ * **Removed.** The bank profile endpoints have been removed. Disposition traits and the reflect mission are bank configuration: read them from GET /v1/default/banks/{bank_id}/config as `disposition_skepticism`, `disposition_literalism`, `disposition_empathy` and `reflect_mission`, and write them with PATCH /v1/default/banks/{bank_id}/config. The `name` field this endpoint also returned was a display-only label; read it from GET /v1/default/banks.
  *
  * @deprecated
  */
@@ -1176,9 +2048,9 @@ export const updateBankDisposition = <ThrowOnError extends boolean = false>(
   });
 
 /**
- * Add/merge memory bank background (deprecated)
+ * Add/merge memory bank background (removed — use PATCH .../config)
  *
- * Deprecated: Use PUT /mission instead. This endpoint now updates the mission field.
+ * **Removed.** The bank background was folded into the reflect mission. Write it with PATCH /v1/default/banks/{bank_id}/config as `reflect_mission`. That call replaces the value rather than merging into it, so read the current mission from GET .../config first if you relied on this endpoint's append behaviour.
  *
  * @deprecated
  */
@@ -1191,6 +2063,74 @@ export const addBankBackground = <ThrowOnError extends boolean = false>(
     ThrowOnError
   >({
     url: "/v1/default/banks/{bank_id}/background",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List the bank's aliases
+ *
+ * Extra bank ids that reach this bank. Every endpoint accepts an alias wherever it accepts a bank id, so callers can be moved onto a new id in phases while the old one keeps working.
+ */
+export const listBankAliases = <ThrowOnError extends boolean = false>(
+  options: Options<ListBankAliasesData, ThrowOnError>
+) =>
+  (options.client ?? client).get<ListBankAliasesResponses, ListBankAliasesErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/aliases",
+    ...options,
+  });
+
+/**
+ * Add an alias to the bank
+ *
+ * Give the bank another id to answer to. Nothing is copied or moved: the bank keeps its own id and all of its data, and the alias is only a second way to reach it — which is what makes it a zero-downtime alternative to renaming.
+ *
+ * Returns 409 if the name is already a bank or another alias.
+ */
+export const createBankAlias = <ThrowOnError extends boolean = false>(
+  options: Options<CreateBankAliasData, ThrowOnError>
+) =>
+  (options.client ?? client).post<CreateBankAliasResponses, CreateBankAliasErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/aliases",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Remove an alias from the bank
+ *
+ * Stop an id reaching this bank. The bank and its memories are untouched; only the extra name goes away, and callers still using it get the same 404 (or new empty bank) they would have got before it existed.
+ */
+export const deleteBankAlias = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteBankAliasData, ThrowOnError>
+) =>
+  (options.client ?? client).delete<DeleteBankAliasResponses, DeleteBankAliasErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/aliases/{alias}",
+    ...options,
+  });
+
+/**
+ * Show this alias in place of the bank id
+ *
+ * Present the bank under one of its aliases. Purely cosmetic: the bank keeps its own `bank_id`, which every other part of the system — authorisation, metering, exports, audit logs — continues to use.
+ *
+ * Promoting an alias demotes whichever one was shown before, so a bank is presented under at most one alias. Send `primary: false` to go back to showing its own id.
+ */
+export const setBankAliasPrimary = <ThrowOnError extends boolean = false>(
+  options: Options<SetBankAliasPrimaryData, ThrowOnError>
+) =>
+  (options.client ?? client).patch<
+    SetBankAliasPrimaryResponses,
+    SetBankAliasPrimaryErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/banks/{bank_id}/aliases/{alias}",
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -1261,7 +2201,14 @@ export const importBankTemplate = <ThrowOnError extends boolean = false>(
     ImportBankTemplateResponses,
     ImportBankTemplateErrors,
     ThrowOnError
-  >({ url: "/v1/default/banks/{bank_id}/import", ...options });
+  >({
+    url: "/v1/default/banks/{bank_id}/import",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
 
 /**
  * Export bank template
@@ -1297,6 +2244,8 @@ export const exportDocumentsSyncRemoved = <ThrowOnError extends boolean = false>
  * Import documents (async)
  *
  * Submit a transfer archive (produced by the export endpoint) for import into a bank. Runs as a background operation: facts are re-embedded with the target bank's embedding model and entities are re-resolved — no LLM extraction. Returns an operation_id; poll GET /v1/default/banks/{bank_id}/operations/{operation_id} for status and the imported/skipped counts in result_metadata. Use on_conflict to control existing document ids: skip (default), replace, or new-id.
+ *
+ * @deprecated
  */
 export const importDocuments = <ThrowOnError extends boolean = false>(
   options: Options<ImportDocumentsData, ThrowOnError>
@@ -1314,7 +2263,9 @@ export const importDocuments = <ThrowOnError extends boolean = false>(
 /**
  * Export documents (async)
  *
- * Submit an async export of a bank's documents (extracted facts, entity names, causal links, chunks) as a transfer ZIP archive. Embeddings and database ids are not included — importing re-embeds with the target bank's model and re-resolves entities. Runs as a background operation to avoid pinning the API on large banks. Returns an operation_id; poll GET /v1/default/banks/{bank_id}/operations/{operation_id}. On completion the operation's result_metadata carries download_url (fetch the ZIP from GET /v1/default/files/download/{key}), storage_key, byte_size, and filename. Pass document_id query params to export specific documents, or omit to export the whole bank; include_observations=true also carries consolidated observations (whole-bank export only).
+ * Submit an async export of a bank's documents (extracted facts, entity names, causal links, chunks) as a transfer ZIP archive. Embeddings and database ids are not included — importing re-embeds with the target bank's model and re-resolves entities. Runs as a background operation to avoid pinning the API on large banks. Returns an operation_id; poll GET /v1/default/banks/{bank_id}/operations/{operation_id}. On completion the operation's result_metadata carries download_url (fetch the ZIP from GET /v1/default/files/download/{key}), storage_key, byte_size, and filename. Pass document_id query params to export specific documents, or omit to export the whole bank; include_observations=true carries consolidated observations and include_knowledge_base=true carries Mental Models plus Pages (all whole-bank export only).
+ *
+ * @deprecated
  */
 export const exportDocuments = <ThrowOnError extends boolean = false>(
   options: Options<ExportDocumentsData, ThrowOnError>
@@ -1323,6 +2274,79 @@ export const exportDocuments = <ThrowOnError extends boolean = false>(
     url: "/v1/default/banks/{bank_id}/document-transfer/export",
     ...options,
   });
+
+/**
+ * Export a bank (async)
+ *
+ * Submit an async export of a bank as a transfer ZIP archive. Three flags choose what the archive carries: include_data (documents, facts, observations, attachments and their bytes, the curation archive, the operations log and the maintenance queues), include_bank_config (bank config, mental models and their history, pages), include_bank_config (the bank's config overrides, directives and webhooks) and include_history (audit_log, llm_requests). Embeddings and database ids are never carried — importing re-embeds with the target bank's model and re-resolves entities, so an archive moves between instances configured with different embedding models. Returns an operation_id; poll GET /v1/default/banks/{bank_id}/operations/{operation_id}, then fetch the archive from the download_url in its result_metadata. Pass document_id to export specific documents instead of the whole bank (a document subset carries no bank-level sections).
+ */
+export const exportBankTransfer = <ThrowOnError extends boolean = false>(
+  options: Options<ExportBankTransferData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    ExportBankTransferResponses,
+    ExportBankTransferErrors,
+    ThrowOnError
+  >({ url: "/v1/default/banks/{bank_id}/transfer/export", ...options });
+
+/**
+ * Import a bank (async)
+ *
+ * Submit a transfer archive (produced by the export endpoint) for import. Runs as a background operation: facts are re-embedded with the target bank's embedding model and entities are re-resolved — no LLM extraction, so the import costs no tokens and invents no new facts.
+ *
+ * Two modes. `restore` (default) writes a whole bank into target_bank_id, which must NOT already exist — it restores a bank rather than merging into one, and is how a bank is moved between instances or copied under a new id. `merge` folds an archive's documents into this bank, with document_conflict deciding what happens to ids that already exist (skip, replace, new-id).
+ *
+ * The include flags narrow what is restored to a subset of what the archive holds; they cannot add what the producer did not export. Returns an operation_id; poll GET /v1/default/banks/{bank_id}/operations/{operation_id} for status and per-component counts. The operation is recorded against {bank_id} even in restore mode, because the target bank does not exist yet.
+ */
+export const importBankTransfer = <ThrowOnError extends boolean = false>(
+  options: Options<ImportBankTransferData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    ImportBankTransferResponses,
+    ImportBankTransferErrors,
+    ThrowOnError
+  >({
+    ...formDataBodySerializer,
+    url: "/v1/default/banks/{bank_id}/transfer/import",
+    ...options,
+    headers: {
+      "Content-Type": null,
+      ...options.headers,
+    },
+  });
+
+/**
+ * Clone a bank (async)
+ *
+ * Copy this bank into a new one, in a single call. The clone starts with the source's memories as they are at clone time and evolves independently from then on: later retains, consolidation and edits on either bank leave the other alone.
+ *
+ * This is the export and import above run back to back on this instance, so nothing is re-extracted and no LLM is called — facts are re-embedded and entities re-resolved, exactly as a restore does. The same three flags choose what the clone inherits: include_data (documents, facts, observations, attachments, the curation archive, the operations log, and the mental models and pages synthesized from them), include_bank_config (the bank's config overrides, directives and **webhooks**) and include_history (audit_log, llm_requests).
+ *
+ * Note the webhooks: they travel with the bank's configuration, so a clone made with the default flags will call the source's webhook endpoints. Pass include_bank_config=false, or delete them on the clone, when they point at a per-bank consumer.
+ *
+ * target_bank_id must not already exist. Returns an operation_id, recorded against the source bank (the target does not exist yet); poll GET /v1/default/banks/{bank_id}/operations/{operation_id} for status and the per-component counts.
+ */
+export const cloneBank = <ThrowOnError extends boolean = false>(
+  options: Options<CloneBankData, ThrowOnError>
+) =>
+  (options.client ?? client).post<CloneBankResponses, CloneBankErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/clone",
+    ...options,
+  });
+
+/**
+ * Fetch an attachment retained inline with a document
+ *
+ * Serve the bytes of an attachment retained as inline content. The id is the one inside a placeholder token, and is returned on `attachments[].url` by recall and by the document/chunk/memory reads — so an agent can show or reason over the original behind an attachment-derived fact.
+ *
+ * Bytes are served with the Content-Type the caller declared at retain. Access is authorized against the bank; a missing attachment and an invisible bank both return 404, so the endpoint cannot be used to probe what a bank holds.
+ */
+export const getBankAttachment = <ThrowOnError extends boolean = false>(
+  options: Options<GetBankAttachmentData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetBankAttachmentResponses, GetBankAttachmentErrors, ThrowOnError>(
+    { url: "/v1/default/banks/{bank_id}/attachments/{attachment_id}", ...options }
+  );
 
 /**
  * Download a stored file (async export archive)
@@ -1367,7 +2391,7 @@ export const clearObservations = <ThrowOnError extends boolean = false>(
 /**
  * List observation scopes
  *
- * Enumerate the distinct scopes across a bank's observations. Each observation lives under a scope: the exact set of tags it was consolidated with. Returns every distinct scope (tag order normalized) with the number of observations in it; the empty tag list is the global/untagged scope. Use a returned scope with the graph endpoint (tags=<scope> & tags_match=exact) to filter observations to exactly that scope.
+ * Enumerate the distinct scopes across a bank's observations. Each observation lives under a scope: the exact set of tags it was consolidated with. Returns every distinct scope (tag order normalized) with the number of observations in it; the empty tag list is the global/untagged scope. Use a returned scope with the graph endpoint (tags=<scope> & tags_match=exact) to filter observations to exactly that scope. Paged: `total` reports every distinct scope in the bank.
  */
 export const listObservationScopes = <ThrowOnError extends boolean = false>(
   options: Options<ListObservationScopesData, ThrowOnError>
@@ -1377,6 +2401,27 @@ export const listObservationScopes = <ThrowOnError extends boolean = false>(
     ListObservationScopesErrors,
     ThrowOnError
   >({ url: "/v1/default/banks/{bank_id}/observations/scopes", ...options });
+
+/**
+ * Preview consolidation strategies
+ *
+ * Report which of the bank's existing observation scopes each consolidation strategy would apply to, for a draft `consolidation_strategies` value (nothing is saved). Uses the same matching and first-strategy-wins rule as consolidation. Scans up to 10,000 distinct scopes; `complete` is false beyond that and the counts are lower bounds. Scopes with no observations yet do not exist and are not counted.
+ */
+export const previewConsolidationStrategies = <ThrowOnError extends boolean = false>(
+  options: Options<PreviewConsolidationStrategiesData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    PreviewConsolidationStrategiesResponses,
+    PreviewConsolidationStrategiesErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/banks/{bank_id}/consolidation-strategies/preview",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
 
 /**
  * Recover failed consolidation
@@ -1422,7 +2467,7 @@ export const resetBankConfig = <ThrowOnError extends boolean = false>(
 /**
  * Get bank configuration
  *
- * Get fully resolved configuration for a bank including all hierarchical overrides (global → tenant → bank). The 'config' field contains all resolved config values. The 'overrides' field shows only bank-specific overrides.
+ * Get fully resolved configuration for a bank including all hierarchical overrides (global → tenant → bank). The 'config' field contains all resolved config values. The 'overrides' field shows only bank-specific overrides. Always available: HINDSIGHT_API_ENABLE_BANK_CONFIG_API gates only the write operations on this resource.
  */
 export const getBankConfig = <ThrowOnError extends boolean = false>(
   options: Options<GetBankConfigData, ThrowOnError>
@@ -1475,7 +2520,7 @@ export const triggerConsolidation = <ThrowOnError extends boolean = false>(
 /**
  * List webhooks
  *
- * List all webhooks registered for a bank.
+ * List the webhooks registered for a bank, oldest first. Paged: `total` reports every webhook on the bank.
  */
 export const listWebhooks = <ThrowOnError extends boolean = false>(
   options: Options<ListWebhooksData, ThrowOnError>
@@ -1673,9 +2718,22 @@ export const auditLogStats = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Get audit log entry
+ *
+ * Get one audit log entry with its full request and response bodies.
+ */
+export const getAuditLog = <ThrowOnError extends boolean = false>(
+  options: Options<GetAuditLogData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetAuditLogResponses, GetAuditLogErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/audit-logs/{log_id}",
+    ...options,
+  });
+
+/**
  * List LLM request traces
  *
- * List traced LLM requests for a bank, ordered by most recent first. Requires LLM request tracing to be enabled (HINDSIGHT_API_LLM_TRACE_ENABLED).
+ * List traced LLM requests for a bank, ordered by most recent first. Requires LLM request tracing to be enabled (HINDSIGHT_API_LLM_TRACE_ENABLED). Each item's `input` and `output` are only a short preview, never the full text: a value longer than 2000 bytes of JSON is replaced by `{"_truncated": true, "_original_bytes": N, "preview": "<first 2000 bytes>"}`. Use GET /v1/default/banks/{bank_id}/llm-requests/{request_id} to read one request in full. Requests older than HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS are deleted; `retention_days` in the response says how many days are kept (null = forever).
  */
 export const listLlmRequests = <ThrowOnError extends boolean = false>(
   options: Options<ListLlmRequestsData, ThrowOnError>
@@ -1688,12 +2746,25 @@ export const listLlmRequests = <ThrowOnError extends boolean = false>(
 /**
  * LLM request statistics
  *
- * Get LLM request counts grouped by time bucket and status for charting.
+ * Get LLM request counts grouped by time bucket and status for charting. Only requests within HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS are kept, so a period longer than `retention_days` (in the response; null = kept forever) only covers the last `retention_days`.
  */
 export const llmRequestStats = <ThrowOnError extends boolean = false>(
   options: Options<LlmRequestStatsData, ThrowOnError>
 ) =>
   (options.client ?? client).get<LlmRequestStatsResponses, LlmRequestStatsErrors, ThrowOnError>({
     url: "/v1/default/banks/{bank_id}/llm-requests/stats",
+    ...options,
+  });
+
+/**
+ * Get LLM request trace
+ *
+ * Get one traced LLM request with its full `input` and `output` (the list endpoint returns only a preview of them). Same fields as an item of the list.
+ */
+export const getLlmRequest = <ThrowOnError extends boolean = false>(
+  options: Options<GetLlmRequestData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetLlmRequestResponses, GetLlmRequestErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/llm-requests/{request_id}",
     ...options,
   });

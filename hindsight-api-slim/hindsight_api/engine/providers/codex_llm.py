@@ -16,24 +16,43 @@ so that future server-side changes affect both clients identically.
 """
 
 import asyncio
+import codecs
 import json
 import logging
+import re
 import time
 import uuid
-from contextlib import AbstractAsyncContextManager, nullcontext
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
 
-import httpx
+import aiohttp
+from pydantic import BaseModel, ValidationError
 
-from hindsight_api.engine.llm_interface import LLM_TOOL_CHOICE_AUTO, LLMInterface, LLMToolChoice, LLMToolChoiceMode
+from hindsight_api.engine.aiohttp_session import LoopLocalSession, UpstreamHTTPError, raise_for_status
+from hindsight_api.engine.cache_affinity import cache_affinity_id
+from hindsight_api.engine.llm_interface import (
+    LLMInterface,
+    ProviderContentPolicyError,
+    ProviderRateLimitResetError,
+    ProviderUnavailableError,
+    merge_extra_body,
+)
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
+from hindsight_api.engine.llm_transport import build_aiohttp_timeout
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
-from hindsight_api.engine.response_models import LLMToolCall, LLMToolCallResult, TokenUsage
-from hindsight_api.engine.structured_output import strict_json_schema
+from hindsight_api.engine.providers.openai_compatible_llm import parse_json_reply, record_retried_attempt
+from hindsight_api.engine.providers.openai_responses_llm import _reply_message_index, _to_responses_content
+from hindsight_api.engine.providers.tools_via_schema import with_schema_on_turn
+from hindsight_api.engine.response_models import TokenUsage
+from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
 from hindsight_api.metrics import get_metrics_collector
 from hindsight_api.worker.stage import set_stage
 
+from ..response_models import LLMCallResult
 from .codex_auth import (
     _CODEX_CLIENT_ID,
     _CODEX_REFRESH_TOKEN_URL,
@@ -63,52 +82,206 @@ logger = logging.getLogger(__name__)
 _CODEX_ORIGINATOR = "codex_cli_rs"
 _CODEX_USER_AGENT = "codex_cli_rs/0.0.0 (Hindsight)"
 
-# Name of the single forced function tool used to carry structured output when
-# strict_schema is on. The Codex backend speaks the OpenAI Responses API, so a
-# forced function call gives us constrained decoding straight into the response
-# schema — no prompt-injected schema, no raw json.loads on free-form model text,
-# no invalid-\escape retry storm (issue #2504, same class as #1002 / #2339).
-_STRUCTURED_TOOL_NAME = "structured_response"
 
-# Valid JSON string escape characters (the char that may follow a backslash).
-_VALID_JSON_ESCAPE_CHARS = set('"\\/bfnrtu')
+def _prompt_cache_key(messages: Any) -> str:
+    """Key that lets the backend reuse its prompt cache across one operation's calls.
 
-
-def _repair_invalid_json_escapes(text: str) -> str:
-    """Best-effort repair of invalid ``\\escape`` sequences in a JSON string.
-
-    Escape-heavy content (code, serial/CLI commands, Windows paths, regexes)
-    makes weaker models emit backslashes that aren't valid JSON escapes (e.g.
-    ``\\d``, ``\\s``, ``C:\\Users``), so ``json.loads`` fails deterministically
-    and every retry re-fails the same way (issue #2504). This doubles any
-    backslash that isn't part of a valid escape so the payload parses. It is a
-    lenient fallback only — the strict_schema forced-tool path is the real fix.
+    Stable per retain/reflect run (or per system prompt outside one), so every chunk
+    of a retain reuses the cached extraction prompt instead of paying for it again
+    out of the account's Codex quota. A fresh key per request, as before, made every
+    call a cache miss.
     """
-    result: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n:
-            nxt = text[i + 1]
-            if nxt in _VALID_JSON_ESCAPE_CHARS:
-                # Preserve the valid escape (both chars) verbatim.
-                result.append(ch)
-                result.append(nxt)
-                i += 2
-                continue
-            # Invalid escape: escape the lone backslash so JSON parses.
-            result.append("\\\\")
-            i += 1
-            continue
-        if ch == "\\" and i + 1 == n:
-            # Trailing lone backslash — escape it.
-            result.append("\\\\")
-            i += 1
-            continue
-        result.append(ch)
-        i += 1
-    return "".join(result)
+    return cache_affinity_id(messages) or uuid.uuid4().hex
+
+
+# Fallback per-request deadline when the caller resolved no timeout (direct
+# construction, tests). Configured deployments always pass one down from
+# ``llm_timeout`` / the per-operation override.
+_DEFAULT_CODEX_TIMEOUT = 120.0
+
+# Ceiling on the reply text one stream may carry, in characters. A backstop for a
+# backend wedged into runaway generation (issue #3898); the per-request deadline
+# in ``_stream_request`` is the main bound. It used to count the raw SSE body
+# (4 MiB), but every streamed token arrives wrapped in a JSON event of ~300 bytes,
+# so a legitimate reply of ~13k output tokens hit it, failed, and was retried and
+# paid for again (#7430). Counting only the reply text lets real long replies
+# through: 1M characters is ~250k tokens, far past any output limit.
+_MAX_REPLY_CHARS = 1_000_000
+
+
+# The characters ``str.splitlines`` breaks a line on.
+_LINE_BREAK_RE = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _codex_quota_retry_at(error: UpstreamHTTPError) -> datetime | None:
+    """Return a future reset time from a Codex usage-limit response."""
+    if error.status_code != 429:
+        return None
+    try:
+        payload = json.loads(error.body)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict) or error.get("type") != "usage_limit_reached":
+        return None
+    resets_at = error.get("resets_at")
+    if isinstance(resets_at, bool) or not isinstance(resets_at, (int, float)):
+        return None
+    try:
+        retry_at = datetime.fromtimestamp(resets_at, UTC)
+    except (OSError, OverflowError, ValueError):
+        return None
+    return retry_at if retry_at > datetime.now(UTC) else None
+
+
+def _raise_codex_quota_defer(
+    error: UpstreamHTTPError, *, provider: str, model: str, scope: str, max_backoff: float
+) -> None:
+    """Turn a long Codex quota window into the engine's defer signal."""
+    retry_at = _codex_quota_retry_at(error)
+    if retry_at is None or (retry_at - datetime.now(UTC)).total_seconds() <= max_backoff:
+        return
+    raise ProviderRateLimitResetError(
+        retry_at=retry_at,
+        message=f"Codex quota exhausted ({provider}/{model}, scope={scope}); retry at {retry_at.isoformat()}",
+    )
+
+
+class CodexRunawayStreamError(aiohttp.ClientPayloadError):
+    """The backend streamed past the deadline or the body-size ceiling.
+
+    Deliberately an ``aiohttp.ClientPayloadError``: a runaway stream is a
+    transport-level failure, so ``call()`` retries it with backoff alongside every
+    other ``aiohttp.ClientError`` and ``remote_retry`` classifies it as transient.
+    """
+
+
+class CodexStreamError(aiohttp.ClientPayloadError):
+    """The backend failed the response mid-stream (an ``error`` / ``response.failed`` SSE event).
+
+    The ChatGPT backend reports overloads this way after a 200, so there is no HTTP
+    status to classify on. Before this, both SSE parsers skipped those events and
+    returned empty content, which surfaced as a ``JSONDecodeError`` or "no usable
+    tool call" (#5505). Like :class:`CodexRunawayStreamError`, it is a
+    ``ClientPayloadError`` so ``call()`` retries it with backoff and
+    ``remote_retry`` treats it as transient.
+    """
+
+
+_SSE_FAILURE_EVENTS = frozenset({"error", "response.failed"})
+
+
+def _raise_on_sse_failure(event_type: str | None, data: Any) -> None:
+    """Raise :class:`CodexStreamError` with the backend's code and message for a failure event."""
+    if event_type not in _SSE_FAILURE_EVENTS:
+        return
+    # ``error`` carries code/message at the top level; ``response.failed`` nests them
+    # under response.error.
+    error: Any = data
+    if isinstance(data, dict) and isinstance(data.get("response"), dict):
+        error = data["response"].get("error") or {}
+    code = error.get("code") if isinstance(error, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    raise CodexStreamError(f"Codex backend failed the response ({event_type}): {code}: {message or data}")
+
+
+class _IncompleteDetails(BaseModel):
+    reason: str | None = None
+
+
+class _IncompleteResponse(BaseModel):
+    incomplete_details: _IncompleteDetails | None = None
+
+
+class _IncompleteEvent(BaseModel):
+    """The ``response.incomplete`` event a stream that stopped early ends with."""
+
+    response: _IncompleteResponse | None = None
+
+
+def _raise_on_content_filter(event_type: str | None, data: Any) -> None:
+    """Raise :class:`ProviderContentPolicyError` for a reply the content filter stopped.
+
+    A block is permanent, like the other providers' refusals, so the worker fails the
+    operation once instead of replaying it through the retry schedule (#6503).
+    """
+    if event_type != "response.incomplete":
+        return
+    try:
+        event = _IncompleteEvent.model_validate(data)
+    except ValidationError:
+        return
+    details = event.response.incomplete_details if event.response else None
+    if details is not None and details.reason == "content_filter":
+        raise ProviderContentPolicyError("Codex blocked the request (reason=content_filter); not retrying")
+
+
+class _InputTokensDetails(BaseModel):
+    cached_tokens: int | None = None
+
+
+class _OutputTokensDetails(BaseModel):
+    reasoning_tokens: int | None = None
+
+
+class _ResponsesUsage(BaseModel):
+    """The Responses API usage block a ``response.completed`` event carries."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    input_tokens_details: _InputTokensDetails | None = None
+    output_tokens_details: _OutputTokensDetails | None = None
+
+
+class _CompletedResponse(BaseModel):
+    usage: _ResponsesUsage | None = None
+
+
+class _CompletedEvent(BaseModel):
+    response: _CompletedResponse | None = None
+
+
+def _usage_from_completed_event(event_type: str | None, data: Any) -> TokenUsage | None:
+    """Read the token usage a ``response.completed`` event carries.
+
+    Output is visible-only, as the ``TokenUsage`` contract asks: the backend folds
+    reasoning into ``output_tokens``, so it is split out into ``thoughts_tokens``.
+    ``input_tokens`` already includes the cached prefix.
+    """
+    if not isinstance(data, dict) or "response.completed" not in (event_type, data.get("type")):
+        return None
+    try:
+        event = _CompletedEvent.model_validate(data)
+    except ValidationError:
+        logger.warning("Codex response.completed carried an unreadable usage block; estimating tokens")
+        return None
+    usage = event.response.usage if event.response else None
+    if usage is None:
+        return None
+    input_tokens = usage.input_tokens or 0
+    cached = (usage.input_tokens_details.cached_tokens if usage.input_tokens_details else None) or 0
+    reasoning = (usage.output_tokens_details.reasoning_tokens if usage.output_tokens_details else None) or 0
+    visible_output = max(0, (usage.output_tokens or 0) - reasoning)
+    return TokenUsage(
+        input_tokens=input_tokens,
+        output_tokens=visible_output,
+        total_tokens=input_tokens + visible_output,
+        cached_tokens=cached,
+        thoughts_tokens=reasoning,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _CodexStreamReply:
+    """What one Codex SSE stream carried: its text and the backend's token usage."""
+
+    text: str
+    # None when the stream ended without a ``response.completed`` usage block.
+    usage: TokenUsage | None
+    # True when the stream ended on ``response.incomplete`` (e.g. the token cap): its text is cut off.
+    incomplete: bool = False
 
 
 class CodexLLM(LLMInterface):
@@ -116,8 +289,8 @@ class CodexLLM(LLMInterface):
     LLM provider using OpenAI Codex OAuth authentication.
 
     Authenticates using ChatGPT Plus/Pro credentials stored in the Codex
-    ``auth.json`` (honoring ``CODEX_HOME``, default ``~/.codex``) and makes API
-    calls to chatgpt.com/backend-api/codex/responses.
+    ``auth.json`` (``codex_home`` if given, else ``CODEX_HOME``, else
+    ``~/.codex``) and makes API calls to chatgpt.com/backend-api/codex/responses.
     """
 
     def __init__(
@@ -128,14 +301,21 @@ class CodexLLM(LLMInterface):
         model: str,
         reasoning_effort: str | None = None,
         extra_body: dict[str, Any] | None = None,
+        codex_home: str | None = None,
         **kwargs: Any,
     ):
-        """Initialize Codex LLM provider."""
+        """Initialize Codex LLM provider.
+
+        ``codex_home`` selects this instance's credentials directory (its
+        ``auth.json``), overriding the process-wide ``CODEX_HOME``. Two members
+        of a multi-LLM chain can therefore run as two independently authorized
+        ChatGPT profiles.
+        """
         super().__init__(provider, api_key, base_url, model, reasoning_effort, **kwargs)
 
-        # Single-flight async refresh lock. Multiple concurrent coroutines
-        # racing toward an expired token should produce one network refresh.
-        self._auth_lock = asyncio.Lock()
+        # Resolved once: every auth read/write on this instance uses this path,
+        # never the process-wide default.
+        self._codex_home = codex_home
 
         # Load Codex OAuth credentials (keep these methods for test patching).
         try:
@@ -143,8 +323,8 @@ class CodexLLM(LLMInterface):
             refresh_token = self._load_codex_refresh_token()
             logger.info(f"Loaded Codex OAuth credentials for account: {account_id}")
         except Exception as e:
-            auth_file = default_codex_auth_file()
-            raise RuntimeError(
+            auth_file = default_codex_auth_file(self._codex_home)
+            raise ProviderUnavailableError(
                 f"Failed to load Codex OAuth credentials from {auth_file}: {e}\n\n"
                 "To set up Codex authentication:\n"
                 "1. Install Codex CLI: npm install -g @openai/codex\n"
@@ -158,7 +338,7 @@ class CodexLLM(LLMInterface):
             access_token=access_token,
             account_id=account_id,
             refresh_token=refresh_token,
-            auth_file=default_codex_auth_file(),
+            auth_file=default_codex_auth_file(self._codex_home),
         )
 
         # Use ChatGPT backend API endpoint. Codex auth is tied to
@@ -175,13 +355,20 @@ class CodexLLM(LLMInterface):
         if self.model.startswith("openai/"):
             self.model = self.model[len("openai/") :]
 
-        # Reasoning summary controls presentation separately from the backend's
-        # reasoning effort, which is sent unchanged in each request payload.
-        self.reasoning_summary = self._map_reasoning_effort(reasoning_effort)
         self._extra_body = dict(extra_body or {})
 
-        # HTTP client for SSE streaming
-        self._client = httpx.AsyncClient(timeout=120.0)
+        # Per-request deadline. ``self.timeout`` is resolved by the caller from
+        # ``llm_timeout`` / the per-operation override; the literal below is only
+        # the unconfigured fallback.
+        self._request_timeout = self.timeout or _DEFAULT_CODEX_TIMEOUT
+
+        # HTTP session for SSE streaming, one per event loop. Its timeouts are
+        # per-phase (per socket read), so they bound a *silent* backend only — a
+        # stream that keeps delivering bytes never trips them. The total deadline
+        # in ``_stream_request`` is what bounds a talkative one. The connect leg is
+        # capped independently so an unreachable backend fails in seconds instead
+        # of consuming the whole deadline (issue #3881).
+        self._session = LoopLocalSession(timeout=build_aiohttp_timeout(self._request_timeout))
 
     # ------------------------------------------------------------------
     # Properties — delegate to _auth_manager (preserves test-visible API)
@@ -199,17 +386,21 @@ class CodexLLM(LLMInterface):
     def account_id(self) -> str:
         return self._auth_manager.account_id
 
-    def _build_request_headers(self) -> httpx.Headers:
-        return httpx.Headers(
-            {
-                "Authorization": f"Bearer {self.access_token}",
-                "Content-Type": "application/json",
-                "OpenAI-Account-ID": self.account_id,
-                "User-Agent": _CODEX_USER_AGENT,
-                "Origin": "https://chatgpt.com",
-                "originator": _CODEX_ORIGINATOR,
-            }
-        )
+    def _build_request_headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.access_token}",
+            "Content-Type": "application/json",
+            # Must be "ChatGPT-Account-ID" — the name the official Codex CLI
+            # sends (codex-rs/model-provider/src/bearer_auth_provider.rs). We
+            # sent "OpenAI-Account-ID" until #4951, where the backend answered
+            # 429 usage_limit_reached for credentials the CLI used fine on the
+            # same account, model and route; renaming the header alone fixed
+            # it, so the backend evidently ignores the other spelling.
+            "ChatGPT-Account-ID": self.account_id,
+            "User-Agent": _CODEX_USER_AGENT,
+            "Origin": "https://chatgpt.com",
+            "originator": _CODEX_ORIGINATOR,
+        }
 
     @property
     def refresh_token(self) -> str | None:
@@ -233,7 +424,8 @@ class CodexLLM(LLMInterface):
 
     def _load_codex_auth(self) -> tuple[str, str]:
         """
-        Load OAuth credentials from the Codex ``auth.json`` (CODEX_HOME or ~/.codex).
+        Load OAuth credentials from this instance's Codex ``auth.json``
+        (``codex_home``, else ``CODEX_HOME``, else ``~/.codex``).
 
         Returns:
             Tuple of (access_token, account_id).
@@ -242,7 +434,7 @@ class CodexLLM(LLMInterface):
             FileNotFoundError: If auth file doesn't exist.
             ValueError: If auth file is invalid.
         """
-        auth_file = default_codex_auth_file()
+        auth_file = default_codex_auth_file(self._codex_home)
 
         if not auth_file.exists():
             raise FileNotFoundError(
@@ -274,7 +466,11 @@ class CodexLLM(LLMInterface):
         pre- and post-``__init__`` because it does not depend on
         ``_auth_manager`` being constructed yet.
         """
-        auth_file = self._auth_manager._auth_file if hasattr(self, "_auth_manager") else default_codex_auth_file()
+        auth_file = (
+            self._auth_manager._auth_file
+            if hasattr(self, "_auth_manager")
+            else default_codex_auth_file(self._codex_home)
+        )
         return CodexAuthManager.load_refresh_token_from_file(auth_file)
 
     @staticmethod
@@ -291,11 +487,11 @@ class CodexLLM(LLMInterface):
         return self._auth_manager._persist_auth_atomic(updated_tokens)
 
     async def _refresh_oauth_tokens(self, reason: str = "", *, force: bool = False) -> None:
-        """Async single-flight OAuth token refresh.
+        """Single-flight OAuth token refresh, delegated to the auth manager.
 
-        Outer asyncio.Lock preserves single-flight semantics for concurrent
-        coroutines; the actual network call is offloaded to a thread via
-        ``asyncio.to_thread`` so the event loop stays unblocked.
+        The manager serialises refreshes per auth file (``oauth_store_lock``),
+        so concurrent coroutines racing toward an expired token produce one
+        network refresh.
 
         Args:
             reason: Free-form string included in log lines for diagnostics.
@@ -307,15 +503,7 @@ class CodexLLM(LLMInterface):
                 error code or any 401 on the refresh endpoint.
             RuntimeError: for other refresh failures (network, 5xx, etc.).
         """
-        token_before_lock = self.access_token
-        async with self._auth_lock:
-            if force:
-                if self.access_token != token_before_lock:
-                    return
-            else:
-                if not self._auth_manager._token_is_stale():
-                    return
-            await asyncio.to_thread(lambda: self._auth_manager.refresh_tokens(reason, force=force))
+        await self._auth_manager.refresh_tokens(reason, force=force)
 
     async def _ensure_fresh_token(self) -> None:
         """Refresh the access_token proactively if it is near or past expiry.
@@ -329,37 +517,20 @@ class CodexLLM(LLMInterface):
             except CodexRefreshExpiredError:
                 raise
 
-    def _reasoning_payload(self, summary: str) -> dict[str, str]:
+    def _reasoning_payload(self) -> dict[str, str]:
         """Build the ``reasoning`` request object.
 
         ``effort`` is present only when the operator configured one: an unset
         HINDSIGHT_API_*_REASONING_EFFORT means the model runs at its own default
-        effort, and Hindsight does not pick one on the operator's behalf.
+        effort, and Hindsight does not pick one on the operator's behalf. No
+        ``summary`` is requested: nothing reads it, and generating one spends
+        the account's Codex quota.
         """
-        payload = {"summary": summary}
-        if self.reasoning_effort is not None:
-            payload["effort"] = self.reasoning_effort
-        return payload
+        return {"effort": self.reasoning_effort} if self.reasoning_effort is not None else {}
 
-    def _map_reasoning_effort(self, effort: str | None) -> str:
-        """
-        Map standard reasoning effort to Codex reasoning summary format.
-
-        Args:
-            effort: Standard effort level ("low", "medium", "high", "xhigh"), or None
-                when unconfigured — the summary then stays "auto", the same neutral
-                presentation an unrecognised level gets.
-
-        Returns:
-            Codex reasoning summary: "concise", "detailed", or "auto".
-        """
-        mapping = {
-            "low": "concise",
-            "medium": "auto",
-            "high": "detailed",
-            "xhigh": "detailed",
-        }
-        return mapping.get(effort.lower(), "auto") if effort else "auto"
+    def supports_vision(self) -> bool:
+        """Codex runs OpenAI's own models, all of which are multimodal."""
+        return True
 
     async def verify_connection(self) -> None:
         """Verify Codex connection by making a simple test call."""
@@ -393,22 +564,19 @@ class CodexLLM(LLMInterface):
         max_backoff: float = 60.0,
         skip_validation: bool = False,
         strict_schema: bool = False,
-        return_usage: bool = False,
         attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> Any:
+    ) -> LLMCallResult:
         """Make API call to Codex backend with SSE streaming.
 
         Args:
-            strict_schema: Route structured output through a single forced
-                function tool (constrained decoding) instead of prompt-injecting
-                the schema and parsing free-form text. The Codex backend speaks
-                the OpenAI Responses API, so the forced function call emits the
-                response schema directly as tool arguments — eliminating the
-                invalid-``\\escape`` retry storm (issue #2504). When False, falls
-                back to schema-in-prompt + JSON parse, now hardened with a lenient
-                invalid-escape repair before giving up.
+            strict_schema: Hold the reply to the response schema (the Responses API's
+                ``text.format`` json_schema, constrained decoding) instead of
+                prompt-injecting the schema and parsing free-form text. This used to be a
+                single forced function tool whose arguments were the schema (issue #2504);
+                no request carries tools any more (see ``tools_via_schema``). Either way the
+                reply is parsed with a lenient invalid-escape repair before giving up.
         """
-        start_time = time.time()
+        start_time = time.perf_counter()
 
         # Proactively refresh the OAuth access_token if it's near expiry.
         # Cheap when fresh: a JWT exp decode + comparison.
@@ -432,64 +600,59 @@ class CodexLLM(LLMInterface):
             else:
                 user_messages.append(msg)
 
-        # Structured output: prefer a single forced function tool (constrained
-        # decoding) over text-injecting the schema and parsing the reply. The
-        # forced tool guarantees schema-shaped JSON in the tool arguments,
-        # eliminating the invalid-\escape retry storm (issue #2504). When
-        # strict_schema is off we keep the schema-in-prompt + json.loads
-        # fallback (now hardened with a lenient escape repair) for callers that
-        # can't force tools.
+        # Structured output: held to the schema by ``text.format`` (constrained decoding)
+        # when strict, else the schema in the prompt and a lenient json.loads.
         schema = None
-        use_forced_tool = False
         if response_format is not None and hasattr(response_format, "model_json_schema"):
-            schema = strict_json_schema(response_format) if strict_schema else response_format.model_json_schema()
-            if strict_schema:
-                use_forced_tool = True
-            else:
-                schema_msg = f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, indent=2, ensure_ascii=False)}"
-                system_instruction += schema_msg
+            schema = strict_json_schema(response_format) if strict_schema else provider_json_schema(response_format)
+            if not strict_schema:
+                schema_msg = f"\n\nYou must respond with valid JSON matching this schema:\n{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
+                on_turn = with_schema_on_turn(user_messages, schema_msg)
+                if on_turn is not None:
+                    user_messages = on_turn
+                else:
+                    system_instruction += schema_msg
 
-        # gpt-5.2-codex only supports "detailed" reasoning summary
-        reasoning_summary = "detailed" if "5.2" in self.model else self.reasoning_summary
-
-        # Build Codex request payload
+        # The system text goes in as the first input message (role ``developer``), not in
+        # ``instructions``. The backend does not reuse ``instructions`` as a cached prefix
+        # once the input after it changes (on gpt-6.2-sol: 0 cached tokens across calls
+        # sharing a 3.6k-token system prompt), while the same text as the first input
+        # message is cached (#6564). ``instructions`` is sent empty, which the backend accepts.
+        input_messages = [{"role": "developer", "content": system_instruction}] if system_instruction else []
         payload = {
             "model": self.model,
-            "instructions": system_instruction,
+            "instructions": "",
             "input": [
                 {
                     "type": "message",
                     "role": msg.get("role", "user"),
-                    "content": msg.get("content", ""),
+                    "content": _to_responses_content(msg.get("content", ""), msg.get("role", "user")),
                 }
-                for msg in user_messages
+                for msg in input_messages + user_messages
             ],
-            "tools": [],
-            "tool_choice": "auto",
-            "parallel_tool_calls": True,
-            "reasoning": self._reasoning_payload(reasoning_summary),
+            "reasoning": self._reasoning_payload(),
             "store": False,  # Codex uses stateless mode
             "stream": True,  # SSE streaming
-            "include": ["reasoning.encrypted_content"],
-            "prompt_cache_key": str(uuid.uuid4()),
+            "prompt_cache_key": _prompt_cache_key(messages),
         }
-        payload.update(self._extra_body)
-
-        if use_forced_tool and schema is not None:
-            # Single function tool whose parameters ARE the response schema;
-            # force it via tool_choice so the backend does constrained decoding.
-            payload["tools"] = [
-                {
-                    "type": "function",
-                    "name": _STRUCTURED_TOOL_NAME,
-                    "description": "Return the structured response.",
-                    "parameters": schema,
+        if strict_schema and schema is not None:
+            payload["text"] = {
+                "format": {
+                    "type": "json_schema",
+                    "name": getattr(response_format, "__name__", "response"),
+                    "schema": schema,
+                    "strict": True,
                 }
-            ]
-            payload["tool_choice"] = {"type": "function", "name": _STRUCTURED_TOOL_NAME}
-            payload["parallel_tool_calls"] = False
+            }
+        # Merged, not replaced: a configured {"text": {"verbosity": ...}} or
+        # {"reasoning": {"summary": ...}} keeps the schema and effort Hindsight set (#6640).
+        payload.update(merge_extra_body(payload, self._extra_body))
 
         headers = self._build_request_headers()
+        # The ChatGPT backend routes Responses cache affinity on ``session-id``, not on
+        # the body's ``prompt_cache_key`` (openai/codex#44862): without it one operation's
+        # calls land on different hosts and its growing prompt prefix is rarely reused.
+        headers["session-id"] = str(payload["prompt_cache_key"])
 
         url = f"{self.base_url}/codex/responses"
 
@@ -499,127 +662,21 @@ class CodexLLM(LLMInterface):
         # separate auth-recovery attempt that shouldn't compete with backoff.
         attempt = 0
         while True:
+            attempt_started = time.perf_counter()
             try:
                 async with attempt_context() if attempt_context is not None else nullcontext():
                     set_stage(f"llm.codex.{scope}.attempt={attempt + 1}/{max_retries + 1}")
-                    response = await self._client.post(url, json=payload, headers=headers, timeout=120.0)
-                    response.raise_for_status()
+                    async with self._stream_request(url, payload, headers) as response:
+                        reply = await self._parse_sse_stream(response)
+                        content = reply.text
 
-                    # Forced-tool path: read structured output from the function-call
-                    # arguments (already a JSON string in a dedicated channel) rather
-                    # than from free-form assistant text.
-                    if use_forced_tool:
-                        text_content, tool_calls = await self._parse_sse_tool_stream(response)
-                        content = text_content or ""
-                    else:
-                        tool_calls = []
-                        content = await self._parse_sse_stream(response)
-
-                # Codex SSE carries no usage block; stash the same char/4 estimate
-                # the success path traces so a later parse/validate failure records
-                # consistent (estimated) token counts rather than zero (#2387).
-                stash_response_usage(
-                    LLMResponseUsage(
-                        input_tokens=sum(len(m.get("content", "")) for m in messages) // 4,
-                        output_tokens=len(content) // 4,
-                    )
-                )
-
-                # Handle structured output
-                if use_forced_tool:
-                    tool_input = None
-                    for tc in tool_calls:
-                        if tc.name == _STRUCTURED_TOOL_NAME:
-                            tool_input = tc.arguments if isinstance(tc.arguments, dict) else None
-                            break
-                    if tool_input is None:
-                        # Model ignored the forced tool (rare — e.g. a gateway that
-                        # drops tool_choice). Retry so we don't hard-fail.
-                        logger.warning(
-                            f"Codex forced structured tool missing from response "
-                            f"(attempt {attempt + 1}/{max_retries + 1})"
-                        )
-                        if attempt < max_retries:
-                            backoff = min(initial_backoff * (2**attempt), max_backoff)
-                            await asyncio.sleep(backoff)
-                            attempt += 1
-                            continue
-                        raise RuntimeError("Codex did not return the forced structured_response tool call")
-                    content = json.dumps(tool_input)
-                    result = tool_input if skip_validation else response_format.model_validate(tool_input)
-                elif response_format is not None:
-                    # Models may wrap JSON in markdown
-                    clean_content = content
-                    if "```json" in content:
-                        clean_content = content.split("```json")[1].split("```")[0].strip()
-                    elif "```" in content:
-                        clean_content = content.split("```")[1].split("```")[0].strip()
-
-                    try:
-                        json_data = json.loads(clean_content)
-                    except json.JSONDecodeError as e:
-                        # Escape-heavy content deterministically re-fails every
-                        # retry (issue #2504). Try a lenient invalid-escape repair
-                        # before burning a retry / re-raising.
-                        try:
-                            json_data = json.loads(_repair_invalid_json_escapes(clean_content))
-                            logger.info("Codex JSON parsed after repairing invalid escape sequences")
-                        except json.JSONDecodeError:
-                            logger.warning(f"Codex JSON parse error (attempt {attempt + 1}/{max_retries + 1}): {e}")
-                            if attempt < max_retries:
-                                backoff = min(initial_backoff * (2**attempt), max_backoff)
-                                await asyncio.sleep(backoff)
-                                attempt += 1
-                                continue
-                            raise
-
-                    if skip_validation:
-                        result = json_data
-                    else:
-                        result = response_format.model_validate(json_data)
+                # The backend reports real counts in ``response.completed``; fall back
+                # to a char/4 estimate only for a stream that ended without one.
+                # Stashed before parsing so a later parse/validate failure traces
+                # the same counts the success path does (#2387).
+                if reply.usage is not None:
+                    token_usage = reply.usage
                 else:
-                    result = content
-
-                # Record metrics
-                duration = time.time() - start_time
-                metrics = get_metrics_collector()
-                metrics.record_llm_call(
-                    provider=self.provider,
-                    model=self.model,
-                    scope=scope,
-                    duration=duration,
-                    input_tokens=0,  # Codex doesn't report token counts in SSE
-                    output_tokens=0,
-                    success=True,
-                )
-
-                # Record trace span
-                try:
-                    from hindsight_api.tracing import _serialize_for_span, get_span_recorder
-
-                    # Estimate tokens for tracing
-                    estimated_input = sum(len(m.get("content", "")) for m in messages) // 4
-                    estimated_output = len(content) // 4
-                    span_recorder = get_span_recorder()
-                    span_recorder.record_llm_call(
-                        provider=self.provider,
-                        model=self.model,
-                        scope=scope,
-                        messages=messages,
-                        response_content=_serialize_for_span(result),
-                        input_tokens=estimated_input,
-                        output_tokens=estimated_output,
-                        duration=duration,
-                        finish_reason=None,
-                        error=None,
-                    )
-                except Exception as span_error:
-                    # Tracing must remain best-effort, but expose instrumentation
-                    # bugs that would otherwise silently erase spans (#3025).
-                    logger.debug("Codex span recording failed: %s", span_error, exc_info=True)
-
-                if return_usage:
-                    # Codex doesn't provide token counts, estimate based on content
                     estimated_input = sum(len(m.get("content", "")) for m in messages) // 4
                     estimated_output = len(content) // 4
                     token_usage = TokenUsage(
@@ -627,12 +684,92 @@ class CodexLLM(LLMInterface):
                         output_tokens=estimated_output,
                         total_tokens=estimated_input + estimated_output,
                     )
-                    return result, token_usage
+                stash_response_usage(
+                    LLMResponseUsage(
+                        input_tokens=token_usage.input_tokens,
+                        output_tokens=token_usage.output_tokens,
+                        cached_tokens=token_usage.cached_tokens,
+                        thoughts_tokens=token_usage.thoughts_tokens,
+                    )
+                )
 
-                return result
+                # Handle structured output
+                if response_format is not None:
+                    # Models may wrap JSON in markdown; the shared helper strips
+                    # fences line-based, so a JSON value that itself contains the
+                    # text "```json" is no longer truncated (#4819).
+                    #
+                    # Small slips are repaired before burning a retry (#7231). Escape-heavy
+                    # content (``\d``, ``C:\Users``) deterministically re-fails every retry
+                    # (#2504); a codex-only invalid-escape fixer handled that before the shared
+                    # repair, which covers it, took over. A stream that ended on
+                    # ``response.incomplete`` (token cap) is parsed strictly, never repaired.
+                    try:
+                        result = parse_json_reply(
+                            content, response_format, skip_validation=skip_validation, complete=not reply.incomplete
+                        )
+                    except json.JSONDecodeError as e:
+                        logger.warning(f"Codex JSON parse error (attempt {attempt + 1}/{max_retries + 1}): {e}")
+                        if attempt < max_retries:
+                            record_retried_attempt(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                messages=messages,
+                                error=e,
+                                started=attempt_started,
+                            )
+                            backoff = min(initial_backoff * (2**attempt), max_backoff)
+                            await asyncio.sleep(backoff)
+                            attempt += 1
+                            continue
+                        raise
+                else:
+                    result = content
 
-            except httpx.HTTPStatusError as e:
-                status_code = e.response.status_code
+                # Record metrics
+                duration = time.perf_counter() - start_time
+                metrics = get_metrics_collector()
+                metrics.record_llm_call(
+                    provider=self.provider,
+                    model=self.model,
+                    scope=scope,
+                    duration=duration,
+                    input_tokens=token_usage.input_tokens,
+                    output_tokens=token_usage.output_tokens,
+                    success=True,
+                    cached_input_tokens=token_usage.cached_tokens,
+                    thoughts_tokens=token_usage.thoughts_tokens,
+                )
+
+                # Record trace span
+                try:
+                    from hindsight_api.tracing import _serialize_for_span, get_span_recorder
+
+                    span_recorder = get_span_recorder()
+                    span_recorder.record_llm_call(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        response_content=_serialize_for_span(result),
+                        input_tokens=token_usage.input_tokens,
+                        output_tokens=token_usage.output_tokens,
+                        duration=duration,
+                        finish_reason=None,
+                        error=None,
+                        cached_tokens=token_usage.cached_tokens,
+                        thoughts_tokens=token_usage.thoughts_tokens,
+                    )
+                except Exception as span_error:
+                    # Tracing must remain best-effort, but expose instrumentation
+                    # bugs that would otherwise silently erase spans (#3025).
+                    logger.debug("Codex span recording failed: %s", span_error, exc_info=True)
+
+                return LLMCallResult(content=result, usage=token_usage)
+
+            except UpstreamHTTPError as e:
+                status_code = e.status_code
 
                 # Auth error: try one OAuth refresh + retry before giving up.
                 # The proactive refresh at the top of this method catches most
@@ -653,6 +790,14 @@ class CodexLLM(LLMInterface):
                             # budget slot — this is a dedicated auth-recovery
                             # attempt that shouldn't compete with backoff.
                             headers["Authorization"] = f"Bearer {self.access_token}"
+                            record_retried_attempt(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                messages=messages,
+                                error=e,
+                                started=attempt_started,
+                            )
                             logger.info("Codex auth refreshed after auth error; retrying request once")
                             continue
                         except CodexRefreshExpiredError as refresh_err:
@@ -666,22 +811,38 @@ class CodexLLM(LLMInterface):
                                 f"Codex token refresh attempt failed: {type(refresh_err).__name__}: {refresh_err}"
                             )
                             # Fall through to the original raise below.
-                    logger.error(f"Codex auth error (HTTP {status_code}): {e.response.text[:200]}")
+                    logger.error(f"Codex auth error (HTTP {status_code}): {e.body[:200]}")
                     raise RuntimeError(
                         "Codex authentication failed. Your OAuth token may have expired.\n"
                         "Run 'codex auth login' to re-authenticate."
                     ) from e
 
+                _raise_codex_quota_defer(
+                    e,
+                    provider=self.provider,
+                    model=self.model,
+                    scope=scope,
+                    max_backoff=max_backoff,
+                )
+
                 # Diagnostic dump (opt-in) of the exact request behind any 4xx.
                 dump_request_on_4xx(scope=scope, provider=self.provider, model=self.model, err=e, request=payload)
 
                 # Log the actual error message from the API
-                error_detail = e.response.text[:500] if hasattr(e.response, "text") else str(e)
+                error_detail = e.body[:500]
 
                 if attempt < max_retries:
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
                     logger.warning(
                         f"Codex HTTP error {status_code} (attempt {attempt + 1}/{max_retries + 1}): {error_detail}"
+                    )
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
                     )
                     await asyncio.sleep(backoff)
                     attempt += 1
@@ -692,10 +853,18 @@ class CodexLLM(LLMInterface):
                     )
                     raise
 
-            except httpx.RequestError as e:
+            except aiohttp.ClientError as e:
                 if attempt < max_retries:
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
                     logger.warning(f"Codex connection error (attempt {attempt + 1}/{max_retries + 1}): {e}")
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     await asyncio.sleep(backoff)
                     attempt += 1
                     continue
@@ -707,7 +876,71 @@ class CodexLLM(LLMInterface):
                 logger.error(f"Unexpected Codex error: {type(e).__name__}: {e}")
                 raise
 
-    async def _parse_sse_stream(self, response: httpx.Response) -> str:
+    @asynccontextmanager
+    async def _stream_request(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+    ) -> AsyncIterator[aiohttp.ClientResponse]:
+        """POST and hand back the still-streaming response under a total deadline.
+
+        Two things this gives that a buffered POST did not (issue #3898):
+
+        * ``asyncio.timeout`` bounds the request *and* the caller's parse of the
+          body. The session's own timeout is per socket read, so a backend that
+          keeps sending bytes resets it forever; only a wall-clock deadline ends that.
+        * The body is consumed incrementally, so ``_iter_sse_lines`` can abandon a
+          runaway response instead of buffering megabytes of it before any parsing runs.
+
+        A 4xx/5xx is raised as :class:`UpstreamHTTPError` with its body already read,
+        so callers classify on ``status_code`` and log ``body``.
+        """
+        deadline = asyncio.timeout(self._request_timeout)
+        try:
+            async with deadline:
+                async with self._session.get().post(url, json=payload, headers=headers) as response:
+                    await raise_for_status(response)
+                    yield response
+        except TimeoutError as e:
+            # Only the wall-clock deadline is a runaway; a per-phase timeout from the
+            # session (a silent backend) propagates as the transport error it is.
+            if not deadline.expired():
+                raise
+            raise CodexRunawayStreamError(
+                f"Codex response exceeded the {self._request_timeout:g}s deadline "
+                f"(HINDSIGHT_API_LLM_TIMEOUT or its per-operation override)"
+            ) from e
+
+    async def _iter_sse_lines(self, response: aiohttp.ClientResponse) -> AsyncIterator[str]:
+        """Yield SSE lines as the body arrives.
+
+        Lines split the way ``str.splitlines`` does (what httpx's ``aiter_lines``
+        did), including a ``\\r\\n`` that straddles two chunks. aiohttp's own line
+        reader is not used: it raises on a line longer than its buffer limit.
+        """
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pending: list[str] = []
+        async for chunk in response.content.iter_any():
+            text = decoder.decode(chunk)
+            if not _LINE_BREAK_RE.search(text):
+                # Still inside one line: defer the join so a long line costs linear time.
+                pending.append(text)
+                continue
+            lines = ("".join(pending) + text).splitlines(keepends=True)
+            pending = []
+            # The last piece is incomplete unless it ends on a break — and a lone
+            # "\r" may be the first half of a "\r\n" the next chunk completes.
+            last = lines[-1]
+            if not _LINE_BREAK_RE.match(last[-1]) or last.endswith("\r"):
+                pending.append(lines.pop())
+            for line in lines:
+                yield line.splitlines()[0]
+        rest = "".join(pending) + decoder.decode(b"", final=True)
+        for line in rest.splitlines():
+            yield line
+
+    async def _parse_sse_stream(self, response: aiohttp.ClientResponse) -> _CodexStreamReply:
         """
         Parse Server-Sent Events (SSE) stream from Codex API.
 
@@ -715,12 +948,21 @@ class CodexLLM(LLMInterface):
             response: HTTP response with SSE stream.
 
         Returns:
-            Extracted text content from stream.
+            The text content and token usage the stream carried.
         """
-        full_text = ""
+        # Text per output item, in stream order: a reply can hold several assistant
+        # messages, and only one is the answer (``_reply_message_index``, #6347). Deltas
+        # carry the text; a finished item repeats it, so its text is only the fallback
+        # for an item that streamed no deltas.
+        texts: dict[Any, str] = {}
+        streamed: set[Any] = set()
+        phases: dict[Any, str] = {}
+        usage: TokenUsage | None = None
+        incomplete = False
         event_type = None
+        reply_chars = 0
 
-        async for line in response.aiter_lines():
+        async for line in self._iter_sse_lines(response):
             if not line:
                 continue
 
@@ -736,311 +978,59 @@ class CodexLLM(LLMInterface):
 
                 try:
                     data = json.loads(data_str)
+                    _raise_on_sse_failure(event_type, data)
+                    _raise_on_content_filter(event_type, data)
+                    incomplete = incomplete or event_type == "response.incomplete"
+                    usage = _usage_from_completed_event(event_type, data) or usage
 
-                    # Extract content based on event type
-                    if event_type == "response.text.delta" and "delta" in data:
-                        full_text += data["delta"]
-                    elif event_type == "response.content_part.delta" and "delta" in data:
-                        full_text += data["delta"]
-                    # Check for item content
-                    elif "item" in data:
+                    if (
+                        event_type
+                        in ("response.output_text.delta", "response.text.delta", "response.content_part.delta")
+                        and "delta" in data
+                    ):
+                        key = data.get("output_index", data.get("item_id"))
+                        texts[key] = texts.get(key, "") + data["delta"]
+                        streamed.add(key)
+                        reply_chars += len(data["delta"])
+                        if reply_chars > _MAX_REPLY_CHARS:
+                            raise CodexRunawayStreamError(
+                                f"Codex reply exceeded {_MAX_REPLY_CHARS} characters without completing; "
+                                "abandoning the stream"
+                            )
+                    # Only message items are the reply: a reasoning item can carry content too.
+                    elif (
+                        isinstance(data.get("item"), dict)
+                        and data["item"].get("type") == "message"
+                        and "content" in data["item"]
+                    ):
                         item = data["item"]
-                        if "content" in item:
+                        key = data.get("output_index", item.get("id"))
+                        if isinstance(item.get("phase"), str):
+                            phases[key] = item["phase"]
+                        if key not in streamed:
                             content = item["content"]
                             if isinstance(content, list):
-                                for part in content:
-                                    if isinstance(part, dict) and "text" in part:
-                                        full_text += part["text"]
-                            elif isinstance(content, str):
-                                full_text += content
+                                text = "".join(
+                                    part["text"] for part in content if isinstance(part, dict) and "text" in part
+                                )
+                            else:
+                                text = content if isinstance(content, str) else ""
+                            texts[key] = text
 
                 except json.JSONDecodeError:
                     # Skip malformed JSON events
                     pass
 
-        return full_text
-
-    async def call_with_tools(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        max_completion_tokens: int | None = None,
-        temperature: float | None = None,
-        scope: str = "tools",
-        max_retries: int = 5,
-        initial_backoff: float = 1.0,
-        max_backoff: float = 30.0,
-        tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_AUTO,
-        attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> LLMToolCallResult:
-        """
-        Make API call with tool calling support.
-
-        Parses Codex SSE stream to extract tool calls from response.output_item.done events.
-        Tools are converted from OpenAI format to Codex format (flat structure at top level).
-
-        Args:
-            messages: List of message dicts. Can include tool results with role='tool'.
-            tools: List of tool definitions in OpenAI format.
-            max_completion_tokens: Maximum tokens in response.
-            temperature: Sampling temperature.
-            scope: Scope identifier for tracking.
-            max_retries: Maximum retry attempts.
-            initial_backoff: Initial backoff time in seconds.
-            max_backoff: Maximum backoff time in seconds.
-            tool_choice: Canonical tool-selection policy.
-
-        Returns:
-            LLMToolCallResult with content and/or tool_calls.
-        """
-        start_time = time.time()
-
-        # Proactively refresh the OAuth access_token if it's near expiry.
-        # Same rationale as in ``call()`` — keeps the request from leaving
-        # the client carrying a token that's already past ``exp``.
-        await self._ensure_fresh_token()
-
-        # Prepare system instructions
-        system_instruction = ""
-        user_messages = []
-
-        for msg in messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-
-            if role == "system":
-                system_instruction += ("\n\n" + content) if system_instruction else content
-            elif role == "tool":
-                # Handle tool results
-                user_messages.append(
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": f"Tool result: {content}",
-                    }
-                )
-            else:
-                user_messages.append(
-                    {
-                        "type": "message",
-                        "role": role,
-                        "content": content,
-                    }
-                )
-
-        # Convert tools to Codex format
-        # Codex expects tools with type and name/description/parameters at top level
-        codex_tools = []
-        for tool in tools:
-            func = tool.get("function", {})
-            codex_tools.append(
-                {
-                    "type": "function",
-                    "name": func.get("name", ""),
-                    "description": func.get("description", ""),
-                    "parameters": func.get("parameters", {}),
-                }
-            )
-
-        # gpt-5.2-codex only supports "detailed" reasoning summary
-        reasoning_summary = "detailed" if "5.2" in self.model else self.reasoning_summary
-
-        payload = {
-            "model": self.model,
-            "instructions": system_instruction,
-            "input": user_messages,
-            "tools": codex_tools,
-            "tool_choice": (
-                {"type": "function", "name": tool_choice.selected_function_name}
-                if tool_choice.mode is LLMToolChoiceMode.NAMED
-                else tool_choice.mode.value
-            ),
-            "parallel_tool_calls": True,
-            "reasoning": self._reasoning_payload(reasoning_summary),
-            "store": False,
-            "stream": True,
-            "include": ["reasoning.encrypted_content"],
-            "prompt_cache_key": str(uuid.uuid4()),
-        }
-        payload.update(self._extra_body)
-
-        headers = self._build_request_headers()
-
-        url = f"{self.base_url}/codex/responses"
-
-        # Debug logging for troubleshooting
-        logger.debug(f"Codex tool call request: url={url}, model={payload['model']}, tools={len(codex_tools)}")
-
-        # One reactive refresh attempt on auth failure, mirroring call().
-        # ``call_with_tools`` doesn't have a retry loop, so we hand-roll a
-        # single retry after refreshing the token. Any non-auth error still
-        # surfaces immediately to keep behavior identical for callers.
-        attempted_refresh_after_auth_error = False
-
-        async def _request_attempt(attempt: int) -> tuple[str | None, list[LLMToolCall]]:
-            async with attempt_context() if attempt_context is not None else nullcontext():
-                set_stage(f"llm.codex.tools.attempt={attempt}/2")
-                response = await self._client.post(url, json=payload, headers=headers, timeout=120.0)
-                if response.status_code != 200:
-                    # 401/403 on the first attempt may still be recovered by the
-                    # reactive token refresh below — don't log those as errors yet.
-                    detail = f"Codex API error {response.status_code}: {response.text[:500]}"
-                    if response.status_code in (401, 403) and not attempted_refresh_after_auth_error:
-                        logger.warning(f"{detail} (will attempt token refresh)")
-                    else:
-                        logger.error(detail)
-                response.raise_for_status()
-                return await self._parse_sse_tool_stream(response)
-
-        try:
-            try:
-                content, tool_calls = await _request_attempt(1)
-            except httpx.HTTPStatusError as auth_error:
-                response = auth_error.response
-                if response.status_code not in (401, 403) or attempted_refresh_after_auth_error:
-                    raise
-                attempted_refresh_after_auth_error = True
-                try:
-                    await self._refresh_oauth_tokens(
-                        reason=f"reactive (HTTP {response.status_code} from codex backend in call_with_tools)",
-                        force=True,
-                    )
-                    headers["Authorization"] = f"Bearer {self.access_token}"
-                    logger.info("Codex auth refreshed after auth error; retrying tool-call request once")
-                    content, tool_calls = await _request_attempt(2)
-                except CodexRefreshExpiredError as refresh_err:
-                    logger.error(
-                        "Codex refresh_token is permanently invalid; cannot recover from auth error in tool-call path"
-                    )
-                    raise RuntimeError(
-                        "Codex authentication failed and the refresh_token is no longer valid.\n"
-                        "Run 'codex auth login' to re-authenticate."
-                    ) from refresh_err
-                except Exception as refresh_err:
-                    logger.error(
-                        f"Codex token refresh attempt failed in tool-call path: {type(refresh_err).__name__}: {refresh_err}"
-                    )
-                    raise auth_error
-
-            duration = time.time() - start_time
-            metrics = get_metrics_collector()
-            metrics.record_llm_call(
-                provider=self.provider,
-                model=self.model,
-                scope=scope,
-                duration=duration,
-                input_tokens=0,
-                output_tokens=0,
-                success=True,
-            )
-
-            # Record OpenTelemetry span
-            try:
-                from hindsight_api.tracing import get_span_recorder
-
-                span_recorder = get_span_recorder()
-                # Convert LLMToolCall objects to dicts for span recording
-                tool_calls_dict = (
-                    [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls]
-                    if tool_calls
-                    else None
-                )
-                span_recorder.record_llm_call(
-                    provider=self.provider,
-                    model=self.model,
-                    scope=scope,
-                    messages=messages,
-                    response_content=content,
-                    input_tokens=0,  # Codex doesn't provide token counts
-                    output_tokens=0,
-                    duration=duration,
-                    finish_reason="tool_calls" if tool_calls else "stop",
-                    error=None,
-                    tool_calls=tool_calls_dict,
-                )
-            except Exception:
-                pass  # logging failure must never affect the operation
-
-            return LLMToolCallResult(
-                content=content,
-                tool_calls=tool_calls,
-                finish_reason="tool_calls" if tool_calls else "stop",
-                input_tokens=0,
-                output_tokens=0,
-            )
-
-        except Exception as e:
-            # Diagnostic dump (opt-in) of the exact request behind any 4xx.
-            dump_request_on_4xx(scope=scope, provider=self.provider, model=self.model, err=e, request=payload)
-            logger.error(f"Codex tool call error: {e}")
-            raise
-
-    async def _parse_sse_tool_stream(self, response: httpx.Response) -> tuple[str | None, list[LLMToolCall]]:
-        """
-        Parse SSE stream for tool calls and content.
-
-        Returns:
-            Tuple of (content, tool_calls).
-        """
-        content = ""
-        tool_calls: list[LLMToolCall] = []
-        event_type = None
-
-        async for line in response.aiter_lines():
-            if not line:
-                continue
-
-            if line.startswith("event: "):
-                event_type = line[7:]
-
-            elif line.startswith("data: "):
-                data_str = line[6:]
-                if data_str == "[DONE]":
-                    break
-
-                try:
-                    data = json.loads(data_str)
-
-                    # Extract text content
-                    if event_type == "response.text.delta" and "delta" in data:
-                        content += data["delta"]
-
-                    # Extract completed tool calls from response.output_item.done
-                    elif event_type == "response.output_item.done":
-                        item = data.get("item", {})
-                        if item.get("type") == "function_call" and item.get("status") == "completed":
-                            tool_name = item.get("name", "")
-                            arguments_str = item.get("arguments", "{}")
-                            call_id = item.get("call_id", "")
-
-                            try:
-                                arguments = json.loads(arguments_str)
-                            except json.JSONDecodeError:
-                                # Escape-heavy content can emit invalid \escape
-                                # sequences (issue #2504); repair before giving up.
-                                try:
-                                    arguments = json.loads(_repair_invalid_json_escapes(arguments_str))
-                                except json.JSONDecodeError:
-                                    logger.warning(f"Failed to parse tool arguments: {arguments_str}")
-                                    arguments = {}
-
-                            tool_calls.append(
-                                LLMToolCall(
-                                    id=call_id,
-                                    name=tool_name,
-                                    arguments=arguments,
-                                )
-                            )
-
-                except json.JSONDecodeError as e:
-                    logger.warning(f"Failed to parse SSE data: {e}, data_str: {data_str[:200]}")
-
-        return content if content else None, tool_calls
+        if not texts:
+            return _CodexStreamReply(text="", usage=usage, incomplete=incomplete)
+        keys = list(texts)
+        reply_key = keys[_reply_message_index([phases.get(key) for key in keys])]
+        return _CodexStreamReply(text=texts[reply_key], usage=usage, incomplete=incomplete)
 
     async def cleanup(self) -> None:
-        """Clean up HTTP clients."""
-        await self._client.aclose()
-        self._auth_manager.close()
+        """Clean up HTTP sessions."""
+        await self._session.close()
+        await self._auth_manager.close()
 
     def supports_attempt_scoped_concurrency(self) -> bool:
         return True

@@ -6,9 +6,9 @@ description: "Add persistent, automated memory to your OpenClaw agent with Hinds
 
 # OpenClaw
 
-Local, long term memory for [OpenClaw](https://openclaw.ai) agents using [Hindsight](https://vectorize.io/hindsight).
+Local, long term memory for [OpenClaw](https://openclaw.ai) agents using [Hindsight](https://hindsight.ai).
 
-This plugin integrates [hindsight-embed](https://vectorize.io/hindsight/cli), a standalone daemon that bundles Hindsight's memory engine (API + PostgreSQL) into a single command. Everything runs locally on your machine, reuses the LLM you're already paying for, and costs nothing extra.
+This plugin integrates [hindsight-embed](https://hindsight.ai/oss/cli), a standalone daemon that bundles Hindsight's memory engine (API + PostgreSQL) into a single command. Everything runs locally on your machine, reuses the LLM you're already paying for, and costs nothing extra.
 
 [View Changelog →](/changelog/integrations/openclaw)
 
@@ -17,8 +17,10 @@ This plugin integrates [hindsight-embed](https://vectorize.io/hindsight/cli), a 
 **Step 1: Install the plugin**
 
 ```bash
-openclaw plugins install @vectorize-io/hindsight-openclaw
+openclaw plugins install npm:@vectorize-io/hindsight-openclaw --force
 ```
+
+The `npm:` prefix matters on OpenClaw 2026.11+, where a bare name is looked up on ClawHub: the official plugin is not there, and the `hindsight` packages ClawHub does list are third-party. OpenClaw asks for `--force` because npm packages skip ClawHub's review. On older OpenClaw, use `openclaw plugins install @vectorize-io/hindsight-openclaw`.
 
 **Step 2: Run the setup wizard**
 
@@ -32,9 +34,11 @@ npx --package @vectorize-io/hindsight-openclaw hindsight-openclaw-setup
 
 The wizard walks you through picking one of three install modes:
 
-- **Cloud** — managed Hindsight at `https://api.hindsight.vectorize.io`. Paste your cloud API token when prompted (masked input). No local setup needed.
+- **Cloud** — managed Hindsight at `https://api.hindsight.ai`. Paste your cloud API token when prompted (masked input). No local setup needed.
 - **External API** — your own running Hindsight deployment. Prompts for the URL and, optionally, the token value (masked).
 - **Embedded daemon** — spawns a local `hindsight-embed` daemon on this machine. Prompts for the LLM provider (OpenAI / Anthropic / Gemini / Groq / Claude Code / OpenAI Codex / Ollama) and the API key (masked).
+
+The wizard also gives Hindsight OpenClaw's memory slot (`plugins.slots.memory`). OpenClaw keeps a memory plugin disabled until it holds that slot, so if you configure the plugin by hand, set it too: `openclaw config set plugins.slots.memory hindsight-openclaw`.
 
 The interactive wizard stores credentials **inline** in `openclaw.json` for simplicity. For CI / production you can store credentials as a [`SecretRef`](#llm-configuration) (resolved from an env var, file, or exec source at startup, never saved on disk) by either passing `--token-env` / `--api-key-env` to the non-interactive wizard or switching an existing field afterwards via `openclaw config set ... --ref-source env|file|exec`.
 
@@ -86,9 +90,11 @@ The plugin will automatically capture conversations after each turn and inject r
 
 **Auto-Recall:** Before each agent response, relevant memories are automatically injected into the context (up to 1024 tokens by default). The agent uses past context without needing to call tools.
 
-**Manual Knowledge Tools:** When `enableKnowledgeTools` is enabled, the plugin exposes `agent_knowledge_*` tools for explicit memory lookup, deliberate reflection, document ingest, and knowledge-page management. Use `agent_knowledge_recall` for ordinary lookup and `agent_knowledge_reflect` only when you want Hindsight to synthesize an answer from memories. Automatic injection still uses `recallMaxTokens` and optionally `recallTopK` for a post-response count cap.
-
 **Feedback Loop Prevention:** The plugin automatically strips injected memory tags (`<hindsight_memories>`) before storing conversations. This prevents recalled memories from being re-extracted as new facts, which would cause exponential memory growth and duplicate entries.
+
+**Only real conversation is saved:** Tool lookups (`tool_search`/`tool_describe`, code-mode `catalog.search`/`describe()`) and the results of Hindsight's own tools are left out of what is saved, so tool descriptions don't turn into memories. Messages that another plugin pushes into a run (for example an Advisor correction) are not saved as something the user said, and don't count as turns.
+
+**Clean recall queries:** OpenClaw's own markers are removed from the auto-recall query: `[media attached: …]` notes, inter-session wrappers and external-content frames. A turn with only an image skips recall; a turn with a caption recalls on the caption.
 
 Traditional memory systems give agents a `search_memory` tool - but models don't use it consistently. Auto-recall solves this by injecting memories automatically before every turn.
 
@@ -106,7 +112,6 @@ Optional settings in `~/.openclaw/openclaw.json`:
         "enabled": true,
         "config": {
           "apiPort": 9077,
-          "daemonIdleTimeout": 0,
           "embedVersion": "latest"
         }
       }
@@ -116,8 +121,8 @@ Optional settings in `~/.openclaw/openclaw.json`:
 ```
 
 **Options:**
+
 - `apiPort` - Port for the openclaw profile daemon (default: `9077`)
-- `daemonIdleTimeout` - Seconds before daemon shuts down from inactivity (default: `0` = never)
 - `embedVersion` - hindsight-embed version (default: `"latest"`)
 - `llmProvider` - LLM provider for memory extraction (`openai`, `anthropic`, `gemini`, `groq`, `ollama`, `openai-codex`, `claude-code`). Required unless `hindsightApiUrl` is set.
 - `llmModel` - LLM model used with `llmProvider` (provider default if omitted)
@@ -134,30 +139,31 @@ Optional settings in `~/.openclaw/openclaw.json`:
 - `dynamicBankId` - Enable per-context memory banks (default: `true`)
 - `bankId` - Static bank ID used when `dynamicBankId` is `false`.
 - `bankIdPrefix` - Optional prefix for bank IDs (e.g. `"prod"` → `"prod-slack-C123"` or `"prod-shared-bank"`)
+- `agentBankMap` - Explicit `agentId` → `bankId` routing, checked before static/dynamic derivation. Lets a group of agents share one named bank while other agents keep their derived banks. Mapped names are used exactly as given (`bankIdPrefix` is not applied).
 - `dynamicBankGranularity` - Fields used to derive bank ID: `agent`, `channel`, `user`, `provider` (default: `["agent", "channel", "user"]`)
 - `excludeProviders` - Message providers to skip for recall/retain (e.g. `["slack"]`, `["telegram"]`, `["discord"]`)
 - `autoRecall` - Auto-inject memories before each turn (default: `true`). Set to `false` when the agent has its own recall tool.
+- `memoryMode` - `hybrid` (default): auto-recall plus the `hindsight_retain` / `hindsight_recall` / `hindsight_reflect` tools. `context`: auto-recall only. `tools`: tools only, no auto-recall. See [Agent tools](#agent-tools).
+- `allowPageDelete` - offer `hindsight_delete_page_node`, which deletes a folder or page and everything under it. Cannot be undone. Default `false`. The old name `allowKnowledgeDelete` still works. See [Agent tools](#agent-tools).
 - `autoRetain` - Auto-retain conversations after each turn (default: `true`)
 - `retainRoles` - Which message roles to retain (default: `["user", "assistant"]`). Options: `user`, `assistant`, `system`, `tool`
 - `recallBudget` - Recall effort: `"low"`, `"mid"`, or `"high"` (default: `"mid"`). Higher budgets use more retrieval strategies for better results.
-- `recallMaxTokens` - Max tokens for recall response (default: `1024`). Controls how much memory context is injected per turn.
+- `recallMaxTokens` - Max tokens for recall response (default: `1024`). Controls how much memory context is injected per turn. Recall fills this budget with the best matches it has, so on a small bank a narrow question can return most of it; lower it, or cut weak matches with `recallMinScores`.
 - `recallTopK` - Max number of memories to inject per turn (default: unlimited).
-- `recallTypes` - Memory types to recall (default: `["observation"]`). Options: `world`, `experience`, `observation`. Defaults to observations — the consolidated, deduplicated view — to avoid surfacing the same answer multiple times when many raw memories say the same thing.
+- `recallTypes` - Memory types to recall (default: `["observation"]`). Options: `world`, `experience`, `observation`. Defaults to observations — the consolidated, deduplicated view — to avoid surfacing the same answer multiple times when many raw memories say the same thing. Facts that are not consolidated yet (a fresh import or backfill, or a bank with `enableObservations: false`) stay invisible until you add `world` and `experience`.
 - `preferObservations` - When `true`, recall drops raw facts already consolidated into an observation while keeping unconsolidated ones (default: `false`). Pair it with a `recallTypes` that includes raw types (e.g. `["observation", "world", "experience"]`) to surface just-retained facts before consolidation catches up — for example after a `/reset` followed by "what did I just say?" — without duplicating already-consolidated content.
+- `recallIncludeChunks` - When `true`, `hindsight_recall` also returns the original text each memory was extracted from, with its document id, so the agent can check a memory against its source (default: `false`). Auto-recall is unaffected.
+- `recallMinScores` - Optional score floors for auto-recall, keyed by stage (for example `{"reranker": 0.3}`). Missing fields impose no floor; memories with missing or `null` scores pass. Reranker scores are query-local, so use this as a garbage gate rather than a calibrated relevance dial.
 - `recallContextTurns` - Number of prior user turns to include in the recall query (default: `1`).
 - `recallMaxQueryChars` - Max characters for the composed recall query (default: `800`).
+- `recallTimeoutMs` - Deadline for the auto-recall request, in ms (default: `10000`, minimum `1000`). Raise it if recall times out with a high `recallBudget`. The plugin gives OpenClaw's `before_prompt_build` hook this value plus 5 s, so values above OpenClaw's default 15 s take effect; a `plugins.entries.hindsight-openclaw.hooks.timeouts.before_prompt_build` override, if set, still takes precedence.
 - `recallPromptPreamble` - Custom preamble text placed above recalled memories. Overrides the built-in guidance text.
 - `recallInjectionPosition` - Where to inject recalled memories: `"user"` (default), `"prepend"`, or `"append"`. The default injects before the user message and preserves the system prompt cache. Use `"prepend"` or `"append"` when memories need system-level context.
 - `recallRoles` - Which message roles to include when composing the contextual recall query (default: `["user", "assistant"]`).
-- `retainEveryNTurns` - Retain every Nth turn (default: `1` = every turn). Values > 1 enable chunked retention.
+- `retainEveryNTurns` - Retain every Nth turn (default: `1` = every turn). Values > 1 enable chunked retention. When a session ends (`/new`, `/reset`, gateway stop) the turns since the last retain are flushed; on SQLite-backed OpenClaw this needs 2026.10.1 or newer. After `/new` or `/reset` the plugin starts a new document (`openclaw:<sessionKey>:reset:<id>`), and a window never reaches back past the reset; this needs OpenClaw 2026.11.8 or newer.
 - `senderPrefixPattern` - Regex matching a human display-name prefix that some channels prepend to the user's text (e.g. `Alice: today weather?`). Supply the name part only — `Alice|Bob` or `[A-Za-z ]{1,20}` — the `:` separator and anchoring are added by the plugin. When set, the prefix is stripped from both the recall query and the retained transcript, so the sender's name no longer pollutes vector search or get extracted as a fact. Unset (default) strips nothing; an invalid regex is ignored.
 - `retainOverlapTurns` - Extra prior turns included when chunked retention fires (default: `0`).
-- `enableKnowledgeTools` - Register `agent_knowledge_*` tools for explicit agent-driven lookup, reflection, ingest, and knowledge-page management (default: `false`).
 - `debug` - Enable debug logging (default: `false`).
-
-When using `agent_knowledge_recall` manually, pass `max_tokens` to control how much memory text the recall response may contain. The tool has no `max_results` parameter — to cap the number of automatically injected memories, use `recallTopK` on auto-recall instead. When the answer needs verbatim wording or an exact number rather than an extracted fact, pass `include_chunks: true` to also get the raw source text those memories came from, and `max_chunk_tokens` to bound it (default `8192`).
-
-When using `agent_knowledge_reflect`, keep the default conservative settings unless you intentionally need a deeper synthesis: `budget` defaults to `low`, `max_tokens` defaults to `1024`, and `fact_types` defaults to `world`, `experience`, and `observation`. Reflect calls can be more expensive than recall because they retrieve memories and then call the configured Reflect LLM to generate an answer. For production banks, set a finite bank-level `reflect_source_facts_max_tokens` value (for example `4096` or `8192`) instead of leaving it unlimited, so ad-hoc reflection cannot pull an unbounded amount of source facts into the LLM context.
 
 ### Memory Isolation
 
@@ -183,12 +189,42 @@ You can customize which fields are used for bank segmentation with `dynamicBankG
 In this example, memories are isolated per provider + user, meaning the same user shares memories across all channels within a provider.
 
 Available isolation fields:
+
 - `agent` - The agent/bot identity
-- `channel` - The channel or conversation ID
+- `channel` - The channel or conversation ID. All Control UI (dashboard) tabs share one channel, `dashboard`; before plugin 1.2.2 each tab got its own bank.
 - `user` - The user interacting with the agent
 - `provider` - The message provider (e.g. Slack, Discord)
 
 Use `bankIdPrefix` to namespace bank IDs across environments (e.g. `"prod"`, `"staging"`). Set `dynamicBankId` to `false` to use a single shared bank for all conversations. In static mode, the plugin uses `bankId` if set, otherwise the default `openclaw` bank name.
+
+#### Mixing shared and isolated banks
+
+Those two modes are all-or-nothing. When you run several agents in one gateway and want some of them to share knowledge while others stay isolated, use `agentBankMap`:
+
+```json
+{
+  "plugins": {
+    "entries": {
+      "hindsight-openclaw": {
+        "enabled": true,
+        "config": {
+          "dynamicBankId": true,
+          "dynamicBankGranularity": ["agent", "channel", "user"],
+          "agentBankMap": {
+            "inbound": "ps-technology",
+            "outbound": "ps-technology",
+            "limpieza": "ps-limpieza"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+The `inbound` and `outbound` agents share the `ps-technology` bank, `limpieza` writes to `ps-limpieza`, and any agent not listed keeps the bank it would otherwise derive. The map is checked before both static and dynamic derivation, so it also takes precedence over a configured `bankId`.
+
+Agent ids are matched exactly (case-sensitive), and mapped bank names are used exactly as written — `bankIdPrefix` is not applied to them. Mapped banks still receive your configured bank defaults on first use, and auto-recall, auto-retain and the page tools all resolve the same mapped bank.
 
 ### Per-user bank defaults
 
@@ -247,6 +283,8 @@ By default, the plugin retains `user` and `assistant` messages after each turn. 
 
 - `autoRetain` - Set to `false` to disable automatic retention entirely (useful if you handle retention yourself)
 - `retainRoles` - Controls which message roles are included in the retained transcript. Only messages from the last user message onward are retained each turn, preventing duplicate storage.
+- `retainFormat` - How the conversation is serialized (default: `"json"`). `"json"` sends a structured array of `{role, content}` messages; `"text"` sends the legacy `[role: x] … [x:end]` markers.
+- `retainToolCalls` - With `retainFormat: "json"`, keep tool calls and their results in the saved transcript (default: `true`). Tool results are truncated at 2000 characters. Hindsight's own tools and OpenClaw tool discovery are always left out, call and result. Set `false` to save text only.
 
 ### LLM Configuration
 
@@ -259,15 +297,15 @@ should be stored as `SecretRef` values so they're resolved from env vars,
 mounted files, or `exec`-style secret managers (Vault, etc.) at runtime
 instead of sitting in plaintext on disk.
 
-| Provider | `llmProvider` | API key |
-|---|---|---|
-| OpenAI | `openai` | required |
-| Anthropic | `anthropic` | required |
-| Gemini | `gemini` | required |
-| Groq | `groq` | required |
-| Ollama | `ollama` | not required (local) |
-| Claude Code | `claude-code` | not required (uses Claude Code CLI) |
-| OpenAI Codex | `openai-codex` | not required (uses Codex CLI auth) |
+| Provider     | `llmProvider`  | API key                             |
+| ------------ | -------------- | ----------------------------------- |
+| OpenAI       | `openai`       | required                            |
+| Anthropic    | `anthropic`    | required                            |
+| Gemini       | `gemini`       | required                            |
+| Groq         | `groq`         | required                            |
+| Ollama       | `ollama`       | not required (local)                |
+| Claude Code  | `claude-code`  | not required (uses Claude Code CLI) |
+| OpenAI Codex | `openai-codex` | not required (uses Codex CLI auth)  |
 
 **Set provider + API key:**
 
@@ -280,7 +318,7 @@ openclaw config set plugins.entries.hindsight-openclaw.config.llmApiKey \
 **Override the model (optional — Hindsight picks a sensible default per provider):**
 
 ```bash
-openclaw config set plugins.entries.hindsight-openclaw.config.llmModel gpt-4o-mini
+openclaw config set plugins.entries.hindsight-openclaw.config.llmModel gpt-6-luna
 ```
 
 **OpenAI-compatible providers (OpenRouter, Azure OpenAI, vLLM, ...):**
@@ -341,6 +379,7 @@ Configure in `~/.openclaw/openclaw.json`:
 ```
 
 **Options:**
+
 - `hindsightApiUrl` - Full URL to external Hindsight API (e.g., `https://mcp.hindsight.example.com`)
 - `hindsightApiToken` - API token for authentication (optional). **Sensitive** — set as a SecretRef:
 
@@ -352,6 +391,7 @@ Configure in `~/.openclaw/openclaw.json`:
 #### Behavior
 
 When external API mode is enabled:
+
 - **No local daemon** is started (no hindsight-embed process)
 - **Health check** runs on startup to verify API connectivity
 - **All memory operations** (retain, recall, reflect) go to the external API
@@ -370,6 +410,39 @@ tail -f /tmp/openclaw/openclaw-*.log | grep Hindsight
 ```
 
 If you see daemon startup messages instead, verify your configuration is correct.
+
+## Backfilling existing history
+
+The package includes a backfill CLI that imports past OpenClaw sessions into Hindsight.
+
+It reads sessions through the running OpenClaw Gateway (`sessions.list` + `chat.history`), which works on OpenClaw 2026.10+ whether sessions live in SQLite or PostgreSQL. If the Gateway can't be reached it falls back to the old `agents/<agent>/sessions/*.jsonl` files. Each session spawns an `openclaw gateway call`, so a large gateway takes a few seconds per session.
+
+Like live saving, it skips cron, heartbeat and subagent sessions (unless `skipOperationalSessions: false`) and sessions matching `ignoreSessionPatterns` or `statelessSessionPatterns`.
+
+With the default `--bank-strategy mirror-config`, each session goes to the bank live saving would have used, and sessions live saving would have skipped are skipped (for example CLI runs, which have no message provider, and providers in `excludeProviders`). When the bank depends on the user (`dynamicBankGranularity` includes `user`, the default), the backfill needs to know who sent the messages. It can tell for Control UI and `chat.send` sessions and for direct chats, whose session key names the user. Other sessions, such as group chats, are skipped rather than guessed. Each skipped session is printed with the reason. To import them anyway, use `--bank-strategy agent` or `--bank-strategy fixed`.
+
+```bash
+npx --package @vectorize-io/hindsight-openclaw hindsight-openclaw-backfill \
+  --openclaw-root ~/.openclaw \
+  --dry-run
+```
+
+Useful options:
+
+- `--agent <id>` limit import to selected agents
+- `--source auto|gateway|files` where sessions are read from (default `auto`: the Gateway, or the files if it can't be reached)
+- `--exclude-archive` ignore `sessions-archive-from-migration_backup`
+- `--bank-strategy mirror-config|agent|fixed`
+- `--resume` skip only entries already finalized as completed
+- `--checkpoint <path>` store progress outside the default location
+- `--wait-until-drained` block until the touched bank queues have finished and checkpoint state can be finalized
+
+**Backfilled memories wait for consolidation.** With the default `recallTypes: ["observation"]`, recall only sees a fact once Hindsight has consolidated it into an observation, which can take hours after a large backfill. To see them right away, recall the raw types too and drop the duplicates consolidation already covers:
+
+```bash
+openclaw config set plugins.entries.hindsight-openclaw.config.recallTypes '["observation","world","experience"]'
+openclaw config set plugins.entries.hindsight-openclaw.config.preferObservations true
+```
 
 ## Inspecting Memories
 
@@ -406,6 +479,42 @@ uvx hindsight-embed@latest -p openclaw memory list openclaw --limit 10
 uvx hindsight-embed@latest -p openclaw ui
 ```
 
+## OpenClaw compatibility
+
+The plugin is tested against the current OpenClaw release and against older ones.
+Version 0.12.0 and later work with **OpenClaw 2026.7.x through 2026.11.x**.
+
+**If you are on OpenClaw 2026.8.1 or later, upgrade to plugin 0.12.0.** OpenClaw
+2026.8.1 changed how it labels the conversation metadata it attaches to each
+message. Earlier plugin versions no longer recognised those labels, which caused
+three problems on affected setups:
+
+- Turns were skipped instead of being remembered, with
+  `missing stable sender identity` in the gateway log.
+- OpenClaw's internal routing details (sender and channel IDs) were stored as if
+  they were part of the conversation, so they could surface in later recalls.
+- Automatic recall sometimes searched using that metadata instead of what you
+  actually said, returning irrelevant memories.
+
+  0.12.0 reads both the old and new labels, so it is safe on any supported OpenClaw
+  version — you do not need to match plugin and OpenClaw versions.
+
+Two things to expect after installing on OpenClaw 2026.8.1 or later:
+
+- Install prints
+  `Exclusive slot "memory" switched from "memory-core" to "hindsight-openclaw"`.
+  This is correct: Hindsight replaces OpenClaw's built-in memory.
+- `openclaw plugins doctor` then reports that `memory-core` is not selected for
+  the memory slot. This is expected and not an error — it is OpenClaw noting that
+  its built-in memory stepped aside.
+
+:::note Upgrading from 0.11.1 or earlier
+Installing 0.11.x could fail with
+`npm error Cannot read properties of null (reading 'edgesOut')`. That was a
+packaging problem in the plugin, triggered by a change in the npm registry, and
+it is fixed in 0.12.0 — retry the install with the new version.
+:::
+
 ## Troubleshooting
 
 ### Plugin not loading
@@ -414,8 +523,12 @@ uvx hindsight-embed@latest -p openclaw ui
 openclaw plugins list | grep hindsight
 # Should show: ✓ enabled │ Hindsight Memory │ ...
 
+# Hindsight must hold the memory slot, or OpenClaw keeps it disabled
+# ("plugin disabled (memory slot set to "memory-core")"). The setup wizard sets it.
+openclaw config set plugins.slots.memory hindsight-openclaw
+
 # Reinstall if needed
-openclaw plugins install @vectorize-io/hindsight-openclaw
+openclaw plugins install npm:@vectorize-io/hindsight-openclaw --force
 ```
 
 ### Daemon not starting
@@ -466,6 +579,49 @@ openclaw config get plugins.entries.hindsight-openclaw.config.llmProvider
 If you used `--ref-source env`, double-check that the referenced env var
 (e.g. `OPENAI_API_KEY`) is exported in the shell that runs `openclaw gateway`.
 
+## Agent tools
+
+The plugin gives the agent the same three memory tools the Hermes integration does:
+
+- `hindsight_retain` stores something the agent wants remembered (`content`, plus optional `context`, `tags` and `occurred_at`). Configured `retainTags` are added to its tags.
+- `hindsight_recall` searches memory with the same settings as auto-recall (`recallBudget`, `recallMaxTokens`, `recallTypes`, `preferObservations`, `recallMinScores`). With `recallIncludeChunks`, each memory is followed by the text it came from.
+- `hindsight_reflect` answers a question by reasoning over the memories.
+
+It also gives the agent Hindsight's page tools, the same ones Hindsight's MCP server offers:
+
+- `hindsight_get_page_tree`, `hindsight_search_pages` and `hindsight_get_page` browse, search and read the bank's pages.
+- `hindsight_create_page_folder`, `hindsight_create_page` and `hindsight_update_page_node` organise them and create new pages, which Hindsight writes and keeps up to date from the memories.
+- `hindsight_delete_page_node` deletes a folder or page and everything under it. It cannot be undone, so it is only offered with `allowPageDelete: true`.
+
+Before the rename these were `hindsight_get_knowledge_base_tree`, `hindsight_search_knowledge_base`, `hindsight_get_knowledge_page`, `hindsight_create_knowledge_folder`, `hindsight_create_knowledge_page`, `hindsight_update_knowledge_node` and `hindsight_delete_knowledge_node`. A tool allow-list in your OpenClaw config that names an old tool needs the new name; the plugin logs a warning at startup for each old name it finds there.
+
+No tool takes a bank. Each call uses the bank this session's auto-recall and auto-retain use, so `agentBankMap` and per-agent, per-channel and per-user banks all apply, and an agent can't reach another agent's or user's memory. A session that auto-recall would skip (for example one with no stable sender when banks are keyed by user) gets an error instead of a guessed bank.
+
+The session filters apply too: a session matching `ignoreSessionPatterns` gets no tools, and one matching `statelessSessionPatterns` gets no tools while `skipStatelessSessions` is on, and only the reading tools (`hindsight_recall`, `hindsight_reflect` and the page reads) when it is off.
+
+`memoryMode` decides what the agent gets, like Hermes's `memory_mode`:
+
+- `hybrid` (default): auto-recall and the tools.
+- `context`: auto-recall only, no tools.
+- `tools`: the tools only, no auto-recall.
+
+```bash
+openclaw config set plugins.entries.hindsight-openclaw.config.memoryMode tools
+```
+
+**Active Memory** (OpenClaw 2026.11+) runs its deep-recall turn with `hindsight_recall`; the plugin names it for Active Memory, so no `toolsAllow` list is needed. That turn gets no auto-recall and is not saved, since it is an internal search, not part of the conversation.
+
+**`memory_search` and `memory_get` are memory-core's tools, not Hindsight's.** Once Hindsight holds the memory slot, OpenClaw no longer offers them, and allow-listing them gives the model nothing. Allow `hindsight_recall` (and `hindsight_reflect`) instead; they search the same bank auto-recall uses.
+
+## OpenClaw's memory page, status and search
+
+On OpenClaw 2026.10 or later, the plugin registers as OpenClaw's native memory provider. OpenClaw's own memory surfaces then read from Hindsight instead of reporting "memory plugin unavailable":
+
+- `memory.status` and the Memory page report Hindsight's health.
+- Gateway `memory.search` (with `version: 2`) and `memory.get` return Hindsight memories.
+
+Search is read-only and answers only callers allowed to see the whole bank: an operator, or the agent owner's private session. It works when an agent's bank depends on the agent alone: `dynamicBankGranularity: ["agent"]`, a static `bankId`, or an `agentBankMap` entry. When banks are keyed by user or channel (the default granularity), OpenClaw can't tell which user's bank to search, so search is refused and status still reports ready. Prompt-side recall stays with `autoRecall`, so turning this on never injects memories twice. Older OpenClaw versions ignore it.
+
 ## Limitations
 
 ### `memory-wiki` bridge mode is not supported
@@ -488,7 +644,7 @@ Check gateway logs for memory operations:
 tail -f /tmp/openclaw/openclaw-*.log | grep Hindsight
 
 # Should see on startup:
-# [Hindsight] ✓ Using provider: openai, model: gpt-4o-mini
+# [Hindsight] ✓ Using provider: openai, model: gpt-6-luna
 # or
 # [Hindsight] ✓ Using provider: claude-code, model: claude-sonnet-4-20250514
 
@@ -505,17 +661,17 @@ previously came from shell env vars must now go through OpenClaw's plugin config
 from `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / etc. — you must set
 `llmProvider` explicitly.
 
-| Old (0.5.x) | New (0.6.0) |
-|---|---|
-| `OPENAI_API_KEY=…` (auto-detected) | `openclaw config set plugins.entries.hindsight-openclaw.config.llmProvider openai` <br/> `openclaw config set plugins.entries.hindsight-openclaw.config.llmApiKey --ref-source env --ref-id OPENAI_API_KEY` |
-| `HINDSIGHT_API_LLM_PROVIDER=…` | `openclaw config set plugins.entries.hindsight-openclaw.config.llmProvider …` |
-| `HINDSIGHT_API_LLM_MODEL=…` | `openclaw config set plugins.entries.hindsight-openclaw.config.llmModel …` |
-| `HINDSIGHT_API_LLM_API_KEY=…` | `openclaw config set plugins.entries.hindsight-openclaw.config.llmApiKey --ref-source env --ref-id …` |
-| `HINDSIGHT_API_LLM_BASE_URL=…` | `openclaw config set plugins.entries.hindsight-openclaw.config.llmBaseUrl …` |
-| `HINDSIGHT_EMBED_API_URL=…` | `openclaw config set plugins.entries.hindsight-openclaw.config.hindsightApiUrl …` |
-| `HINDSIGHT_EMBED_API_TOKEN=…` | `openclaw config set plugins.entries.hindsight-openclaw.config.hindsightApiToken --ref-source env --ref-id …` |
-| `HINDSIGHT_BANK_ID=…` | `openclaw config set plugins.entries.hindsight-openclaw.config.bankId …` |
-| `llmApiKeyEnv: "MY_KEY"` (plugin config) | `llmApiKey` configured as a SecretRef with `--ref-id MY_KEY` |
+| Old (0.5.x)                              | New (0.6.0)                                                                                                                                                                                                 |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OPENAI_API_KEY=…` (auto-detected)       | `openclaw config set plugins.entries.hindsight-openclaw.config.llmProvider openai` <br/> `openclaw config set plugins.entries.hindsight-openclaw.config.llmApiKey --ref-source env --ref-id OPENAI_API_KEY` |
+| `HINDSIGHT_API_LLM_PROVIDER=…`           | `openclaw config set plugins.entries.hindsight-openclaw.config.llmProvider …`                                                                                                                               |
+| `HINDSIGHT_API_LLM_MODEL=…`              | `openclaw config set plugins.entries.hindsight-openclaw.config.llmModel …`                                                                                                                                  |
+| `HINDSIGHT_API_LLM_API_KEY=…`            | `openclaw config set plugins.entries.hindsight-openclaw.config.llmApiKey --ref-source env --ref-id …`                                                                                                       |
+| `HINDSIGHT_API_LLM_BASE_URL=…`           | `openclaw config set plugins.entries.hindsight-openclaw.config.llmBaseUrl …`                                                                                                                                |
+| `HINDSIGHT_EMBED_API_URL=…`              | `openclaw config set plugins.entries.hindsight-openclaw.config.hindsightApiUrl …`                                                                                                                           |
+| `HINDSIGHT_EMBED_API_TOKEN=…`            | `openclaw config set plugins.entries.hindsight-openclaw.config.hindsightApiToken --ref-source env --ref-id …`                                                                                               |
+| `HINDSIGHT_BANK_ID=…`                    | `openclaw config set plugins.entries.hindsight-openclaw.config.bankId …`                                                                                                                                    |
+| `llmApiKeyEnv: "MY_KEY"` (plugin config) | `llmApiKey` configured as a SecretRef with `--ref-id MY_KEY`                                                                                                                                                |
 
 If your shell already exports `OPENAI_API_KEY`, the SecretRef config above
 resolves to the same value at startup — you don't need to change your shell

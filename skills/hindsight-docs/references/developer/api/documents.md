@@ -7,7 +7,7 @@ Track and manage document sources in your memory bank. Documents provide traceab
 
 > **💡 Prerequisites**
 >
-Make sure you've completed the [Quick Start](./quickstart) and understand [how retain works](./retain).
+Make sure you've completed the [Quick Start](./quickstart.md) and understand [how retain works](./retain.md).
 ## What Are Documents?
 
 Documents are containers for retained content. They help you:
@@ -27,7 +27,7 @@ When you retain content, Hindsight splits it into chunks before extracting facts
 
 > **💡 Include Chunks in Recall**
 >
-Use `include_chunks=True` in your recall calls to get the original text chunks alongside fact results. See [Recall](./recall) for details.
+Use `include_chunks=True` in your recall calls to get the original text chunks alongside fact results. See [Recall](./recall.md) for details.
 ## Retain with Document ID
 
 Associate retained content with a document:
@@ -73,16 +73,26 @@ await client.retainBatch('my-bank', [
 
 ```bash
 # Retain content with document ID
-hindsight memory retain my-bank "Meeting notes content..." --doc-id notes-2024-03-15
+hindsight memory retain "$BANK_ID" "Meeting notes content..." --doc-id notes-2024-03-15
 
 # Batch retain from files
-hindsight memory retain-files my-bank docs/
+hindsight memory retain-files "$BANK_ID" docs/
 ```
 
 ### Go
 
 ```go
-# Section 'document-retain' not found in api/documents.go
+// Retain with document ID
+docID := "meeting-2024-03-15"
+client.MemoryAPI.RetainMemories(ctx, "my-bank").
+	RetainRequest(hindsight.RetainRequest{
+		Items: []hindsight.MemoryItem{
+			{
+				Content:    hindsight.TextContent("Alice presented the Q4 roadmap..."),
+				DocumentId: *hindsight.NewNullableString(&docID),
+			},
+		},
+	}).Execute()
 ```
 
 ## Update Documents
@@ -125,16 +135,37 @@ await client.retain('my-bank', 'Project deadline: April 15 (extended)', {
 
 ```bash
 # Original
-hindsight memory retain my-bank "Project deadline: March 31" --doc-id project-plan
+hindsight memory retain "$BANK_ID" "Project deadline: March 31" --doc-id project-plan
 
 # Update
-hindsight memory retain my-bank "Project deadline: April 15 (extended)" --doc-id project-plan
+hindsight memory retain "$BANK_ID" "Project deadline: April 15 (extended)" --doc-id project-plan
 ```
 
 ### Go
 
 ```go
-# Section 'document-update' not found in api/documents.go
+// Original
+planDoc := "project-plan"
+client.MemoryAPI.RetainMemories(ctx, "my-bank").
+	RetainRequest(hindsight.RetainRequest{
+		Items: []hindsight.MemoryItem{
+			{
+				Content:    hindsight.TextContent("Project deadline: March 31"),
+				DocumentId: *hindsight.NewNullableString(&planDoc),
+			},
+		},
+	}).Execute()
+
+// Update (deletes old facts, creates new ones)
+client.MemoryAPI.RetainMemories(ctx, "my-bank").
+	RetainRequest(hindsight.RetainRequest{
+		Items: []hindsight.MemoryItem{
+			{
+				Content:    hindsight.TextContent("Project deadline: April 15 (extended)"),
+				DocumentId: *hindsight.NewNullableString(&planDoc),
+			},
+		},
+	}).Execute()
 ```
 
 ## Get Document
@@ -148,7 +179,7 @@ from hindsight_client_api import ApiClient, Configuration
 from hindsight_client_api.api import DocumentsApi
 
 async def get_document_example():
-    config = Configuration(host="http://localhost:8888")
+    config = Configuration(host=HINDSIGHT_URL)
     api_client = ApiClient(config)
     api = DocumentsApi(api_client)
 
@@ -188,70 +219,175 @@ console.log(`Created: ${doc.created_at}`);
 ### CLI
 
 ```bash
-hindsight document get my-bank meeting-2024-03-15
+hindsight document get "$BANK_ID" notes-2024-03-15
 ```
 
 ### Go
 
 ```go
-# Section 'document-get' not found in api/documents.go
+doc, _, err := client.DocumentsAPI.GetDocument(ctx, "my-bank", "meeting-2024-03-15").Execute()
+if err != nil {
+	log.Fatalf("Failed to get document: %v", err)
+}
+fmt.Printf("Document ID: %s\n", doc.GetId())
+fmt.Printf("Memory units: %d\n", doc.GetMemoryUnitCount())
 ```
 
 ## Update Document
 
-Update mutable fields on an existing document without re-processing the content. Currently supports updating `tags`.
+Update mutable fields on an existing document without re-processing the content: its tags, and how its memories are scoped for observations.
+
+The `tags` array **replaces** the document's tags — it is not merged into them. Send the complete set you want the document to end up with: any tag you leave out is dropped, and an empty array clears them all. To change only some tags, use `add_tags` / `remove_tags` (below). A request with none of `tags`, `add_tags`, `remove_tags` or `observation_scopes` is rejected with a `422`.
 
 ### Python
 
 ```python
-# Original
-client.retain(
-    bank_id="my-bank",
-    content="Project deadline: March 31",
-    document_id="project-plan"
-)
+from hindsight_client_api import ApiClient, Configuration
+from hindsight_client_api.api import DocumentsApi
+from hindsight_client_api.models import UpdateDocumentRequest
 
-# Update (deletes old facts, creates new ones)
-client.retain(
-    bank_id="my-bank",
-    content="Project deadline: April 15 (extended)",
-    document_id="project-plan"
-)
+async def update_document_example():
+    config = Configuration(host=HINDSIGHT_URL)
+    api_client = ApiClient(config)
+    api = DocumentsApi(api_client)
+
+    # Fix tags on a document retained with the wrong scope
+    result = await api.update_document(
+        bank_id="my-bank",
+        document_id="meeting-2024-03-15",
+        update_document_request=UpdateDocumentRequest(tags=["team-a", "team-b"]),
+    )
+    print(f"Updated: {result.success}")
+
+    # Remove all tags (make document visible everywhere)
+    await api.update_document(
+        bank_id="my-bank",
+        document_id="meeting-2024-03-15",
+        update_document_request=UpdateDocumentRequest(tags=[]),
+    )
+
+asyncio.run(update_document_example())
 ```
 
 ### Node.js
 
 ```javascript
-// Original
-await client.retain('my-bank', 'Project deadline: March 31', {
-    document_id: 'project-plan'
+// Fix tags on a document retained with the wrong scope
+const { data: updateResult, error: updateError } = await sdk.updateDocument({
+    client: apiClient,
+    path: { bank_id: 'my-bank', document_id: 'meeting-2024-03-15-section-1' },
+    body: { tags: ['team-a', 'team-b'] }
 });
 
-// Update
-await client.retain('my-bank', 'Project deadline: April 15 (extended)', {
-    document_id: 'project-plan'
+if (updateError) {
+    throw new Error(`Failed to update tags: ${JSON.stringify(updateError)}`);
+}
+
+console.log(`Updated: ${updateResult.success}`);
+
+// Remove all tags (make document visible everywhere)
+await sdk.updateDocument({
+    client: apiClient,
+    path: { bank_id: 'my-bank', document_id: 'meeting-2024-03-15-section-1' },
+    body: { tags: [] }
 });
 ```
 
 ### CLI
 
 ```bash
-# Replace tags with new values
-hindsight document update-tags my-bank meeting-2024-03-15 --tags team-a --tags team-b
+# Replace tags with new values (comma-separated)
+hindsight document update "$BANK_ID" notes-2024-03-15 --tags team-a,team-b
 
-# Remove all tags
-hindsight document update-tags my-bank meeting-2024-03-15
+# Remove all tags (make document visible everywhere)
+hindsight document update "$BANK_ID" notes-2024-03-15 --tags ""
 ```
 
 ### Go
 
 ```go
-# Section 'document-update' not found in api/documents.go
+// Replace the document's tags (the full set it should end up with)
+updateResult, _, err := client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
+	UpdateDocumentRequest(hindsight.UpdateDocumentRequest{Tags: []string{"team-a", "team-b"}}).
+	Execute()
+if err != nil {
+	log.Fatalf("Failed to update document: %v", err)
+}
+fmt.Printf("Updated: %v\n", updateResult.GetSuccess())
+
+// Remove all tags (make document visible everywhere). Pass an empty slice, not nil:
+// a nil slice is left out of the request, and the server rejects an update with no tags.
+client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
+	UpdateDocumentRequest(hindsight.UpdateDocumentRequest{Tags: []string{}}).
+	Execute()
+```
+
+### Add or remove single tags
+
+`add_tags` and `remove_tags` change only the tags they name and keep the rest, so you don't need to read the current set first. Removals apply first, so a tag in both lists ends up on the document. They can't be combined with `tags` (`422`). Tags a memory carries from an [entity label](memory-banks.md#entity-labels) group with `tag: true` stay on that memory either way.
+
+### Python
+
+```python
+from hindsight_client_api import ApiClient, Configuration
+from hindsight_client_api.api import DocumentsApi
+from hindsight_client_api.models import UpdateDocumentRequest
+
+async def update_some_tags_example():
+    config = Configuration(host=HINDSIGHT_URL)
+    api = DocumentsApi(ApiClient(config))
+
+    # Add one tag and remove another; every other tag stays
+    await api.update_document(
+        bank_id="my-bank",
+        document_id="meeting-2024-03-15",
+        update_document_request=UpdateDocumentRequest(add_tags=["team-c"], remove_tags=["team-a"]),
+    )
+
+asyncio.run(update_some_tags_example())
+```
+
+### Node.js
+
+```javascript
+// Add one tag and remove another; every other tag stays
+const { error: partialError } = await sdk.updateDocument({
+    client: apiClient,
+    path: { bank_id: 'my-bank', document_id: 'meeting-2024-03-15-section-1' },
+    body: { add_tags: ['team-c'], remove_tags: ['team-a'] }
+});
+
+if (partialError) {
+    throw new Error(`Failed to update tags: ${JSON.stringify(partialError)}`);
+}
+```
+
+### CLI
+
+```bash
+# Add one tag and remove another; every other tag stays
+hindsight document update "$BANK_ID" notes-2024-03-15 --add-tags team-c --remove-tags team-a
+```
+
+### Go
+
+```go
+// Add one tag and remove another; every other tag stays
+_, _, err = client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
+	UpdateDocumentRequest(hindsight.UpdateDocumentRequest{AddTags: []string{"team-c"}, RemoveTags: []string{"team-a"}}).
+	Execute()
+if err != nil {
+	log.Fatalf("Failed to update tags: %v", err)
+}
 ```
 
 > **ℹ️ Observations are re-consolidated**
 >
 When tags change, any consolidated observations derived from the document's memories are invalidated and queued for re-consolidation under the new tags. Co-source memories from other documents that shared those observations are also reset.
+
+This is required for correctness rather than incidental: consolidation scopes a memory by its tag set, so an observation built under the old tags is no longer valid, and deleting it would strand every other memory that observation was consolidated from unless those are requeued too. The size of that requeue is the number of memories co-sourced with this document's — on a densely co-sourced bank it can be many times the document's own memory count.
+
+Tags are compared as a **set** against the document's current tags, and an update that leaves the set unchanged — including one that only reorders the array — performs no retag and queues no re-consolidation. A repeatable tag-normalisation sweep therefore only pays the re-consolidation cost on the run that actually changes something.
 ## Delete Document
 
 Remove a document and all its associated memories:
@@ -263,7 +399,7 @@ from hindsight_client_api import ApiClient, Configuration
 from hindsight_client_api.api import DocumentsApi
 
 async def delete_document_example():
-    config = Configuration(host="http://localhost:8888")
+    config = Configuration(host=HINDSIGHT_URL)
     api_client = ApiClient(config)
     api = DocumentsApi(api_client)
 
@@ -293,102 +429,190 @@ console.log(`Deleted ${deleteResult.memory_units_deleted} memories`);
 ### CLI
 
 ```bash
-hindsight document delete my-bank meeting-2024-03-15
+hindsight document delete "$BANK_ID" notes-2024-03-15
 ```
 
 ### Go
 
 ```go
-# Section 'document-delete' not found in api/documents.go
+client.DocumentsAPI.DeleteDocument(ctx, "my-bank", "meeting-2024-03-15").Execute()
 ```
 
 > **⚠️ Warning**
 >
 Deleting a document permanently removes all memories extracted from it. This action cannot be undone.
-## List Documents
+## Delete Documents in Bulk
 
-List documents in a bank with optional filtering by ID and tags.
+`POST /v1/default/banks/{bank_id}/documents/delete` removes every document that matches a filter, with the same cascade as deleting one. Use it to clean up a whole class of documents — every `git:` document, everything tagged `archived` — in one request instead of one call per document.
+
+| Field | Description |
+|---|---|
+| `document_ids` | Only these document ids. |
+| `id_prefix` | Documents whose id starts with this (case-sensitive, taken literally). |
+| `tags` / `tags_match` | Documents matching these tags (`tags_match` defaults to `any_strict`, as in the listing). |
+| `metadata` | Documents whose retain `metadata` has every one of these key/value pairs. |
+| `dry_run` | Count what would be removed and change nothing. |
+
+All given filters must match, and at least one is required.
+
+With `dry_run: true` the response carries `counts`: `documents`, `memory_units`, `observations` removed because one of their sources goes, and `sources_requeued` — facts from other documents sent back to consolidation because an observation they fed was removed. Counts cover the whole selection: an observation built on two selected documents counts once.
+
+Without it, the delete runs as a background operation and the response carries an `operation_id`. Poll it with [`GET .../operations/{operation_id}`](./operations.md); its `result_metadata` reports the same counts as it progresses. The server deletes the documents in batches and queues one graph maintenance at the end rather than one per document. Sending the same request again is safe: documents already gone are skipped.
 
 ### Python
 
 ```python
-from hindsight_client_api import ApiClient, Configuration
-from hindsight_client_api.api import DocumentsApi
+from hindsight_client_api.models import DeleteDocumentsRequest
 
-async def list_documents_example():
-    config = Configuration(host="http://localhost:8888")
+async def delete_documents_example():
+    config = Configuration(host=HINDSIGHT_URL)
     api_client = ApiClient(config)
     api = DocumentsApi(api_client)
 
-    # List all documents
-    result = await api.list_documents(bank_id="my-bank")
-    print(f"Total documents: {result.total}")
-
-    # Filter by document ID substring
-    result = await api.list_documents(bank_id="my-bank", q="report")
-
-    # Filter by tags — only docs tagged with "team-a" (untagged excluded)
-    result = await api.list_documents(
+    # Preview: what deleting every "meeting-2024-03-15-section-*" document would remove
+    preview = await api.delete_documents(
         bank_id="my-bank",
-        tags=["team-a"],
-        tags_match="any_strict",
+        delete_documents_request=DeleteDocumentsRequest(id_prefix="meeting-2024-03-15-section-", dry_run=True),
     )
+    print(f"Would delete {preview.counts.documents} documents, {preview.counts.memory_units} memories")
 
-    # Combine ID search and tags
-    result = await api.list_documents(
+    # Run it as one background operation
+    result = await api.delete_documents(
         bank_id="my-bank",
-        q="meeting",
-        tags=["team-a", "team-b"],
-        tags_match="all_strict",  # must have both tags
+        delete_documents_request=DeleteDocumentsRequest(id_prefix="meeting-2024-03-15-section-"),
     )
+    print(f"Deleting in operation {result.operation_id}")
+    return preview
 
-    # Paginate
-    result = await api.list_documents(bank_id="my-bank", limit=20, offset=40)
-    print(f"Page items: {len(result.items)}")
-
-import asyncio
-asyncio.run(list_documents_example())
+_bulk_preview = asyncio.run(delete_documents_example())
 ```
 
 ### Node.js
 
 ```javascript
-const apiClient = createClient(createConfig({ baseUrl: 'http://localhost:8888' }));
-
-// List all documents
-const { data: allDocs } = await sdk.listDocuments({
+// Preview: what deleting every "meeting-2024-03-15-section-*" document would remove
+const { data: preview } = await sdk.deleteDocuments({
     client: apiClient,
-    path: { bank_id: 'my-bank' }
+    path: { bank_id: 'my-bank' },
+    body: { id_prefix: 'meeting-2024-03-15-section-', dry_run: true }
 });
+console.log(`Would delete ${preview.counts.documents} documents, ${preview.counts.memory_units} memories`);
+
+// Run it as one background operation
+const { data: bulk } = await sdk.deleteDocuments({
+    client: apiClient,
+    path: { bank_id: 'my-bank' },
+    body: { id_prefix: 'meeting-2024-03-15-section-' }
+});
+console.log(`Deleting in operation ${bulk.operation_id}`);
+```
+
+### CLI
+
+```bash
+# Preview what deleting every "notes-" document would remove
+hindsight document delete-many "$BANK_ID" --id-prefix notes- --dry-run
+
+# Run it as one background operation
+hindsight document delete-many "$BANK_ID" --id-prefix notes-
+```
+
+### Go
+
+```go
+// Preview what deleting every "meeting-2024-03-15-section-" document would remove
+selector := hindsight.NewDeleteDocumentsRequest()
+selector.SetIdPrefix("meeting-2024-03-15-section-")
+selector.SetDryRun(true)
+preview, _, err := client.DocumentsAPI.DeleteDocuments(ctx, "my-bank").DeleteDocumentsRequest(*selector).Execute()
+if err != nil {
+	log.Fatalf("Failed to preview bulk delete: %v", err)
+}
+counts := preview.GetCounts()
+fmt.Printf("Would delete %d documents, %d memories\n", counts.GetDocuments(), counts.GetMemoryUnits())
+
+// Run it as one background operation
+selector.SetDryRun(false)
+bulk, _, err := client.DocumentsAPI.DeleteDocuments(ctx, "my-bank").DeleteDocumentsRequest(*selector).Execute()
+if err != nil {
+	log.Fatalf("Failed to delete documents: %v", err)
+}
+fmt.Printf("Deleting in operation %s\n", bulk.GetOperationId())
+```
+
+## List Documents
+
+List documents in a bank with optional filtering by ID, tags, and time.
+
+`start_date=` and `end_date=` restrict the results to a half-open range `[start, end)` on the timestamp named by `time_field=` — either `created_at` (when the document first arrived) or `updated_at` (its last write, and the default ordering). `time_field` also becomes the sort order, newest first.
+
+Because filtering and ordering follow the same column, `total` counts only the documents inside the window rather than the whole bank. Omit all three parameters to keep the default listing.
+
+### Python
+
+```python
+# List all documents
+result = client.list_documents(bank_id="my-bank")
+print(f"Total documents: {result.total}")
+
+# Filter by document ID substring
+result = client.list_documents(bank_id="my-bank", q="report")
+
+# Filter by tags — only docs tagged with "team-a" (untagged excluded)
+result = client.list_documents(bank_id="my-bank", tags=["team-a"], tags_match="any_strict")
+
+# Combine ID search and tags
+result = client.list_documents(
+    bank_id="my-bank",
+    q="meeting",
+    tags=["team-a", "team-b"],
+    tags_match="all_strict",  # must have both tags
+)
+
+# Compound filter: tagged "team-a" OR "team-b", and NOT "archived"
+result = client.list_documents(
+    bank_id="my-bank",
+    tag_groups=[
+        {"or": [{"tags": ["team-a"]}, {"tags": ["team-b"]}]},
+        {"not": {"tags": ["archived"]}},
+    ],
+)
+
+# Paginate
+result = client.list_documents(bank_id="my-bank", limit=20, offset=40)
+print(f"Page items: {len(result.items)}")
+```
+
+### Node.js
+
+```javascript
+// List all documents
+const allDocs = await client.listDocuments('my-bank');
 console.log(`Total documents: ${allDocs.total}`);
 
 // Filter by document ID substring
-const { data: reportDocs } = await sdk.listDocuments({
-    client: apiClient,
-    path: { bank_id: 'my-bank' },
-    query: { q: 'report' }
-});
+const reportDocs = await client.listDocuments('my-bank', { q: 'report' });
 
 // Filter by tags — only docs tagged with "team-a" (untagged excluded)
-const { data: taggedDocs } = await sdk.listDocuments({
-    client: apiClient,
-    path: { bank_id: 'my-bank' },
-    query: { tags: ['team-a'], tags_match: 'any_strict' }
-});
+const taggedDocs = await client.listDocuments('my-bank', { tags: ['team-a'], tagsMatch: 'any_strict' });
 
 // Combine ID search and tags
-const { data: filtered } = await sdk.listDocuments({
-    client: apiClient,
-    path: { bank_id: 'my-bank' },
-    query: { q: 'meeting', tags: ['team-a', 'team-b'], tags_match: 'all_strict' }
+const filtered = await client.listDocuments('my-bank', {
+    q: 'meeting',
+    tags: ['team-a', 'team-b'],
+    tagsMatch: 'all_strict', // must have both tags
+});
+
+// Compound filter: tagged "team-a" OR "team-b", and NOT "archived"
+const grouped = await client.listDocuments('my-bank', {
+    tagGroups: [
+        { or: [{ tags: ['team-a'] }, { tags: ['team-b'] }] },
+        { not: { tags: ['archived'] } },
+    ],
 });
 
 // Paginate
-const { data: page } = await sdk.listDocuments({
-    client: apiClient,
-    path: { bank_id: 'my-bank' },
-    query: { limit: 20, offset: 40 }
-});
+const page = await client.listDocuments('my-bank', { limit: 20, offset: 40 });
 console.log(`Page items: ${page.items.length}`);
 ```
 
@@ -396,29 +620,58 @@ console.log(`Page items: ${page.items.length}`);
 
 ```bash
 # List all documents
-hindsight document list my-bank
+hindsight document list "$BANK_ID"
 
 # Filter by ID substring
-hindsight document list my-bank --q report
+hindsight document list "$BANK_ID" --query notes
 
-# Filter by tags
-hindsight document list my-bank --tags team-a --tags team-b
+# Filter by tags (untagged documents are left out)
+hindsight document list "$BANK_ID" --tags team-a
+
+# Compound filter: tagged team-a OR team-b, and NOT archived
+hindsight document list "$BANK_ID" \
+  --tag-groups '[{"or":[{"tags":["team-a"]},{"tags":["team-b"]}]},{"not":{"tags":["archived"]}}]'
 ```
 
 ### Go
 
 ```go
-# Section 'document-list' not found in api/documents.go
+// List all documents
+docs, _, err := client.DocumentsAPI.ListDocuments(ctx, "my-bank").Execute()
+if err != nil {
+	log.Fatalf("Failed to list documents: %v", err)
+}
+for _, d := range docs.Items {
+	fmt.Printf("%s: %d memories\n", d.Id, d.GetMemoryUnitCount())
+}
+
+// Compound tag filter: tagged team-a OR team-b, and NOT archived (JSON-encoded)
+grouped, _, err := client.DocumentsAPI.ListDocuments(ctx, "my-bank").
+	TagGroups(`[{"or":[{"tags":["team-a"]},{"tags":["team-b"]}]},{"not":{"tags":["archived"]}}]`).
+	Execute()
+if err != nil {
+	log.Fatalf("Failed to list documents: %v", err)
+}
+fmt.Printf("Grouped: %d documents\n", grouped.Total)
 ```
 
 ### Filtering Options
 
 | Parameter | Description |
 |---|---|
-| `q` | Case-insensitive substring match on document ID. `report` matches `report-2024`, `annual-report`, etc. |
+| `q` | Case-insensitive substring match on document ID or document text. `report` matches `report-2024`, `annual-report`, or any document whose text contains `report`. Not indexed: meant for browsing and inspecting a bank, not for high-volume or latency-sensitive lookups (use recall for those). |
 | `tags` | Filter by document tags. Accepts multiple values. |
 | `tags_match` | How to match tags (default: `any_strict`). See below. |
+| `tag_groups` | Compound tag filter as a JSON-encoded list, the same shape [recall](./recall.md) takes: OR, AND and NOT across tag groups in one call. Not combined with `tags`. |
+| `time_field` | Order (and window) by `created_at` or `updated_at` (default). Every write, a tag change included, moves a document up the `updated_at` order, so page by `created_at` or `cursor` for an order that holds still. |
 | `limit` / `offset` | Pagination. Default limit is 100. |
+| `cursor` | The previous page's `next_cursor`. Resumes right after it instead of counting `offset` rows from the start. Send the same filters with it, and no `offset`. |
+
+To read every document in a large bank, follow `next_cursor` from page to page until it is absent rather than stepping `offset`: each `offset` page makes the server sort every document before it and count the bank again. On a page fetched with a cursor, `total` is the count from the first page.
+
+When `q` is set, each returned row carries `matched_fields`: `["id"]`, `["original_text"]`, or both, so a caller can tell why a document matched.
+
+A `q` search counts at most 1,000 matches. Past that, `total` is a lower bound, `total_is_estimate` is `true`, and pages stop at the cap. Narrow the search, or add a tag or time filter, to reach the rest. Some storage backends match `q` approximately — `matched_fields` always says what matched.
 
 **`tags_match` modes:**
 
@@ -428,6 +681,109 @@ hindsight document list my-bank --tags team-a --tags team-b
 | `any` | Same as `any_strict` but also includes untagged documents. |
 | `all_strict` | Document must have **all** specified tags. Untagged docs excluded. |
 | `all` | Same as `all_strict` but also includes untagged documents. |
+
+## Document History
+
+Every change to a document is recorded with what it did: each retain, append and reprocess (facts added and removed), each fact edit, invalidation, restore and delete, each per-fact observation clear, each tag change, and each consolidation run (observations created, updated and removed, filed under every document their source facts came from).
+
+Observations are rebuilt rather than versioned, so when a change deletes one, this history is the only place its id is still recorded. Each event stores ids and counts only, never text, and each id list is capped at 100. The control plane shows this as the **History** tab of a document.
+
+The history is rebuilt from the bank's [operations](./operations.md), which carry these events, so two limits apply:
+
+- It reaches back only as far as operations are kept (`HINDSIGHT_API_OPERATION_RETENTION_DAYS`, unlimited by default).
+- A change that ran without an operation is not in it: a synchronous retain (`async: false`), or a fact edit, delete or tag change while auto-consolidation is off. A fact edit, delete or tag change is recorded on the consolidation operation it queues, next to the rebuild it causes. Clearing every observation in the bank is not listed.
+
+### Python
+
+```python
+async def document_history_example():
+    api = DocumentsApi(ApiClient(Configuration(host=HINDSIGHT_URL)))
+
+    # What each retain, fact edit and consolidation did to this document, newest first
+    history = await api.get_document_history(bank_id="my-bank", document_id="meeting-2024-03-15", limit=50)
+    for event in history.items:
+        print(
+            f"{event.created_at} {event.kind}: +{event.facts_added}/-{event.facts_removed} facts, "
+            f"observations removed: {event.observations_removed.ids}"
+        )
+
+asyncio.run(document_history_example())
+```
+
+### Node.js
+
+```javascript
+// What each retain, fact edit and consolidation did to this document, newest first
+const { data: history, error: historyError } = await sdk.getDocumentHistory({
+    client: apiClient,
+    path: { bank_id: 'my-bank', document_id: 'meeting-2024-03-15-section-1' },
+    query: { limit: 50 }
+});
+
+if (historyError) {
+    throw new Error(`Failed to get document history: ${JSON.stringify(historyError)}`);
+}
+
+for (const event of history.items) {
+    console.log(`${event.created_at} ${event.kind}: removed ${event.observations_removed.ids.join(', ')}`);
+}
+```
+
+### CLI
+
+```bash
+# What each retain, fact edit and consolidation did to this document, newest first
+hindsight document history "$BANK_ID" notes-2024-03-15 --limit 50
+```
+
+### Go
+
+```go
+// What each retain, fact edit and consolidation did to this document, newest first
+history, _, err := client.DocumentsAPI.GetDocumentHistory(ctx, "my-bank", "meeting-2024-03-15").Limit(50).Execute()
+if err != nil {
+	log.Fatalf("Failed to get document history: %v", err)
+}
+for _, event := range history.GetItems() {
+	removed := event.GetObservationsRemoved()
+	fmt.Printf("%s: +%d facts, observations removed: %v\n", event.GetKind(), event.GetFactsAdded(), removed.GetIds())
+}
+```
+
+```json
+{
+  "document_id": "call-2026-10-01",
+  "total": 2,
+  "limit": 50,
+  "offset": 0,
+  "items": [
+    {
+      "document_id": "call-2026-10-01",
+      "kind": "consolidation",
+      "created_at": "2026-10-19T10:02:11Z",
+      "operation_id": "ce29121a-…",
+      "fact_id": null,
+      "facts_added": 0,
+      "facts_removed": 0,
+      "observations_created": { "count": 0, "ids": [] },
+      "observations_updated": { "count": 2, "ids": ["9545…", "c51c…"] },
+      "observations_removed": { "count": 0, "ids": [] }
+    },
+    {
+      "document_id": "call-2026-10-01",
+      "kind": "fact_edited",
+      "created_at": "2026-10-19T10:01:50Z",
+      "operation_id": "ce29121a-…",
+      "fact_id": "41ab…",
+      "facts_added": 0,
+      "facts_removed": 0,
+      "observations_created": { "count": 0, "ids": [] },
+      "observations_updated": { "count": 0, "ids": [] },
+      "observations_removed": { "count": 1, "ids": ["2098…"] }
+    }
+  ]
+}
+```
 
 ## Document Response Format
 
@@ -450,5 +806,5 @@ hindsight document list my-bank --tags team-a --tags team-b
 
 ## Next Steps
 
-- [**Operations**](./operations) — Monitor background tasks
-- [**Memory Banks**](./memory-banks) — Configure bank settings
+- [**Operations**](./operations.md) — Monitor background tasks
+- [**Memory Banks**](./memory-banks.md) — Configure bank settings

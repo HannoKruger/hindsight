@@ -1,6 +1,6 @@
 {
   "name": "@vectorize-io/hindsight-ai-sdk",
-  "version": "0.5.1",
+  "version": "0.5.3",
   "description": "Hindsight memory integration for Vercel AI SDK - Give your AI agents persistent, human-like memory",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -25,7 +25,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/vectorize-io/hindsight.git",
+    "url": "https://github.com/hindsightai/hindsight.git",
     "directory": "hindsight-integrations/ai-sdk"
   },
   "files": [
@@ -47,11 +47,11 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "@vitest/ui": "^4.1.2",
+    "@vitest/ui": "^4.1.12",
     "ai": "^6.0.2",
     "tsup": "^8.5.1",
     "typescript": "^5.7.0",
-    "vitest": "^4.1.2",
+    "vitest": "^4.1.12",
     "zod": "^4.2.0"
   },
   "engines": {
@@ -60,7 +60,7 @@
   "overrides": {
     "rollup": "^4.59.0",
     "picomatch": ">=2.3.2 <3.0.0 || >=4.0.4",
-    "vite": ">=8.0.5",
+    "vite": ">=8.3.7 <9.0.0",
     "postcss": ">=8.5.23 <9.0.0"
   }
 }

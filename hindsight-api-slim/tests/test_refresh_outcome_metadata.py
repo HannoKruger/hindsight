@@ -16,20 +16,25 @@ import pytest
 
 from hindsight_api.api.http import OperationResponse, OperationStatusResponse
 from hindsight_api.engine.memory_engine import MemoryEngine
-from hindsight_api.worker.exceptions import RetryTaskAt
 
-# The reflect agent's fallback answer when the LLM returns nothing usable
-# (hindsight_api/engine/reflect/agent.py). Non-empty, so it survives the
-# empty-content guard in refresh_mental_model and completes wire-successful —
-# exactly the case populated_content must expose.
-NO_ANSWER_STUB = "No answer provided."
+# Imported at module scope on purpose. test_reflect_tokenizer_lazy_load purges
+# ``hindsight_api.engine.reflect*`` from sys.modules, so a late import inside a
+# test can hand back a FRESHLY imported class whose identity no longer matches
+# the one memory_engine bound at its own import time — the ``except`` in
+# refresh_mental_model then misses, and the failure is recorded as
+# ``unexpected_error``. Importing here binds before any test can purge.
+from hindsight_api.engine.reflect import ReflectNoAnswerError, ReflectToolExecutionError
+from hindsight_api.engine.response_models import LLMCallResult, ReflectResult, TokenUsage
+from hindsight_api.extensions import MentalModelCandidateContext, OperationValidatorExtension, ValidationResult
+from hindsight_api.worker.exceptions import RetryTaskAt
+from tests.conftest import stub_refresh_has_sources
 
 
 @pytest.fixture
 async def bank_with_model(memory: MemoryEngine, request_context):
     """Bank with one mental model, unique per test for xdist safety."""
     bank_id = f"test-refresh-meta-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id, request_context=request_context)
     mm = await memory.create_mental_model(
         bank_id=bank_id,
         name="Outcome Meta Model",
@@ -58,7 +63,7 @@ async def _submit_with_fake_refresh(memory, monkeypatch, bank_id, mm, request_co
     (execute_task -> _handle_refresh_mental_model -> metadata write).
     """
 
-    async def fake_refresh(bank_id, mental_model_id, *, request_context):
+    async def fake_refresh(bank_id, mental_model_id, *, request_context, mode=None):
         return refreshed
 
     monkeypatch.setattr(memory, "refresh_mental_model", fake_refresh)
@@ -102,23 +107,32 @@ async def test_completed_refresh_enriches_result_metadata(bank_with_model, reque
 
 
 @pytest.mark.asyncio
-async def test_no_answer_stub_reads_as_unpopulated(bank_with_model, request_context, monkeypatch):
-    """The historical 19-char stub completes wire-successful but must not read as populated."""
+async def test_a_preserved_legacy_placeholder_is_not_populated_content(bank_with_model, request_context, monkeypatch):
+    """An upgraded bank's placeholder body is not synthesis, however long it is.
+
+    Pages are created empty now, but a bank upgraded from a version that wrote
+    "Generating content..." still holds those rows, and a skipped refresh preserves
+    that body. ``populated_content`` exists so a monitoring layer can tell "refreshed
+    with real content" from "refreshed empty" without reading the document, and a
+    length check alone reports the placeholder as the former.
+    """
     memory, bank_id, mm = bank_with_model
 
     operation_id = await _submit_with_fake_refresh(
-        memory, monkeypatch, bank_id, mm, request_context, _fake_refreshed(NO_ANSWER_STUB, {})
+        memory,
+        monkeypatch,
+        bank_id,
+        mm,
+        request_context,
+        _fake_refreshed("Generating content...", {}),
     )
 
     status = await memory.get_operation_status(
         bank_id=bank_id, operation_id=operation_id, request_context=request_context
     )
-    assert status["status"] == "completed"
     meta = status["result_metadata"]
-
-    assert meta["content_len"] == len(NO_ANSWER_STUB)
+    assert meta["content_len"] == len("Generating content...")
     assert meta["populated_content"] is False
-    assert meta["based_on_counts"] == {}
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +171,7 @@ def _patch_reflect(monkeypatch, memory: MemoryEngine, *, text: str, facts: list[
         )
 
     monkeypatch.setattr(memory, "reflect_async", fake_reflect_async)
+    stub_refresh_has_sources(monkeypatch, memory)
 
 
 def _patch_delta_llm(monkeypatch, memory: MemoryEngine, *, returns) -> None:
@@ -166,9 +181,9 @@ def _patch_delta_llm(monkeypatch, memory: MemoryEngine, *, returns) -> None:
     async def fake_call(*, messages, **kwargs):
         if isinstance(returns, Exception):
             raise returns
-        return DeltaOperationList.model_validate({"operations": returns})
+        return LLMCallResult(content=DeltaOperationList.model_validate({"operations": returns}), usage=TokenUsage())
 
-    monkeypatch.setattr(memory._reflect_llm_config, "call", fake_call)
+    monkeypatch.setattr(memory._mental_model_refresh_llm_config, "call", fake_call)
 
 
 @dataclass
@@ -205,7 +220,7 @@ async def _refresh_operation_views(memory, bank_id, request_context) -> _Refresh
 async def delta_bank(memory: MemoryEngine, request_context):
     """Bank with one delta-mode mental model that already has a baseline document."""
     bank_id = f"test-refresh-outcome-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id, request_context=request_context)
     mm = await memory.create_mental_model(
         bank_id=bank_id,
         name="Team Info",
@@ -237,7 +252,7 @@ async def test_preserved_and_rewritten_differ_only_by_outcome(memory: MemoryEngi
 
     for mode in ("delta", "full"):
         bank_id = f"test-refresh-outcome-{mode}-{uuid.uuid4().hex[:8]}"
-        await memory.get_bank_profile(bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id, request_context=request_context)
         mm = await memory.create_mental_model(
             bank_id=bank_id,
             name="Team Info",
@@ -268,8 +283,11 @@ async def test_preserved_and_rewritten_differ_only_by_outcome(memory: MemoryEngi
     # ...and only the outcome tells them apart.
     assert preserved["outcome"] == "content_preserved_no_new_facts"
     assert rewritten["outcome"] == "content_written"
-    assert "failure_reason" not in preserved
-    assert "failure_reason" not in rewritten
+    # A finished refresh has no failure reason, and says so explicitly rather than
+    # leaving the field out: a retry runs on the same operation row, so a reason an
+    # earlier attempt wrote would otherwise survive into the attempt that succeeded.
+    assert preserved["failure_reason"] is None
+    assert rewritten["failure_reason"] is None
 
 
 def test_operation_outcome_is_a_superset_of_executor_outcome():
@@ -288,7 +306,11 @@ def test_operation_outcome_is_a_superset_of_executor_outcome():
     assert executor <= operation, f"executor outcomes missing from the operation vocabulary: {executor - operation}"
     # The persist path is the only source of the extra values; if that changes,
     # the comment on RefreshOperationOutcome needs to change with it.
-    assert operation - executor == {"refresh_failed_structured_output"}
+    assert operation - executor == {
+        "refresh_failed_structured_output",
+        "refresh_failed_candidate_rejected",
+        "refresh_failed_error",
+    }
 
 
 def test_unknown_outcome_reports_no_details_instead_of_raising():
@@ -323,7 +345,7 @@ def test_non_refresh_operations_report_no_refresh_details():
 def test_delta_failure_reason_narrows_the_fallback_vocabulary():
     """Only reasons a delta can hit *after* being chosen become failure reasons.
 
-    ``no_baseline_content`` / ``source_query_changed`` turn delta off before it
+    ``no_baseline_content`` / ``source_query_changed`` / ``grounding_gone`` turn delta off before it
     runs, so a refresh carrying them is a legitimate full regeneration, not a
     failure — they must degrade to the generic value rather than widen the
     failure enum with values it can never mean. The ``None`` case is defensive:
@@ -336,6 +358,7 @@ def test_delta_failure_reason_narrows_the_fallback_vocabulary():
     assert _delta_failure_reason("delta_ops_all_skipped") == "delta_ops_all_skipped"
     assert _delta_failure_reason("no_baseline_content") == "delta_not_applied"
     assert _delta_failure_reason("source_query_changed") == "delta_not_applied"
+    assert _delta_failure_reason("grounding_gone") == "delta_not_applied"
     assert _delta_failure_reason(None) == "delta_not_applied"
 
 
@@ -384,6 +407,40 @@ class _OutcomeCase:
     expect_failure_reason: str | None = None
     expect_ops_applied: int = 0
     expect_ops_skipped: int = 0
+    # Reflect itself fails, before there is an executor run at all: the tool-failure
+    # (#2894) and no-answer (#2959) paths, which the refresh re-raises as a typed
+    # MentalModelRefreshError so they reach the operation like every other refusal.
+    reflect_raises: str | None = None
+    # An operation validator's verdicts on the refresh's drafts, in order; the last
+    # one repeats (#5970).
+    candidate_verdicts: list[ValidationResult] | None = None
+    # How many drafts the validator is shown.
+    expect_drafts: int = 1
+    # Whether the worker runs a failed refresh again. Every failure is retried
+    # except a validator rejection, whose redrafts already happened in the run.
+    expect_retry: bool = True
+
+
+class _CandidateValidator(OperationValidatorExtension):
+    """Accepts every operation, and gives scripted verdicts on refresh drafts (the last repeats)."""
+
+    def __init__(self, verdicts: list[ValidationResult]):
+        super().__init__({})
+        self.verdicts = verdicts
+        self.seen: list[MentalModelCandidateContext] = []
+
+    async def validate_retain(self, ctx):
+        return ValidationResult.accept()
+
+    async def validate_recall(self, ctx):
+        return ValidationResult.accept()
+
+    async def validate_reflect(self, ctx):
+        return ValidationResult.accept()
+
+    async def validate_mental_model_candidate(self, ctx):
+        self.seen.append(ctx)
+        return self.verdicts[min(len(self.seen), len(self.verdicts)) - 1]
 
 
 _OUTCOME_CASES = [
@@ -486,6 +543,73 @@ _OUTCOME_CASES = [
         expect_failure_reason="structured_output_failed",
         why="the persist path refuses a document the executor already accepted — the one outcome a dry run cannot reach",
     ),
+    _OutcomeCase(
+        id="validator_rejects_document",
+        mode="full",
+        reflect_text="# Team\n\nAlice leads; Bob joined.\n",
+        candidate_verdicts=[ValidationResult.reject("section too long")],
+        expect_outcome="refresh_failed_candidate_rejected",
+        expect_failure_reason="candidate_rejected",
+        expect_retry=False,
+        why="a publication rule rejected the page: keep the old one, and do not regenerate it unasked",
+    ),
+    _OutcomeCase(
+        id="validator_never_accepts_a_redraft",
+        mode="full",
+        reflect_text="# Team\n\nAlice leads; Bob joined.\n",
+        candidate_verdicts=[ValidationResult.reject("section too long", retry=True)],
+        expect_outcome="refresh_failed_candidate_rejected",
+        expect_failure_reason="candidate_rejected",
+        expect_drafts=4,
+        expect_retry=False,
+        why="redrafts are capped at 3, so a validator that never accepts cannot loop forever",
+    ),
+    _OutcomeCase(
+        id="validator_accepts_a_redraft",
+        mode="delta",
+        reflect_text="# Team\n\nAlice leads; Bob joined.\n",
+        delta_returns=[_VALID_OP],
+        candidate_verdicts=[ValidationResult.reject("section too long", retry=True), ValidationResult.accept()],
+        expect_outcome="content_written",
+        expect_drafts=2,
+        # The stored page is the full redraft, so the first draft's delta ops are not counted.
+        why="a rejected delta draft is redrafted in full, and the redraft is stored once it passes",
+    ),
+    _OutcomeCase(
+        id="validator_accepts_document",
+        mode="full",
+        reflect_text="# Team\n\nAlice leads; Bob joined.\n",
+        candidate_verdicts=[ValidationResult.accept()],
+        expect_outcome="content_written",
+        why="an accepted document is stored exactly like one with no validator",
+    ),
+    _OutcomeCase(
+        id="reflect_retrieval_failed",
+        mode="full",
+        reflect_text="",
+        reflect_raises="tool",
+        expect_outcome="refresh_failed_error",
+        expect_failure_reason="retrieval_failed",
+        why="a retrieval tool raised, so the run never gathered the evidence it was asked for (#2894)",
+    ),
+    _OutcomeCase(
+        id="unexpected_error",
+        mode="full",
+        reflect_text="",
+        reflect_raises="unexpected",
+        expect_outcome="refresh_failed_error",
+        expect_failure_reason="unexpected_error",
+        why="anything that escapes the refresh still has to leave a record (#2894)",
+    ),
+    _OutcomeCase(
+        id="reflect_produced_no_answer",
+        mode="full",
+        reflect_text="",
+        reflect_raises="answer",
+        expect_outcome="refresh_failed_error",
+        expect_failure_reason="no_answer",
+        why="reflect finished without an answer, so there is nothing to write (#2959)",
+    ),
 ]
 
 
@@ -494,7 +618,7 @@ _OUTCOME_CASES = [
 async def test_refresh_outcome_matrix(case: _OutcomeCase, memory: MemoryEngine, request_context, monkeypatch):
     """Each way a refresh can end reaches the operation record under its own name."""
     bank_id = f"test-outcome-{case.id.replace('_', '-')}-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id, request_context=request_context)
     trigger: dict[str, Any] = {"mode": case.mode}
     if case.response_schema:
         trigger["response_schema"] = case.response_schema
@@ -507,7 +631,28 @@ async def test_refresh_outcome_matrix(case: _OutcomeCase, memory: MemoryEngine, 
         request_context=request_context,
     )
 
-    _patch_reflect(monkeypatch, memory, text=case.reflect_text, facts=case.facts)
+    if case.reflect_raises:
+        if case.reflect_raises == "tool":
+            exc: Exception = ReflectToolExecutionError(
+                "Reflect tool 'recall' failed on iteration 1: the store is unreachable"
+            )
+        elif case.reflect_raises == "unexpected":
+            # Not a shape the pipeline models — a provider that gave up, a store
+            # that went away. It is still a failed refresh.
+            exc = RuntimeError("the provider returned 503 three times")
+        else:
+            exc = ReflectNoAnswerError("Reflect's done tool returned no answer.")
+
+        async def reflect_fails(**kwargs):
+            raise exc
+
+        monkeypatch.setattr(memory, "reflect_async", reflect_fails)
+        # These cases are about what reflect does when it runs, so the bank has to
+        # look non-empty — otherwise the empty-scope short-circuit (#3875) skips the
+        # loop and the stub never raises.
+        stub_refresh_has_sources(monkeypatch, memory)
+    else:
+        _patch_reflect(monkeypatch, memory, text=case.reflect_text, facts=case.facts)
     _patch_delta_llm(monkeypatch, memory, returns=case.delta_returns)
     if case.unparseable_baseline:
         from hindsight_api.engine.reflect import structured_doc
@@ -517,16 +662,19 @@ async def test_refresh_outcome_matrix(case: _OutcomeCase, memory: MemoryEngine, 
 
         monkeypatch.setattr(structured_doc, "structured_document_from_stored", unreadable)
     if case.structured_output_fails:
-        import types
-
         from hindsight_api.engine.reflect import agent as reflect_agent
+        from hindsight_api.engine.reflect.models import StructuredOutputResult
 
         async def extraction_yields_nothing(answer, response_schema, llm_config, reflect_id, max_tokens=None):
-            return types.SimpleNamespace(
-                structured_output=None, input_tokens=0, output_tokens=0, cached_tokens=0, thoughts_tokens=0
-            )
+            # A failed extraction carries the reason (#4230); the refresh records it
+            # in the failure detail, so the fake must be the real result type.
+            return StructuredOutputResult(error="RuntimeError: simulated extraction failure")
 
         monkeypatch.setattr(reflect_agent, "_generate_structured_output", extraction_yields_nothing)
+    validator = None
+    if case.candidate_verdicts is not None:
+        validator = _CandidateValidator(case.candidate_verdicts)
+        monkeypatch.setattr(memory, "_operation_validator", validator)
 
     stored_before = (
         await memory.get_mental_model(bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context)
@@ -535,7 +683,7 @@ async def test_refresh_outcome_matrix(case: _OutcomeCase, memory: MemoryEngine, 
     submit = memory.submit_async_refresh_mental_model(
         bank_id=bank_id, mental_model_id=mm["id"], request_context=request_context
     )
-    if case.expect_outcome.startswith("refresh_failed"):
+    if case.expect_outcome.startswith("refresh_failed") and case.expect_retry:
         # A failed refresh is retryable, so the task layer re-raises it as
         # RetryTaskAt. The metadata is written before that, on the attempt that
         # failed — which is the whole point of recording it there.
@@ -546,6 +694,20 @@ async def test_refresh_outcome_matrix(case: _OutcomeCase, memory: MemoryEngine, 
         await asyncio.sleep(0.1)
 
     views = await _refresh_operation_views(memory, bank_id, request_context)
+    if not case.expect_retry:
+        assert views.status["status"] == "failed", f"{case.id}: {case.why}"
+    if validator is not None:
+        # The validator judged each draft the refresh was about to store, told
+        # which draft it was and why the earlier ones failed.
+        assert len(validator.seen) == case.expect_drafts, case.id
+        for i, seen in enumerate(validator.seen):
+            if seen.refresh_mode == "full":  # a delta draft is the baseline plus its ops
+                assert "Alice leads" in seen.candidate_content, case.id
+            assert seen.current_content == _BASELINE.strip(), case.id
+            assert seen.attempt == i, case.id
+            assert seen.previous_rejections == ["section too long"] * i, case.id
+            # A redraft rewrites the page in full; only the first draft follows the trigger.
+            assert seen.refresh_mode == (case.mode if i == 0 else "full"), case.id
     details = views.status_model.details
     assert details is not None, f"{case.id}: no details recorded ({case.why})"
     assert details.outcome == case.expect_outcome, f"{case.id}: {case.why}"
@@ -564,6 +726,48 @@ async def test_refresh_outcome_matrix(case: _OutcomeCase, memory: MemoryEngine, 
     else:
         assert stored_after == stored_before, f"{case.id}: reported no write but the document changed"
 
+    await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_a_redraft_is_told_why_the_earlier_drafts_were_rejected(
+    memory: MemoryEngine, request_context, monkeypatch
+):
+    """Without the reason in the prompt a redraft is the same page again (#5970)."""
+    bank_id = f"test-redraft-{uuid.uuid4().hex[:8]}"
+    await memory.ensure_bank_profile(bank_id, request_context=request_context)
+    mm = await memory.create_mental_model(
+        bank_id=bank_id,
+        name="Team Info",
+        source_query="Tell me about the team",
+        content=_BASELINE,
+        trigger={"mode": "full"},
+        request_context=request_context,
+    )
+    contexts: list[str] = []
+
+    async def recording_reflect(**kwargs):
+        contexts.append(kwargs["context"])
+        return ReflectResult.model_validate({"text": f"# Team\n\nDraft {len(contexts)}.\n", "based_on": {}})
+
+    monkeypatch.setattr(memory, "reflect_async", recording_reflect)
+    stub_refresh_has_sources(monkeypatch, memory)
+    validator = _CandidateValidator(
+        [
+            ValidationResult.reject("section 'Team' is over 50 words", retry=True),
+            ValidationResult.reject("section 'Team' repeats a sentence", retry=True),
+            ValidationResult.accept(),
+        ]
+    )
+    monkeypatch.setattr(memory, "_operation_validator", validator)
+
+    refreshed = await memory.refresh_mental_model(bank_id, mm["id"], request_context=request_context)
+
+    assert refreshed is not None and "Draft 3." in refreshed["content"]
+    assert len(contexts) == 3
+    assert "rejected" not in contexts[0]
+    assert "over 50 words" in contexts[1] and "repeats a sentence" not in contexts[1]
+    assert "over 50 words" in contexts[2] and "repeats a sentence" in contexts[2]
     await memory.delete_bank(bank_id, request_context=request_context)
 
 
@@ -586,3 +790,46 @@ def test_outcome_matrix_covers_every_outcome_and_reason():
     # delta-not-applied guard sets a more specific reason. It is covered by
     # test_delta_failure_reason_narrows_the_fallback_vocabulary instead.
     assert covered_reasons == set(get_args(RefreshFailureReason)) - {"delta_not_applied"}
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_succeeds_clears_the_earlier_failure_reason(bank_with_model, request_context, monkeypatch):
+    """A refresh is retried on the same operation row, so its reason must not stick.
+
+    Observed live: an operation that failed with ``no_answer`` and then succeeded on
+    retry reported ``outcome=content_written`` alongside ``failure_reason=no_answer``.
+    Both writers merge into ``result_metadata``, so the success has to overwrite the
+    earlier reason rather than simply not write one.
+
+    Driven through the two writers directly: the worker's real retry only fires
+    after ``next_retry_at``, and a second submit folds into the pending row (#3487)
+    without re-running it, so neither reproduces a second attempt in-process.
+    """
+    memory, bank_id, mm = bank_with_model
+    from hindsight_api.engine.memory_engine import MentalModelRefreshError
+
+    operation_id = await _submit_with_fake_refresh(
+        memory, monkeypatch, bank_id, mm, request_context, _fake_refreshed("first attempt", {})
+    )
+
+    # Attempt 1 failed.
+    await memory._write_refresh_failure_metadata(
+        operation_id,
+        MentalModelRefreshError("no answer", outcome="refresh_failed_error", reason="no_answer"),
+    )
+    failed = await memory.get_operation_status(
+        bank_id=bank_id, operation_id=operation_id, request_context=request_context
+    )
+    assert failed["result_metadata"]["failure_reason"] == "no_answer"
+
+    # Attempt 2, on the same row, wrote a document.
+    await memory._write_refresh_outcome_metadata(
+        operation_id, _fake_refreshed("a real document", {}) | {"reflect_response": {"outcome": "content_written"}}
+    )
+    succeeded = await memory.get_operation_status(
+        bank_id=bank_id, operation_id=operation_id, request_context=request_context
+    )
+    assert succeeded["result_metadata"]["outcome"] == "content_written"
+    assert succeeded["result_metadata"]["failure_reason"] is None, (
+        "the earlier attempt's failure reason survived into the successful one"
+    )

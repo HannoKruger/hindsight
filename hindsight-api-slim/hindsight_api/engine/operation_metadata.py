@@ -59,6 +59,40 @@ class BatchRetainChildMetadata:
 
 
 @dataclass
+class KnowledgeIngestParentMetadata:
+    """Metadata for the parent operation of an async knowledge ingest (always a parent, even for one child).
+
+    ``is_parent`` is the marker the operations list (``exclude_parents``) and get-operation (child list,
+    self-healing status) read; parents written before it carried the key are backfilled by migration
+    b7e4c1a9d2f6."""
+
+    document_ids: list[str]
+    num_sub_batches: int
+    is_parent: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dict for JSON serialization."""
+        return asdict(self)
+
+
+@dataclass
+class KnowledgeIngestChildMetadata:
+    """Metadata for one child operation of an async knowledge ingest: a slice of the parent's documents.
+
+    ``parent_operation_id``/``sub_batch_index``/``total_sub_batches`` are the keys a batch retain's
+    children carry, which the parent's completion check reads for both."""
+
+    parent_operation_id: str
+    sub_batch_index: int
+    total_sub_batches: int
+    document_ids: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dict for JSON serialization."""
+        return asdict(self)
+
+
+@dataclass
 class RetainMetadata:
     """Metadata for regular retain operations (non-batched, deprecated async path)."""
 
@@ -194,17 +228,22 @@ class RefreshMentalModelOutcomeMetadata:
     failure_reason: "RefreshFailureReason | None" = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to dict for JSON serialization, omitting unrecorded fields.
+        """Convert to dict for JSON serialization, omitting an unrecorded outcome.
 
-        ``outcome``/``failure_reason`` are dropped when unset rather than written
-        as null: the metadata is merged into whatever the operation already
-        carries, and a null would overwrite a recorded value with "unknown".
+        ``outcome`` is dropped when unset rather than written as null: the metadata
+        is merged into whatever the operation already carries, and a null would
+        overwrite a recorded value with "unknown".
+
+        ``failure_reason`` is the opposite — it is written as null when unset, and
+        must be. A refresh is retried on the SAME operation row, so an attempt that
+        failed leaves its reason behind; merging a success over it without clearing
+        the reason produced the nonsense pairing ``outcome=content_written`` with
+        ``failure_reason=no_answer``. This writer only ever runs on a refresh that
+        finished, so "no reason" is a fact about it, not a gap.
         """
         data = asdict(self)
         if data.get("outcome") is None:
             data.pop("outcome", None)
-        if data.get("failure_reason") is None:
-            data.pop("failure_reason", None)
         return data
 
 

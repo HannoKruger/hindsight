@@ -13,6 +13,9 @@ but operators should opt in with that in mind.
 
 from typing import Any
 
+from .. import config
+from ..schema_context import get_current_bank_id
+
 RERANKER_BANK_ID_HEADER = "X-Hindsight-Bank-Id"
 
 
@@ -24,12 +27,7 @@ def apply_bank_attribution(request: dict[str, Any]) -> None:
     """
     if "user" in request:
         return
-    # Lazy imports: memory_engine imports the embeddings/provider modules that call
-    # this, so a top-level import of memory_engine here would be circular.
-    from ..config import get_config
-    from .memory_engine import get_current_bank_id
-
-    if not get_config().llm_send_bank_as_user:
+    if not config.get_config().llm_send_bank_as_user:
         return
     bank_id = get_current_bank_id()
     if bank_id:
@@ -38,10 +36,22 @@ def apply_bank_attribution(request: dict[str, Any]) -> None:
 
 def reranker_bank_attribution_headers() -> dict[str, str]:
     """Return the fixed per-bank header for trusted remote reranker endpoints."""
-    from ..config import get_config
-    from .memory_engine import get_current_bank_id
+    if not config.get_config().reranker_send_bank_as_header:
+        return {}
+    bank_id = get_current_bank_id()
+    return {RERANKER_BANK_ID_HEADER: bank_id} if bank_id else {}
 
-    if not get_config().reranker_send_bank_as_header:
+
+def decision_bank_attribution_headers() -> dict[str, str]:
+    """The per-bank header for every decision-model request (#6554).
+
+    The same ``X-Hindsight-Bank-Id`` as the reranker, so a gateway maps one header for both. Sent
+    when either attribution switch is on: a deployment that only turned on
+    ``HINDSIGHT_API_LLM_SEND_BANK_AS_USER`` still expects its decision-model spend booked per bank,
+    and the decision body has no OpenAI ``user`` field to carry it.
+    """
+    settings = config.get_config()
+    if not (settings.llm_send_bank_as_user or settings.reranker_send_bank_as_header):
         return {}
     bank_id = get_current_bank_id()
     return {RERANKER_BANK_ID_HEADER: bank_id} if bank_id else {}

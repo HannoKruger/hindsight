@@ -14,13 +14,13 @@ import type {
 export class HindsightApi implements ICredentialType {
   name = "hindsightApi";
   displayName = "Hindsight API";
-  documentationUrl = "https://hindsight.vectorize.io/developer/api/quickstart";
+  documentationUrl = "https://hindsight.ai/oss/developer/api/quickstart";
   properties: INodeProperties[] = [
     {
       displayName: "API URL",
       name: "apiUrl",
       type: "string",
-      default: "https://api.hindsight.vectorize.io",
+      default: "https://api.hindsight.ai",
       description:
         "Base URL of the Hindsight API. Defaults to Hindsight Cloud; change for self-hosted instances.",
       required: true,
@@ -41,6 +41,10 @@ export class HindsightApi implements ICredentialType {
     properties: {
       headers: {
         Authorization: '={{ $credentials.apiKey ? "Bearer " + $credentials.apiKey : "" }}',
+        // Applied to every request made with this credential, so the node needs no header of
+        // its own. No version: the source and compiled files sit at different depths from
+        // package.json, so there is no single relative path to read it from.
+        "User-Agent": "hindsight-n8n",
       },
     },
   };

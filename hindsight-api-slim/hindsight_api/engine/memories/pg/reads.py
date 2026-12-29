@@ -12,11 +12,14 @@ each one runs inside whatever transaction the caller already holds; none of them
 acquires a connection of its own.
 
 **Cursor semantics.** ``scan_memories``'s ``page_token`` is opaque to callers, and
-for Postgres it is simply a *numeric offset rendered as a decimal string* against
-the scan's fixed ``ORDER BY created_at, id``. An empty token means "start at the
-beginning", and an empty token comes back once the walk is exhausted (i.e. the
-final short page). An offset cursor is a position rather than a snapshot — exactly
-the guarantee :class:`~hindsight_api.engine.memories.base.ScanPage` documents:
+here it is a *keyset* — ``<created_at iso>|<id>`` of the last row returned — against
+the scan's fixed ``ORDER BY created_at, id``. Each page seeks past that row instead
+of counting rows from the start, so a full walk is linear rather than quadratic, and
+a row deleted behind the cursor no longer shifts the next page onto a row it skips.
+An empty token means "start at the beginning", and an empty token comes back once
+the walk is exhausted (i.e. the final short page). A keyset cursor is still a
+position rather than a snapshot — exactly the guarantee
+:class:`~hindsight_api.engine.memories.base.ScanPage` documents:
 rows written or deleted mid-walk can shift later pages, so a scan is
 eventually-complete browsing rather than a consistent iterator. ``skip`` is applied
 *on top of* the decoded cursor, so a caller that pages with both should pass
@@ -26,17 +29,25 @@ eventually-complete browsing rather than a consistent iterator. ``skip`` is appl
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ...db_utils import escape_like
 from ...search.tags import (
+    TagGroup,
+    TagsMatch,
     build_tag_groups_where_clause,
     build_tags_where_clause,
     build_tags_where_clause_simple,
+    tag_clause_is_index_only,
 )
 from ..base import MemoryScopeWatermark, ScanPage, StoredMemory
+
+logger = logging.getLogger(__name__)
 
 # The `memory_units` projection every read here shares. Superset of the by-id
 # SELECT the recall source-facts path used (text/fact_type/context/timestamps/
@@ -45,11 +56,11 @@ from ..base import MemoryScopeWatermark, ScanPage, StoredMemory
 _MEMORY_COLUMNS = """
     id, text, fact_type, context, document_id, chunk_id, tags, metadata,
     proof_count, event_date, occurred_start, occurred_end, mentioned_at,
-    created_at, source_memory_ids, consolidated_at, observation_scopes
+    created_at, updated_at, source_memory_ids, consolidated_at, observation_scopes
 """
 
-# The scan's order. Fixed (created_at, id) like the export loader's, because an
-# offset cursor is only meaningful against a total order.
+# The scan's order. Fixed (created_at, id) like the export loader's, because a
+# keyset cursor is only meaningful against a total order.
 _SCAN_ORDER = "ORDER BY created_at, id"
 
 
@@ -120,6 +131,7 @@ def _stored_from_row(row: Any) -> StoredMemory:
         occurred_end=_column(row, "occurred_end"),
         mentioned_at=_column(row, "mentioned_at"),
         created_at=_column(row, "created_at"),
+        updated_at=_column(row, "updated_at"),
         source_memory_ids=[str(sid) for sid in source_ids],
         consolidated_at=_column(row, "consolidated_at"),
         # Consolidation routes a candidate by its scopes, so this has to survive
@@ -128,15 +140,27 @@ def _stored_from_row(row: Any) -> StoredMemory:
     )
 
 
-def _decode_page_token(page_token: str) -> int:
-    """Decode the offset cursor. Empty, malformed or negative all mean "start"."""
+@dataclass(frozen=True)
+class _ScanCursor:
+    """The last row a scan page returned: where the next page starts after."""
+
+    created_at: datetime
+    unit_id: uuid.UUID
+
+
+def _encode_page_token(created_at: datetime, unit_id: uuid.UUID | str) -> str:
+    return f"{created_at.isoformat()}|{unit_id}"
+
+
+def _decode_page_token(page_token: str) -> _ScanCursor | None:
+    """Decode the keyset cursor. Empty or malformed both mean "start"."""
     if not page_token:
-        return 0
+        return None
     try:
-        offset = int(page_token)
-    except (TypeError, ValueError):
-        return 0
-    return offset if offset > 0 else 0
+        created_at, unit_id = page_token.split("|", 1)
+        return _ScanCursor(created_at=datetime.fromisoformat(created_at), unit_id=uuid.UUID(unit_id))
+    except ValueError:
+        return None
 
 
 async def get_memories(
@@ -197,7 +221,7 @@ async def scan_memories(
     limit: int = 100,
     page_token: str = "",
     tags: list[str] | None = None,
-    tags_match: str = "any",
+    tags_match: TagsMatch = "any",
     tag_groups: list | None = None,
     document_id: str | None = None,
     metadata_equals: dict[str, str] | None = None,
@@ -206,7 +230,7 @@ async def scan_memories(
 ) -> ScanPage:
     """Page through stored memories. A full walk — for browsing and export only.
 
-    See the module docstring for the ``page_token`` (offset) cursor semantics.
+    See the module docstring for the ``page_token`` (keyset) cursor semantics.
     """
     if limit is None or limit <= 0:
         return ScanPage()
@@ -238,10 +262,20 @@ async def scan_memories(
 
     # Compound tag groups (AND/OR/NOT trees), AND-ed on. Also owns its `AND` prefix and appends
     # one bind param per leaf; empty/absent groups yield no clause and no params.
-    groups_clause, group_params, _ = build_tag_groups_where_clause(tag_groups, param_offset=len(params) + 1)
+    built = build_tag_groups_where_clause(tag_groups, param_offset=len(params) + 1)
+    groups_clause = built.sql
+    group_params = built.params
     params.extend(group_params)
 
-    offset = _decode_page_token(page_token) + max(int(skip or 0), 0)
+    # Seek past the last row returned. Spelled out rather than as a row comparison
+    # `(created_at, id) > (...)` because Oracle runs this same statement and has none.
+    cursor = _decode_page_token(page_token)
+    if cursor is not None:
+        params.extend([cursor.created_at, cursor.unit_id])
+        at, uid = len(params) - 1, len(params)
+        where.append(f"(created_at > ${at} OR (created_at = ${at} AND id > ${uid}))")
+
+    offset = max(int(skip or 0), 0)
     params.append(limit)
     limit_idx = len(params)
     params.append(offset)
@@ -267,7 +301,7 @@ async def scan_memories(
             memory.semantic_edges = edges.get(memory.unit_id, [])
 
     # A short page means the walk is exhausted, so the cursor goes empty.
-    next_token = str(offset + len(rows)) if len(rows) == limit else ""
+    next_token = _encode_page_token(rows[-1]["created_at"], rows[-1]["id"]) if len(rows) == limit else ""
     return ScanPage(memories=memories, next_page_token=next_token)
 
 
@@ -293,6 +327,7 @@ async def list_tags(
     pattern: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    tag_groups: list[TagGroup] | None = None,
 ) -> dict[str, Any]:
     """One page of a bank's tag histogram: ``{"items": [{tag, count}], "total", "limit", "offset"}``.
 
@@ -314,16 +349,19 @@ async def list_tags(
     params: list[Any] = [bank_id]
     pattern_clause = ""
     if pattern:
-        # '*' is the wildcard, matched case-insensitively — same anchored ILIKE semantics as before.
-        params.append(pattern.replace("*", "%"))
-        pattern_clause = f"AND {tag_col} ILIKE $2"
+        # '*' is the only wildcard, matched case-insensitively; '%' and '_' match themselves.
+        params.append(escape_like(pattern).replace("*", "%"))
+        pattern_clause = f"AND {tag_col} ILIKE $2 ESCAPE '!'"
+    # A caller's forced tag scope: only memories it admits contribute tags or counts.
+    groups = build_tag_groups_where_clause(tag_groups, len(params) + 1, table_alias=bank_prefix)
+    params.extend(groups.params)
 
     total_row = await conn.fetchrow(
         f"""
         SELECT COUNT(DISTINCT {tag_col}) as total
         FROM {tag_source}
         WHERE {bank_prefix}bank_id = $1 {non_empty_check}
-        {pattern_clause}
+        {pattern_clause} {groups.sql}
         """,
         *params,
     )
@@ -337,7 +375,7 @@ async def list_tags(
         SELECT {tag_col} as tag, COUNT(*) as count
         FROM {tag_source}
         WHERE {bank_prefix}bank_id = $1 {non_empty_check}
-        {pattern_clause}
+        {pattern_clause} {groups.sql}
         GROUP BY {tag_col}
         ORDER BY count DESC, {tag_col} ASC
         LIMIT ${limit_param} OFFSET ${offset_param}
@@ -412,6 +450,12 @@ async def count_unconsolidated(
     fact_type), with the scopes OR'd as ``tags @> scope`` containment. ``id`` is the PK so each row
     counts once; the inner ``LIMIT`` floors the count at ``limit`` exactly as walking that many rows
     would, so a huge backlog stays a single index count instead of a 17-column fetch.
+
+    The inner ``ORDER BY created_at`` does not change the count — any ``limit`` rows count the
+    same — but it is what makes Postgres use ``idx_memory_units_unconsolidated (bank_id,
+    created_at)``. Without it the planner overestimates the pending rows, expects a seq scan to hit
+    ``limit`` early, and reads the whole table when nothing is pending: 756 ms vs 2.5 ms on a
+    354k-row bank (#6415). ``find_unconsolidated`` orders the same way and gets the same index.
     """
     where = ["bank_id = $1", "consolidated_at IS NULL", "consolidation_failed_at IS NULL"]
     params: list[Any] = [bank_id]
@@ -433,6 +477,7 @@ async def count_unconsolidated(
         SELECT COUNT(*) AS c FROM (
             SELECT 1 FROM {fq_table("memory_units")}
             WHERE {" AND ".join(where)}
+            ORDER BY created_at
             LIMIT ${len(params)}
         ) sub
         """,
@@ -472,16 +517,47 @@ async def mark_consolidated(
         return
     column = "consolidation_failed_at" if failed else "consolidated_at"
     guard = "" if when is not None else " AND fact_type IN ('experience', 'world')"
+    # A fact that consolidates (or is requeued) starts its outage count over.
+    reset = "" if failed else ", consolidation_outage_failures = NULL, consolidation_outage_at = NULL"
     await conn.execute(
         f"""
         UPDATE {fq_table("memory_units")}
-        SET {column} = $1
+        SET {column} = $1{reset}
         WHERE bank_id = $2 AND id = ANY($3::uuid[]){guard}
         """,
         when,
         bank_id,
         ids,
     )
+
+
+async def record_consolidation_outage(
+    *, conn, fq_table: Callable[[str], str], bank_id: str, unit_id: str, now: datetime, min_interval: timedelta
+) -> int:
+    """Count a consolidation run a provider outage stopped on this memory; return the total.
+
+    Counted at most once per ``min_interval``: a run inside it returns the count unchanged.
+    Bookkeeping like ``mark_consolidated``: ``updated_at`` stays put.
+    """
+    count = await conn.fetchval(
+        f"""
+        UPDATE {fq_table("memory_units")}
+        SET consolidation_outage_failures = CASE
+                WHEN consolidation_outage_at IS NULL OR consolidation_outage_at <= $3
+                THEN COALESCE(consolidation_outage_failures, 0) + 1
+                ELSE COALESCE(consolidation_outage_failures, 0) END,
+            consolidation_outage_at = CASE
+                WHEN consolidation_outage_at IS NULL OR consolidation_outage_at <= $3
+                THEN CAST($4 AS TIMESTAMP WITH TIME ZONE) ELSE consolidation_outage_at END
+        WHERE bank_id = $1 AND id = $2
+        RETURNING consolidation_outage_failures
+        """,
+        bank_id,
+        _as_uuids([unit_id])[0],
+        now - min_interval,
+        now,
+    )
+    return int(count or 0)
 
 
 async def any_memory_updated_since(
@@ -492,27 +568,72 @@ async def any_memory_updated_since(
     since: datetime,
     fact_types: list[str] | None = None,
     tags: list[str] | None = None,
-    tags_match: str = "any",
+    tags_match: TagsMatch = "any",
     tag_groups: list | None = None,
 ) -> bool:
     """Whether any memory in ``bank_id``'s scope was written after ``since``.
 
-    Backs the mental-model staleness check, so it is a bounded existence test —
-    ``LIMIT 1``, never a COUNT: the answer is "is there one", and the planner can
-    stop at the first hit. The scope is the mental model's: its flat tags (or the
-    compound ``tag_groups``) plus an optional ``fact_types`` restriction. This is
-    where the staleness query's WHERE lives, so the same scope that gates a
-    refresh decides whether one is due.
-    """
-    params: list[Any] = [bank_id, since]
-    where = ["bank_id = $1", "updated_at > $2"]
+    Backs the mental-model staleness check. Two shapes, because which index can
+    answer it depends on the scope, and the wrong one walks the bank (#4169):
 
-    tag_clause, tag_params, next_param = build_tags_where_clause(tags, param_offset=len(params) + 1, match=tags_match)
+    * **Tag-indexable scopes** — the ``_strict`` modes and ``exact``, whose clause
+      is a bare ``tags @>``/``&&`` (see
+      :func:`~...search.tags.tag_clause_is_index_only`) — ask ``bool_or(updated_at
+      > since)`` with the *tag predicate alone* in the WHERE. Leaving
+      ``updated_at`` out of the WHERE is the whole point: it makes ``tags`` the
+      only index-eligible filter, so the planner reaches
+      ``idx_memory_units_tags`` and reads just the scope's own rows. Put the time
+      predicate back and it prefers a scan (measured: a seq scan of the bank).
+      Cost is then the size of the scope, not the size of the bank. ``bank_id``
+      stays in the WHERE and is still enforced, but as a recheck on the heap rather
+      than an index condition — that index is not bank-scoped, so a tag many banks
+      share costs their rows too. Bounded by the tag, and still far below a walk of
+      every write since the watermark.
+    * **Everything else** — ``any``/``all`` (whose ``OR tags IS NULL`` disjunct no
+      index can serve), an untagged scope, and compound ``tag_groups`` — keep the
+      bounded ``LIMIT 1`` existence test on ``(bank_id, updated_at)``. It stops at
+      the first hit, which is fast whenever the answer is "stale"; when it is not,
+      it walks every memory written since ``since``, and the caller's bank-wide
+      watermark check is what keeps it off that path (see
+      ``MemoryEngine.compute_mental_model_is_stale``).
+
+    Measured on 100k rows, one quiet scope: 16-21ms on the ``LIMIT 1`` shape
+    against 0.6-0.9ms on the aggregate; for a hot scope the aggregate costs
+    1.9-3.1ms against 1.1-1.6ms, which is the trade — bounded by the scope
+    instead of by the bank.
+
+    The scope is the mental model's: its flat tags (or the compound
+    ``tag_groups``) plus an optional ``fact_types`` restriction. This is where the
+    staleness query's WHERE lives, so the same scope that gates a refresh decides
+    whether one is due.
+    """
+    # `since` is bound as $2 either way: in the WHERE for the LIMIT 1 shape, in the
+    # aggregate's own expression for the indexable one.
+    #
+    # Postgres only. The aggregate shape exists to reach a GIN index that Oracle has
+    # no counterpart for — its rewriter turns `tags @>` / `&&` into JSON_TABLE
+    # existence predicates, which no index serves either way — and `bool_or` is not
+    # an Oracle aggregate at all, so on Oracle this would be a syntax error rather
+    # than a slower plan. Oracle keeps the LIMIT 1 shape, which rewrites cleanly.
+    indexable = (
+        getattr(conn, "backend_type", "postgresql") == "postgresql"
+        and not tag_groups
+        and tag_clause_is_index_only(tags, tags_match)
+    )
+    params: list[Any] = [bank_id, since]
+    where = ["bank_id = $1"] if indexable else ["bank_id = $1", "updated_at > $2"]
+
+    built = build_tags_where_clause(tags, param_offset=len(params) + 1, match=tags_match)
+    tag_clause = built.sql
+    tag_params = built.params
+    next_param = built.next_param_offset
     if tag_clause:
         where.append(tag_clause.removeprefix("AND "))
         params.extend(tag_params)
 
-    group_clause, group_params, _ = build_tag_groups_where_clause(tag_groups, param_offset=next_param)
+    built = build_tag_groups_where_clause(tag_groups, param_offset=next_param)
+    group_clause = built.sql
+    group_params = built.params
     if group_clause:
         where.append(group_clause.removeprefix("AND "))
         params.extend(group_params)
@@ -522,11 +643,237 @@ async def any_memory_updated_since(
         params.append(list(fact_types))
         where.append(f"fact_type = ANY(${len(params)}::text[])")
 
+    if indexable:
+        # bool_or over an empty match set is NULL, which is "no in-scope memory at
+        # all" — not stale, same as the LIMIT 1 shape returning no row.
+        hit = await conn.fetchval(
+            f"SELECT bool_or(updated_at > $2) FROM {fq_table('memory_units')} WHERE {' AND '.join(where)}",
+            *params,
+        )
+        return bool(hit)
+
     row = await conn.fetchval(
         f"SELECT 1 FROM {fq_table('memory_units')} WHERE {' AND '.join(where)} LIMIT 1",
         *params,
     )
     return row is not None
+
+
+@dataclass(frozen=True)
+class _ScopeWhere:
+    sql: str
+    params: list[Any]
+
+
+async def newest_memory_updated_at(
+    *,
+    conn,
+    fq_table: Callable[[str], str],
+    bank_id: str,
+    until: datetime,
+    since: datetime | None = None,
+    fact_types: list[str] | None = None,
+    tags: list[str] | None = None,
+    tags_match: TagsMatch = "any",
+    tag_groups: list | None = None,
+) -> datetime | None:
+    """``MAX(updated_at)`` over ``bank_id``'s scope within ``(since, until]``.
+
+    Only rows visible to this statement count, which is the point: a row whose
+    writing transaction has not committed yet is left out of the max, so once it
+    commits it is still newer than the watermark the refresh persists and the next
+    staleness check catches it.
+    """
+    is_oracle = getattr(conn, "backend_type", None) == "oracle"
+    scope = _refresh_scope_where(bank_id, until, since, fact_types, tags, tags_match, tag_groups, is_oracle=is_oracle)
+    if is_oracle:
+        # Oracle's DESC index key is SYS_EXTRACT_UTC(updated_at), so MAX(timestamp
+        # with time zone) cannot use it while preserving the original zone. The hint
+        # stops a peeked bind from settling on IDX_MU_BANK_ID plus a sort (#6771).
+        return await conn.fetchval(
+            f"SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ updated_at FROM {fq_table('memory_units')} m "
+            f"WHERE {scope.sql} ORDER BY SYS_EXTRACT_UTC(updated_at) DESC FETCH FIRST 1 ROW ONLY",
+            *scope.params,
+        )
+    return await conn.fetchval(
+        f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE {scope.sql}",
+        *scope.params,
+    )
+
+
+_open_writes_warned = False
+
+
+async def open_writes_floor(*, conn) -> datetime | None:
+    """A time every write this refresh cannot see yet is stamped at or after, or None.
+
+    ``updated_at`` is the writing transaction's start (``now()``), but a row only
+    becomes visible at COMMIT. Two writers can commit out of order: A starts, B
+    starts and commits, a refresh sees B and saves B's time as its watermark, then
+    A commits with an *older* time and sits below the watermark forever (#7477).
+
+    Read before the scope's ``MAX(updated_at)``, this answers the smallest of this
+    statement's start and the start of every transaction in this database that is
+    still open and has written something (``backend_xid``). A write the max misses
+    was either open here — so it started at or after the oldest open one — or
+    started after this statement. A watermark kept strictly below the answer never
+    skips it.
+
+    PostgreSQL only; Oracle has no ``pg_stat_activity`` and keeps the plain
+    newest-seen watermark. Anything wrong with ``pg_stat_activity`` (no access,
+    a proxy that blocks it, hidden columns for other roles' sessions) must not fail
+    the refresh: an error answers None, which is the old behaviour, and a hidden
+    session simply does not lower the floor. Run it outside a transaction, so an
+    error here cannot abort the caller's.
+    """
+    global _open_writes_warned
+    if getattr(conn, "backend_type", "postgresql") != "postgresql":
+        return None
+    try:
+        # LEAST ignores the NULL MIN of "no open writer". Our own session is left out:
+        # its own uncommitted writes, if any, are visible to the max anyway.
+        return await conn.fetchval(
+            "SELECT LEAST(statement_timestamp(), ("
+            "SELECT MIN(xact_start) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND backend_xid IS NOT NULL AND pid <> pg_backend_pid()))"
+        )
+    except Exception as e:
+        # Warn once per process: a server that refuses this refuses it every refresh.
+        if not _open_writes_warned:
+            _open_writes_warned = True
+            logger.warning(f"Cannot read pg_stat_activity, refresh watermark is not held back for open writes: {e}")
+        else:
+            logger.debug(f"pg_stat_activity read failed: {e}")
+        return None
+
+
+async def memories_updated_between(
+    *,
+    conn,
+    fq_table: Callable[[str], str],
+    bank_id: str,
+    until: datetime,
+    since: datetime,
+    limit: int,
+    fact_types: list[str] | None = None,
+    tags: list[str] | None = None,
+    tags_match: TagsMatch = "any",
+    tag_groups: list | None = None,
+) -> list[StoredMemory]:
+    """The memories :func:`newest_memory_updated_at` takes the max over, oldest first, at most ``limit``."""
+    is_oracle = getattr(conn, "backend_type", None) == "oracle"
+    scope = _refresh_scope_where(bank_id, until, since, fact_types, tags, tags_match, tag_groups, is_oracle=is_oracle)
+    order_col = "SYS_EXTRACT_UTC(updated_at)" if is_oracle else "updated_at"
+    rows = await conn.fetch(
+        f"SELECT {_MEMORY_COLUMNS} FROM {fq_table('memory_units')} WHERE {scope.sql} "
+        f"ORDER BY {order_col}, id LIMIT ${len(scope.params) + 1}",
+        *scope.params,
+        limit,
+    )
+    return [_stored_from_row(row) for row in rows]
+
+
+def _refresh_scope_where(
+    bank_id: str,
+    until: datetime,
+    since: datetime | None,
+    fact_types: list[str] | None,
+    tags: list[str] | None,
+    tags_match: TagsMatch,
+    tag_groups: list | None,
+    *,
+    is_oracle: bool = False,
+) -> _ScopeWhere:
+    """A refresh's scope within ``(since, until]`` as a WHERE clause and its params."""
+    until_bound = until if (not is_oracle or until.tzinfo is not None) else until.replace(tzinfo=timezone.utc)
+    params: list[Any] = [bank_id, until_bound]
+    if is_oracle:
+        where = [
+            "bank_id = $1",
+            "SYS_EXTRACT_UTC(updated_at) <= SYS_EXTRACT_UTC(CAST($2 AS TIMESTAMP WITH TIME ZONE))",
+        ]
+    else:
+        where = ["bank_id = $1", "updated_at <= $2"]
+    if since is not None:
+        since_bound = since if (not is_oracle or since.tzinfo is not None) else since.replace(tzinfo=timezone.utc)
+        params.append(since_bound)
+        idx = len(params)
+        if is_oracle:
+            where.append(f"SYS_EXTRACT_UTC(updated_at) > SYS_EXTRACT_UTC(CAST(${idx} AS TIMESTAMP WITH TIME ZONE))")
+        else:
+            where.append(f"updated_at > ${idx}")
+
+    built = build_tags_where_clause(tags, param_offset=len(params) + 1, match=tags_match)
+    if built.sql:
+        where.append(built.sql.removeprefix("AND "))
+        params.extend(built.params)
+
+    built = build_tag_groups_where_clause(tag_groups, param_offset=len(params) + 1)
+    if built.sql:
+        where.append(built.sql.removeprefix("AND "))
+        params.extend(built.params)
+    # Untagged, no tag_groups → no tag constraint, matching any memory in the bank.
+
+    if fact_types:
+        params.append(list(fact_types))
+        where.append(f"fact_type = ANY(${len(params)}::text[])")
+    return _ScopeWhere(sql=" AND ".join(where), params=params)
+
+
+async def latest_memory_write_at(
+    *,
+    conn,
+    fq_table: Callable[[str], str],
+    bank_id: str,
+) -> datetime | None:
+    """The newest ``updated_at`` across ``bank_id``'s memories, or None if it has none.
+
+    The bank-wide half of the staleness question, and the cheap one: ``MAX`` over
+    the leading column of ``idx_memory_units_bank_updated_at`` is a single backward
+    index probe, whatever the bank's size. A mental model that has read the
+    memories at or past this cannot be stale however its scope is drawn, which is
+    what lets the staleness surfaces skip the scoped scan entirely on a bank whose
+    writes have not moved since.
+    """
+    if getattr(conn, "backend_type", None) == "oracle":
+        # Selecting the row, rather than MAX(timestamp with time zone), lets Oracle
+        # walk its SYS_EXTRACT_UTC-based index and still return the original timestamp.
+        return await conn.fetchval(
+            f"SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ updated_at FROM {fq_table('memory_units')} m "
+            "WHERE bank_id = $1 ORDER BY SYS_EXTRACT_UTC(updated_at) DESC FETCH FIRST 1 ROW ONLY",
+            bank_id,
+        )
+    return await conn.fetchval(
+        f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE bank_id = $1",
+        bank_id,
+    )
+
+
+@dataclass(frozen=True)
+class _ScopeGroupKey:
+    """What makes two staleness scopes answerable by one query.
+
+    Scopes with the same tag clause *and* the same query shape share a prepared
+    plan, so they are asked together; anything else needs its own statement.
+    """
+
+    tag_clause: str
+    """The generated tag predicate, phrased over the joined scope's `s.tags`."""
+
+    indexable: bool
+    """Whether that predicate can be answered from the GIN index on ``tags`` alone."""
+
+
+@dataclass(frozen=True)
+class _ScopeFilterKey:
+    """What makes two scopes in one group the same filter, so one lookup answers both.
+
+    Sorted, because every tag mode and the fact-type filter are set semantics:
+    ``[a, b]`` and ``[b, a]`` select the same rows.
+    """
+
+    tags: tuple[str, ...]
+    fact_types: tuple[str, ...]
 
 
 async def any_memory_updated_since_batch(
@@ -538,23 +885,46 @@ async def any_memory_updated_since_batch(
 ) -> dict[str, bool]:
     """:func:`any_memory_updated_since` for many scopes, in one query per scope *shape*.
 
-    The knowledge tree and the mental-model list ask this for every model in the
+    The page tree and the mental-model list ask this for every model in the
     bank on a poll, and one round-trip each is what made the exact answer look
-    expensive — the scans themselves are microseconds once
-    ``idx_memory_units_bank_updated_at`` exists. Scopes are grouped by the tag
-    clause they generate (a bank's pages almost always share one), each group is
+    expensive. Scopes are grouped by the tag clause they generate and the query
+    shape it implies (a bank's pages almost always share both), each group is
     joined against its scope set as JSON, and every group is a single prepared
     plan however many pages it covers.
 
-    Two details in the SQL are load-bearing:
+    Which of the two shapes a group gets is :func:`any_memory_updated_since`'s
+    decision, made per group here — the aggregate over the tag index for scopes
+    whose clause that index can serve, the time-ordered ``LIMIT 1`` for the rest.
+    Read that docstring first; what follows is what the *batched* form adds.
 
-    * ``ORDER BY mu.updated_at DESC`` inside the LATERAL. It does not change the
-      answer — we only ask whether a row exists — but without it the planner
-      estimates the ``LIMIT 1`` will be satisfied early, picks a sequential scan,
-      and the whole point is lost (measured: 13 ms per scope instead of 0.03 ms).
-      The ORDER BY makes the ``(bank_id, updated_at DESC)`` index the obvious way
-      to run the join, which is also the cheapest.
-    * ``LEFT JOIN LATERAL`` rather than a correlated ``EXISTS``. A scalar subquery
+    Within a group, scopes with the same tags and fact types are asked once. They
+    differ only in their cutoff, so each distinct filter is asked for its newest
+    matching write, and every page compares its own cutoff against it in Python.
+    Asking per page instead re-read the same rows once per page: 53 pages on one
+    shared tag paid 53 scans of that tag (#6325).
+
+    Four details in the SQL are load-bearing:
+
+    * ``ORDER BY mu.updated_at DESC`` inside the ``LIMIT 1`` LATERAL. Without it
+      the planner estimates the ``LIMIT 1`` will be satisfied early, picks a
+      sequential scan, and the whole point is lost (measured: 13 ms per scope
+      instead of 0.03 ms). It also makes the row found the filter's newest write,
+      which is the answer. The walk starts from the *earliest* cutoff in the
+      filter: a later cutoff can only be crossed by a later write, so that row
+      answers every page. It is the cheapest form **when the scope has a match**
+      — and a walk to the end of the index when it does not. That is the cost the
+      other shape exists to avoid, and for the modes still on this one it is the
+      caller's bank-wide watermark check that keeps them off it.
+    * ``FILTER (WHERE mu.updated_at IS NOT NULL)`` on the aggregate shape's
+      ``max``. It never changes the answer (the column is NOT NULL), but a bare
+      ``max`` lets the planner rewrite it as a newest-first walk of
+      ``(bank_id, updated_at DESC)`` — fast for a hot tag, a walk of the whole bank
+      for a filter that matches nothing (measured: 0.5 ms to 15 ms on 100k rows).
+      The FILTER keeps it on the tag index, bounded by the scope.
+    * A NULL ``latest`` means "nothing written". ``max`` over no rows yields one
+      row holding NULL; a ``LIMIT 1`` LATERAL with no match yields NULL through the
+      ``LEFT JOIN``. Both read as "not stale".
+    * ``LEFT JOIN LATERAL`` rather than a correlated subquery. A scalar subquery
       over a function scan gets no useful row estimate and falls back to a
       sequential scan for the same reason.
 
@@ -564,9 +934,8 @@ async def any_memory_updated_since_batch(
 
     Postgres only. This module backs both SQL dialects, and Oracle reaches it
     through a regex rewriter that does not model ``jsonb_to_recordset`` or
-    ``LATERAL``, so an Oracle connection takes the same per-scope path. It is the
-    round-trips that are saved here, not the scans — the scans are cheap on both
-    dialects once the ``(bank_id, updated_at)`` index exists.
+    ``LATERAL``, so an Oracle connection takes the same per-scope path — which is
+    :func:`any_memory_updated_since`, and therefore picks up the same two shapes.
     """
     if not scopes:
         return {}
@@ -589,8 +958,9 @@ async def any_memory_updated_since_batch(
     table = fq_table("memory_units")
     results: dict[str, bool] = {}
 
-    # Group by the generated clause: same clause, same query text, one plan.
-    by_clause: dict[str, list[MemoryScopeWatermark]] = {}
+    # Group by the generated clause and the shape it implies: same key, same query
+    # text, one plan.
+    by_clause: dict[_ScopeGroupKey, list[MemoryScopeWatermark]] = {}
     for scope in scopes:
         if scope.tag_groups:
             results[scope.key] = await any_memory_updated_since(
@@ -608,46 +978,81 @@ async def any_memory_updated_since_batch(
         # in the group whatever its actual tags. The `mu.` alias is required, not
         # cosmetic: both sides of the join expose a `tags` column, and an unqualified
         # one would resolve by scoping rules rather than by intent.
-        tag_clause, _, _ = build_tags_where_clause(
-            scope.tags, table_alias="mu.", match=scope.tags_match, value_expr="s.tags"
-        )
-        by_clause.setdefault(tag_clause, []).append(scope)
+        built = build_tags_where_clause(scope.tags, table_alias="mu.", match=scope.tags_match, value_expr="s.tags")
+        # The shape is part of the group key, not just the clause: the two forms are
+        # different SQL, and a mode that can use the tag index must not be folded in
+        # with one that cannot.
+        indexable = tag_clause_is_index_only(scope.tags, scope.tags_match)
+        by_clause.setdefault(_ScopeGroupKey(built.sql, indexable), []).append(scope)
 
-    for tag_clause, group in by_clause.items():
+    for key, group in by_clause.items():
+        tag_clause = key.tag_clause
+        # Pages with the same filter share one answer to "when was the newest
+        # matching write?" — only their cutoffs differ. Ask it once per filter and
+        # compare each page's own cutoff against it, instead of re-scanning the
+        # same rows for every page (#6325).
+        by_filter: dict[_ScopeFilterKey, list[MemoryScopeWatermark]] = {}
+        for scope in group:
+            filter_key = _ScopeFilterKey(tuple(sorted(scope.tags or ())), tuple(sorted(scope.fact_types or ())))
+            by_filter.setdefault(filter_key, []).append(scope)
+        filters = list(by_filter.values())
         payload = [
             {
-                "scope_key": scope.key,
-                "since": _as_utc(scope.since).isoformat(),
-                "tags": list(scope.tags) if scope.tags else None,
+                "filter_id": i,
+                # The walk shape only needs rows past the earliest cutoff in the
+                # filter: a later cutoff can only be crossed by a later write.
+                "since": min(_as_utc(scope.since) for scope in scoped).isoformat(),
+                "tags": list(scoped[0].tags) if scoped[0].tags else None,
                 # Empty means "no fact-type filter", exactly as in the single-scope
                 # query; NULL is how the SQL below spells that.
-                "fact_types": list(scope.fact_types) if scope.fact_types else None,
+                "fact_types": list(scoped[0].fact_types) if scoped[0].fact_types else None,
             }
-            for scope in group
+            for i, scoped in enumerate(filters)
         ]
-        rows = await conn.fetch(
-            f"""
-            SELECT s.scope_key, (h.hit IS NOT NULL) AS stale
-            FROM jsonb_to_recordset($2::jsonb)
-                 -- `tags` must be varchar[], matching memory_units.tags: there is no
-                 -- `varchar[] @> text[]` operator, so a text[] column here fails to
-                 -- resolve the containment operators the tag clauses are built from.
-                 AS s(scope_key text, since timestamptz, tags varchar[], fact_types text[])
+        # `tags` must be varchar[], matching memory_units.tags: there is no
+        # `varchar[] @> text[]` operator, so a text[] column here fails to resolve
+        # the containment operators the tag clauses are built from.
+        scope_set = (
+            "FROM jsonb_to_recordset($2::jsonb)\n"
+            "     AS s(filter_id int, since timestamptz, tags varchar[], fact_types text[])"
+        )
+        fact_type_clause = "AND (s.fact_types IS NULL OR mu.fact_type = ANY(s.fact_types))"
+        if key.indexable:
+            # The tag predicate is the only index-eligible filter, deliberately: no
+            # time comparison in the WHERE, so the planner reaches the GIN index on
+            # `tags` and touches only the filter's own rows. MAX over an empty set
+            # is NULL, which reads as "nothing written".
+            sql = f"""
+            SELECT s.filter_id, h.latest
+            {scope_set}
             LEFT JOIN LATERAL (
-                SELECT 1 AS hit
+                SELECT max(mu.updated_at) FILTER (WHERE mu.updated_at IS NOT NULL) AS latest
+                FROM {table} mu
+                WHERE mu.bank_id = $1
+                  {tag_clause}
+                  {fact_type_clause}
+            ) h ON TRUE
+            """
+        else:
+            sql = f"""
+            SELECT s.filter_id, h.latest
+            {scope_set}
+            LEFT JOIN LATERAL (
+                SELECT mu.updated_at AS latest
                 FROM {table} mu
                 WHERE mu.bank_id = $1
                   AND mu.updated_at > s.since
                   {tag_clause}
-                  AND (s.fact_types IS NULL OR mu.fact_type = ANY(s.fact_types))
+                  {fact_type_clause}
                 ORDER BY mu.updated_at DESC
                 LIMIT 1
             ) h ON TRUE
-            """,
-            bank_id,
-            json.dumps(payload),
-        )
-        results.update({row["scope_key"]: row["stale"] for row in rows})
+            """
+        rows = await conn.fetch(sql, bank_id, json.dumps(payload))
+        for row in rows:
+            latest = row["latest"]
+            for scope in filters[row["filter_id"]]:
+                results[scope.key] = latest is not None and latest > _as_utc(scope.since)
 
     return results
 
@@ -699,6 +1104,7 @@ __all__ = [
     "count_memories",
     "find_unconsolidated",
     "get_memories",
+    "latest_memory_write_at",
     "list_tags",
     "live_memory_ids",
     "mark_consolidated",

@@ -122,78 +122,58 @@ def test_llm_provider_from_env_reads_ollama_num_ctx(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_native_ollama_omits_num_ctx_unless_configured(monkeypatch):
+async def test_native_ollama_omits_num_ctx_unless_configured():
     """Native Ollama calls should not override the model context window by default."""
     from pydantic import BaseModel
 
     from hindsight_api.engine.providers.openai_compatible_llm import OpenAICompatibleLLM
+    from tests.ollama_stub import chat_body, ollama_stub
 
     class Answer(BaseModel):
         ok: bool
 
-    class FakeResponse:
-        def raise_for_status(self):
-            return None
+    async with ollama_stub(chat_body('{"ok": true}')) as stub:
+        default_provider = OpenAICompatibleLLM(
+            provider="ollama",
+            api_key="",
+            base_url=stub.openai_base_url,
+            model="llama3.2",
+        )
+        await default_provider._call_ollama_native(
+            messages=[{"role": "user", "content": "ping"}],
+            response_format=Answer,
+            max_completion_tokens=None,
+            temperature=None,
+            max_retries=0,
+            initial_backoff=1,
+            max_backoff=1,
+            skip_validation=False,
+        )
 
-        def json(self):
-            return {"message": {"content": '{"ok": true}'}}
+        configured_provider = OpenAICompatibleLLM(
+            provider="ollama",
+            api_key="",
+            base_url=stub.openai_base_url,
+            model="llama3.2",
+            ollama_num_ctx=65536,
+        )
+        await configured_provider._call_ollama_native(
+            messages=[{"role": "user", "content": "ping"}],
+            response_format=Answer,
+            max_completion_tokens=None,
+            temperature=None,
+            max_retries=0,
+            initial_backoff=1,
+            max_backoff=1,
+            skip_validation=False,
+        )
+        await default_provider.cleanup()
+        await configured_provider.cleanup()
 
-    calls = []
-
-    class FakeAsyncClient:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-        async def post(self, url, json, headers):
-            calls.append({"url": url, "json": json, "headers": headers})
-            return FakeResponse()
-
-    monkeypatch.setattr("hindsight_api.engine.providers.openai_compatible_llm.httpx.AsyncClient", FakeAsyncClient)
-
-    default_provider = OpenAICompatibleLLM(
-        provider="ollama",
-        api_key="",
-        base_url="",
-        model="llama3.2",
-    )
-    await default_provider._call_ollama_native(
-        messages=[{"role": "user", "content": "ping"}],
-        response_format=Answer,
-        max_completion_tokens=None,
-        temperature=None,
-        max_retries=0,
-        initial_backoff=1,
-        max_backoff=1,
-        skip_validation=False,
-    )
-
-    configured_provider = OpenAICompatibleLLM(
-        provider="ollama",
-        api_key="",
-        base_url="",
-        model="llama3.2",
-        ollama_num_ctx=65536,
-    )
-    await configured_provider._call_ollama_native(
-        messages=[{"role": "user", "content": "ping"}],
-        response_format=Answer,
-        max_completion_tokens=None,
-        temperature=None,
-        max_retries=0,
-        initial_backoff=1,
-        max_backoff=1,
-        skip_validation=False,
-    )
-
-    assert "num_ctx" not in calls[0]["json"]["options"]
-    assert calls[0]["json"]["options"]["num_batch"] == 512
-    assert calls[1]["json"]["options"]["num_ctx"] == 65536
+    calls = stub.requests
+    assert "num_ctx" not in calls[0].json["options"]
+    assert calls[0].json["options"]["num_batch"] == 512
+    assert calls[1].json["options"]["num_ctx"] == 65536
 
 
 @pytest.mark.parametrize(
@@ -283,6 +263,33 @@ def test_parse_llm_json_preserves_raw_line_breaks_in_strings():
     assert parse_llm_json('{"a": "back\\\\slash and \\" quote"}') == {"a": 'back\\slash and " quote'}
 
 
+def test_parse_llm_json_stray_quote_keeps_later_objects():
+    """One unescaped quote in a value must not wreck the objects after it (#6729).
+
+    The quote used to throw off the newline-escaping pass, so the repair saw the
+    rest of the reply as one string and returned the first fact plus fragments.
+    """
+    from hindsight_api.engine.llm_wrapper import parse_llm_json
+
+    raw = (
+        "```json\n"
+        '{\n  "facts": [\n'
+        '    {\n      "what": "Tools disabled: `a` and `b".",\n      "fact_type": "world"\n    },\n'
+        '    {\n      "what": "User kept compaction off.",\n      "fact_type": "world"\n    }\n'
+        "  ]\n}\n```"
+    )
+    facts = parse_llm_json(raw)["facts"]
+    assert [type(f) for f in facts] == [dict, dict]
+    assert facts[1] == {"what": "User kept compaction off.", "fact_type": "world"}
+
+
+def test_parse_llm_json_repair_keeps_raw_line_breaks():
+    """A reply that needs repair still keeps the line breaks inside its strings."""
+    from hindsight_api.engine.llm_wrapper import parse_llm_json
+
+    assert parse_llm_json('{"a": "row 1\nrow 2",}') == {"a": "row 1\nrow 2"}
+
+
 @pytest.mark.parametrize("garbage", ["", "   ", "not json at all !!!", "```json\n```"])
 def test_parse_llm_json_unrecoverable_raises(garbage):
     """Repair that yields an empty result must not masquerade as success — the
@@ -346,3 +353,26 @@ def test_llm_provider_constructor_ignores_global_safety_settings(monkeypatch):
     assert provider.gemini_safety_settings is None  # not inherited from global config
 
     clear_config_cache()
+
+
+def test_reask_messages_appends_the_reply_as_text_and_the_correction():
+    """The re-ask keeps the request as a prefix and replays any reply shape as a string (#4965)."""
+    from pydantic import BaseModel
+
+    from hindsight_api.engine.llm_wrapper import reask_messages
+
+    class _Reply(BaseModel):
+        facts: list[str]
+
+    request = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    for reply, text in [
+        ({"a": "é"}, '{"a": "é"}'),
+        ([{"a": 1}, {"a": 2}], '[{"a": 1}, {"a": 2}]'),
+        (_Reply(facts=["x"]), '{"facts":["x"]}'),
+        ("raw text", "raw text"),
+        (None, ""),
+    ]:
+        out = reask_messages(request, reply, "fix it")
+        assert out[:2] == request
+        assert out[2:] == [{"role": "assistant", "content": text}, {"role": "user", "content": "fix it"}]
+    assert len(request) == 2  # the caller's list is not mutated

@@ -8,6 +8,7 @@ associations), edit, the guards, listing, and recall exclusion.
 
 import json
 import uuid
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -212,7 +213,7 @@ async def _consolidated_at(conn, mem_id: uuid.UUID):
 
 
 async def _ensure_bank(memory: MemoryEngine, bank_id: str, request_context: RequestContext) -> None:
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +345,93 @@ class TestInvalidate:
         await memory.delete_bank(bank_id, request_context=request_context)
 
 
+class TestBulkInvalidate:
+    pytestmark = pytest.mark.memory_backend_incompatible
+
+    @pytest.mark.asyncio
+    async def test_bulk_invalidate_statuses_archive_and_revert(
+        self, memory: MemoryEngine, request_context: RequestContext
+    ):
+        bank_id = f"test-curation-bulk-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(memory, bank_id, request_context)
+
+        pool = await memory._get_pool()
+        async with pool.acquire() as conn:
+            cause = await _insert_memory(conn, memory, bank_id, "The deploy pipeline was misconfigured.")
+            effect = await _insert_memory(conn, memory, bank_id, "The release shipped a broken build.")
+            survivor = await _insert_memory(conn, memory, bank_id, "The release was on a Friday.")
+            archived = await _insert_memory(conn, memory, bank_id, "An old fact.")
+            obs_id = await _insert_observation(conn, bank_id, "A Friday release broke.", [effect, survivor])
+            await _insert_causal_link(conn, bank_id, effect, cause)
+            await _insert_link(conn, bank_id, survivor, effect)
+        missing = uuid.uuid4()
+
+        consolidation = AsyncMock(return_value={"operation_id": str(uuid.uuid4())})
+        graph = AsyncMock()
+        with (
+            patch.object(memory, "submit_async_consolidation", new=consolidation),
+            patch.object(memory, "submit_async_graph_maintenance", new=graph),
+        ):
+            await memory.update_memory_unit(
+                bank_id, str(archived), state="invalidated", request_context=request_context
+            )
+            consolidation.reset_mock()
+            graph.reset_mock()
+
+            results = await memory.invalidate_memory_units(
+                bank_id,
+                [str(cause), str(effect), str(effect), str(archived), str(obs_id), str(missing)],
+                reason="cleanup",
+                request_context=request_context,
+            )
+
+            assert [(r.memory_id, r.status) for r in results] == [
+                (str(cause), "invalidated"),
+                (str(effect), "invalidated"),
+                (str(archived), "already_invalidated"),
+                (str(obs_id), "not_curatable"),
+                (str(missing), "not_found"),
+            ]
+            assert consolidation.await_count == 1, "one consolidation for the whole batch"
+            assert graph.await_count == 1, "one graph maintenance for the whole batch"
+
+            for mem_id in (cause, effect):
+                unit = await memory.get_memory_unit(bank_id, str(mem_id), request_context=request_context)
+                assert unit["state"] == "invalidated"
+                assert unit["invalidation_reason"] == "cleanup"
+            survivor_unit = await memory.get_memory_unit(bank_id, str(survivor), request_context=request_context)
+            assert survivor_unit["state"] == "valid"
+            # Direct SQL below reads what the engine API does not expose: the raw link rows, the
+            # archive row's causal snapshot, and the consolidation marker.
+            async with pool.acquire() as conn:
+                for mem_id in (cause, effect):
+                    assert await _link_count(conn, mem_id) == 0
+                    # An edge between two memories of the batch lands on both archive rows.
+                    assert [
+                        (d["from_unit_id"], d["to_unit_id"]) for d in await _archived_causal_links(conn, mem_id)
+                    ] == [(str(effect), str(cause))]
+                assert await _consolidated_at(conn, survivor) is None, "surviving source reset for re-consolidation"
+            assert str(obs_id) not in await _obs_ids(memory, bank_id, request_context), "derived observation removed"
+
+            # Reverts one at a time, as after a single invalidate; the causal edge comes back.
+            for mem_id in (cause, effect):
+                await memory.update_memory_unit(bank_id, str(mem_id), state="valid", request_context=request_context)
+        async with pool.acquire() as conn:
+            assert await _causal_links(conn, bank_id) == {(str(effect), str(cause), "caused_by")}
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    async def test_bulk_invalidate_rejects_bad_input(self, memory: MemoryEngine, request_context: RequestContext):
+        bank_id = f"test-curation-bulk-bad-{uuid.uuid4().hex[:8]}"
+        with pytest.raises(ValueError, match="not a valid UUID"):
+            await memory.invalidate_memory_units(bank_id, ["nope"], request_context=request_context)
+        with pytest.raises(ValueError, match="At most"):
+            await memory.invalidate_memory_units(
+                bank_id, [str(uuid.uuid4()) for _ in range(1001)], request_context=request_context
+            )
+
+
 # ---------------------------------------------------------------------------
 # Edit
 # ---------------------------------------------------------------------------
@@ -445,6 +533,122 @@ class TestEdit:
             assert row["context"] == "from a chat"
             assert row["occurred_start"].date().isoformat() == "2023-06-01"
             assert row["event_date"].date().isoformat() == "2023-06-01", "event_date tracks occurred_start"
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    async def test_clearing_occurred_start_clears_stale_event_date(
+        self, memory: MemoryEngine, request_context: RequestContext
+    ):
+        """Clearing occurred_start must not leave the legacy event_date on the old occurrence.
+
+        `event_date` drives temporal-link regeneration and the date the curation UI shows, so a
+        cleared occurrence that keeps its old event_date silently keeps both. Retain derives the
+        column as `occurred_start or mentioned_at` (memories/pg/writes.py), and an explicit clear
+        follows the same rule.
+        """
+        bank_id = f"test-curation-cleardate-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(memory, bank_id, request_context)
+
+        pool = await memory._get_pool()
+        async with pool.acquire() as conn:
+            m1 = await _insert_memory(conn, memory, bank_id, "The user visited Paris.")
+            m2 = await _insert_memory(conn, memory, bank_id, "The user visited Rome.")
+            # Seeded with raw SQL because no public API sets these columns independently:
+            # the pre-edit state under test is a memory as retain leaves it — an occurrence
+            # plus the mention that carried it, with the legacy event_date on the occurrence.
+            # m2 has no mention at all (what retain writes for timestamp 'unset').
+            await conn.execute(
+                "UPDATE memory_units SET occurred_start = $2, occurred_end = $3, "
+                "mentioned_at = $4, event_date = $2 WHERE id = $1",
+                m1,
+                datetime(2023, 6, 1, tzinfo=UTC),
+                datetime(2023, 6, 30, tzinfo=UTC),
+                datetime(2024, 1, 15, tzinfo=UTC),
+            )
+            await conn.execute(
+                "UPDATE memory_units SET occurred_start = $2, mentioned_at = NULL, event_date = $2 WHERE id = $1",
+                m2,
+                datetime(2023, 6, 1, tzinfo=UTC),
+            )
+
+        with (
+            patch.object(memory, "submit_async_consolidation", new=AsyncMock()),
+            patch.object(memory, "submit_async_graph_maintenance", new=AsyncMock()),
+        ):
+            result = await memory.update_memory_unit(
+                bank_id,
+                str(m1),
+                occurred_start="",
+                occurred_end="",
+                request_context=request_context,
+            )
+            cleared_no_mention = await memory.update_memory_unit(
+                bank_id, str(m2), occurred_start="", request_context=request_context
+            )
+            # A text-only edit must leave the legacy date alone: it is not an occurrence edit.
+            text_only = await memory.update_memory_unit(
+                bank_id, str(m2), text="The user visited Rome twice.", request_context=request_context
+            )
+
+        # `date` is the legacy event_date as the API exposes it.
+        assert result["occurred_start"] is None and result["occurred_end"] is None
+        assert result["date"] == result["mentioned_at"], (
+            "clearing the occurrence must fall back to mentioned_at, not keep the old occurrence"
+        )
+
+        assert cleared_no_mention["occurred_start"] is None
+        assert cleared_no_mention["date"] == "", "no mention to fall back to: the legacy date clears too"
+        assert text_only["date"] == "", "a text-only edit leaves the cleared legacy date alone"
+        assert text_only["text"] == "The user visited Rome twice."
+
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    @pytest.mark.asyncio
+    async def test_edit_mentioned_at(self, memory: MemoryEngine, request_context: RequestContext):
+        """mentioned_at is editable like the occurred dates, and the legacy event_date follows it
+        whenever it is the fallback (no occurrence) — retain's `occurred_start or mentioned_at`."""
+        bank_id = f"test-curation-mention-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(memory, bank_id, request_context)
+
+        pool = await memory._get_pool()
+        async with pool.acquire() as conn:
+            no_occ = await _insert_memory(conn, memory, bank_id, "The user likes tea.")
+            with_occ = await _insert_memory(conn, memory, bank_id, "The user visited Rome.")
+            # Raw SQL because no public API sets an occurrence and a mention independently;
+            # the state under test is a memory as retain leaves it, occurrence plus mention.
+            await conn.execute(
+                "UPDATE memory_units SET occurred_start = $2, mentioned_at = $3, event_date = $2 WHERE id = $1",
+                with_occ,
+                datetime(2023, 6, 1, tzinfo=UTC),
+                datetime(2024, 1, 15, tzinfo=UTC),
+            )
+
+        with (
+            patch.object(memory, "submit_async_consolidation", new=AsyncMock()),
+            patch.object(memory, "submit_async_graph_maintenance", new=AsyncMock()),
+        ):
+            moved = await memory.update_memory_unit(
+                bank_id, str(no_occ), mentioned_at="2022-03-04T10:00:00", request_context=request_context
+            )
+            kept_occ = await memory.update_memory_unit(
+                bank_id, str(with_occ), mentioned_at="2025-02-02", request_context=request_context
+            )
+            text_only = await memory.update_memory_unit(
+                bank_id, str(no_occ), text="The user loves tea.", request_context=request_context
+            )
+            cleared = await memory.update_memory_unit(
+                bank_id, str(no_occ), mentioned_at="", request_context=request_context
+            )
+
+        assert moved["mentioned_at"].startswith("2022-03-04T10:00:00")
+        assert moved["date"] == moved["mentioned_at"], "no occurrence: event_date follows the mention"
+        assert moved["edited_at"] is not None
+        assert kept_occ["mentioned_at"].startswith("2025-02-02")
+        assert kept_occ["date"].startswith("2023-06-01"), "an occurrence keeps the legacy date on itself"
+        assert text_only["mentioned_at"] == moved["mentioned_at"], "other edits leave the mention alone"
+        assert cleared["mentioned_at"] in (None, "")
+        assert cleared["date"] == "", "clearing the mention with no occurrence clears the legacy date"
 
         await memory.delete_bank(bank_id, request_context=request_context)
 

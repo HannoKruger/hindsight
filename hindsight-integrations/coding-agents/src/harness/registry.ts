@@ -40,6 +40,9 @@ const noRuntimeAdapter = (name: string, hint: string): HarnessAdapter => ({
 
 export const HARNESS_NAMES = [
   "opencode",
+  // opencode v2 (binary `opencode2`) — a ground-up rewrite of the plugin API, loaded from the
+  // package's root index.js (src/opencode2.ts). Like opencode it has NO hook binary.
+  "opencode2",
   // Kilo CLI is an opencode fork loaded as a persistent plugin (src/kilo.ts), so like opencode it
   // has NO hook binary — deliberately absent from HOOK_BINS below.
   "kilo",
@@ -48,35 +51,75 @@ export const HARNESS_NAMES = [
   // DeepSeek Harness loads dist/dsh.js as a native Cordis plugin (src/dsh.ts). Its Claude Code /
   // Codex hook bridges are optional packages, so there is no hook binary to install either.
   "dsh",
-  // Prime Agent loads dist/prime-agent.js as an extension (src/prime-agent.ts); no hook binary.
+  // pi loads dist/pi.js as an extension (src/pi.ts). Prime Agent 0.10 has neither extensions nor
+  // hooks: its runtime (src/prime-agent.ts) runs inside the MCP server. Neither has a hook binary.
+  "pi",
+  // oh-my-openagent 5.x (`omo`) runs on senpi, a pi fork: it loads dist/omo.js the same way (src/omo.ts).
+  "omo",
   "prime-agent",
+  // Amp runs dist/amp.js as a plugin (src/amp.ts) through a file the installer writes to
+  // ~/.config/amp/plugins/. No hooks system, so no hook binary.
+  "amp",
   "claude-code",
   "cursor-cli",
   "codex",
+  "dcode",
   "antigravity-cli",
   "devin-cli",
   "copilot-cli",
   "grok-build",
+  "qwen-code",
+  // Factory Droid is a per-prompt HOOK host: the installer wires ~/.factory/hooks.json and the
+  // stdio MCP registration in ~/.factory/mcp.json (see src/installer.ts).
+  "factory-droid",
+  // ZCode is a per-prompt HOOK host too, registered in its own CLI config
+  // (~/.zcode/cli/config.json) under `hooks.events` — never the user's real Claude Code settings.
+  "zcode",
+  // TraeCode is a per-prompt HOOK host registered in ~/.trae-cn/hooks.json (see src/installer.ts).
+  "traecode",
+  "kimi-code",
+  // WorkBuddy is a per-prompt HOOK host too: the installer wires ~/.workbuddy/settings.json and
+  // the stdio MCP registration in ~/.workbuddy/mcp.json (see src/installer.ts).
+  "workbuddy",
+  // CodeBuddy Code is the SAME @genie/agent-cli HOOK host, one product config apart (WorkBuddy only
+  // renames the home folder): the installer wires ~/.codebuddy/settings.json and the stdio MCP
+  // registration in CodeBuddy's priority-chained MCP file (see src/installer.ts). The CLI
+  // writes WorkBuddy's transcript format; the CodeBuddy IDE has a reader of its own.
+  "codebuddy",
 ];
 
 const HOOK_BINS: Record<string, string> = {
   "claude-code": "hindsight-claude-hook",
   "cursor-cli": "hindsight-cursor-hook",
   codex: "hindsight-codex-hook",
+  dcode: "hindsight-dcode-hook",
   "antigravity-cli": "hindsight-antigravity-hook",
   "devin-cli": "hindsight-devin-hook",
   "copilot-cli": "hindsight-copilot-hook",
   "grok-build": "hindsight-grok-hook",
+  "qwen-code": "hindsight-qwen-hook",
+  "factory-droid": "hindsight-droid-hook",
+  zcode: "hindsight-zcode-hook",
+  traecode: "hindsight-traecode-hook",
+  "kimi-code": "hindsight-kimi-hook",
+  workbuddy: "hindsight-workbuddy-hook",
+  codebuddy: "hindsight-codebuddy-hook",
   // more hook harnesses: add a HookSpec entry point (see src/cursor-hook.ts) + a registration here.
 };
 
-/** Where each persistent-plugin harness's runtime is actually built (see the branch below). */
-const PLUGIN_ENTRYPOINTS: Record<string, string> = {
+/** Where each persistent-plugin harness's runtime is actually built (see the branch below).
+ *  Exported so a test can assert, over the whole family, that each of those files reports the
+ *  harness mapped to it here — see registry.test.ts. */
+export const PLUGIN_ENTRYPOINTS: Record<string, string> = {
   opencode: "src/index.ts",
+  opencode2: "src/opencode2.ts",
   kilo: "src/kilo.ts",
   "cline-cli": "src/cline.ts",
+  pi: "src/pi.ts",
+  omo: "src/omo.ts",
   "prime-agent": "src/prime-agent.ts",
   dsh: "src/dsh.ts",
+  amp: "src/amp.ts",
 };
 
 export async function getHarness(name: string): Promise<HarnessAdapter> {

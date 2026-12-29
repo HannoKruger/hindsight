@@ -17,6 +17,13 @@ from hindsight_api import migrations
 @pytest.fixture
 def record_steps(monkeypatch):
     """Replace the real migration steps with recorders; return the call log."""
+    # These tests patch the per-schema steps and assert on the call sequence, so the
+    # work has to happen in this process; a subprocess would never see the patches.
+    # What is under test here is the fan-out logic, not the transport that carries it.
+    # Patched rather than set via HINDSIGHT_API_MIGRATION_ISOLATION: the flag is read
+    # through get_config(), whose result is cached in a module global, so setting the
+    # env var after any earlier get_config() call has no effect.
+    monkeypatch.setattr(migrations, "_should_isolate_migrations", lambda: False)
     calls: list[tuple[str, str]] = []
     lock = threading.Lock()
 
@@ -70,8 +77,42 @@ def test_skips_embedding_dim_when_none_and_extensions_when_disabled(record_steps
     assert record_steps == [("run_migrations", "a")]
 
 
+@pytest.mark.parametrize("store_owned_memories", [False, True])
+def test_store_owned_memories_reaches_every_reconcile_step(monkeypatch, store_owned_memories):
+    """A custom memories store must reach all three post-migration reconcile steps."""
+    monkeypatch.setattr(migrations, "_should_isolate_migrations", lambda: False)
+    monkeypatch.setattr(migrations, "run_migrations", lambda *a, **k: None)
+    seen: dict[str, bool] = {}
+
+    def make(step):
+        def _step(database_url, *args, store_owned_memories=False, **kwargs):
+            seen[step] = store_owned_memories
+
+        return _step
+
+    monkeypatch.setattr(migrations, "ensure_embedding_dimension", make("embedding_dimension"))
+    monkeypatch.setattr(migrations, "ensure_vector_extension", make("vector_extension"))
+    monkeypatch.setattr(migrations, "ensure_text_search_extension", make("text_search_extension"))
+
+    migrations.run_migrations_for_schemas(
+        "postgresql://x/db", ["a"], embedding_dimension=3072, store_owned_memories=store_owned_memories
+    )
+
+    assert seen == {
+        "embedding_dimension": store_owned_memories,
+        "vector_extension": store_owned_memories,
+        "text_search_extension": store_owned_memories,
+    }
+
+
 def test_parallel_fans_out_across_schemas(monkeypatch):
     """concurrency>1 runs distinct schemas at the same time (not serialized)."""
+    # Same reason as the record_steps fixture: this test patches the migration step
+    # and asserts on concurrency, so the fan-out has to happen in this process.
+    # Patched rather than set via HINDSIGHT_API_MIGRATION_ISOLATION: the flag is read
+    # through get_config(), whose result is cached in a module global, so setting the
+    # env var after any earlier get_config() call has no effect.
+    monkeypatch.setattr(migrations, "_should_isolate_migrations", lambda: False)
     max_active = 0
     active = 0
     lock = threading.Lock()
@@ -81,7 +122,12 @@ def test_parallel_fans_out_across_schemas(monkeypatch):
         with lock:
             active += 1
             max_active = max(max_active, active)
-        time.sleep(0.05)
+        # Hold the slot until three overlap, not for a fixed sleep: on a loaded
+        # runner a thread can start more than 50ms late. Serialized runs never
+        # reach three and fall through on the deadline, so the assert still bites.
+        deadline = time.monotonic() + 5
+        while max_active < 3 and time.monotonic() < deadline:
+            time.sleep(0.005)
         with lock:
             active -= 1
 
@@ -106,6 +152,12 @@ def test_parallel_fans_out_across_schemas(monkeypatch):
 
 def test_parallel_aggregates_per_schema_failures(monkeypatch):
     """One failing schema does not hide the others, and all are still attempted."""
+    # Same reason as the record_steps fixture: this test patches the migration step
+    # and asserts on concurrency, so the fan-out has to happen in this process.
+    # Patched rather than set via HINDSIGHT_API_MIGRATION_ISOLATION: the flag is read
+    # through get_config(), whose result is cached in a module global, so setting the
+    # env var after any earlier get_config() call has no effect.
+    monkeypatch.setattr(migrations, "_should_isolate_migrations", lambda: False)
     attempted: list[str] = []
     lock = threading.Lock()
 

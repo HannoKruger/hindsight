@@ -169,3 +169,34 @@ Get the name of the secret to use
 {{- printf "%s-secret" (include "hindsight.fullname" .) }}
 {{- end }}
 {{- end }}
+
+{{/*
+revisionHistoryLimit for a workload: the component value wins over the global
+one; both unset renders nothing, keeping the Kubernetes default (10). 0 is a
+valid value, so test for null rather than truthiness.
+Usage: include "hindsight.revisionHistoryLimit" (dict "local" .Values.api.revisionHistoryLimit "root" .)
+*/}}
+{{- define "hindsight.revisionHistoryLimit" -}}
+{{- $limit := .root.Values.revisionHistoryLimit -}}
+{{- if not (kindIs "invalid" .local) }}{{ $limit = .local }}{{ end -}}
+{{- if not (kindIs "invalid" $limit) }}revisionHistoryLimit: {{ $limit }}{{ end -}}
+{{- end }}
+
+{{/*
+topologySpreadConstraints list for a workload. A constraint without a
+labelSelector gets the component's selector labels, so one chart-wide value
+spreads each component's own pods (with no labelSelector Kubernetes counts no
+pods and the constraint does nothing).
+Usage: include "hindsight.topologySpreadConstraints" (dict "constraints" $list "selectorLabels" (include "hindsight.api.selectorLabels" $))
+*/}}
+{{- define "hindsight.topologySpreadConstraints" -}}
+{{- $out := list }}
+{{- range .constraints }}
+{{- $c := deepCopy . }}
+{{- if not (hasKey $c "labelSelector") }}
+{{- $_ := set $c "labelSelector" (dict "matchLabels" (fromYaml $.selectorLabels)) }}
+{{- end }}
+{{- $out = append $out $c }}
+{{- end }}
+{{- toYaml $out }}
+{{- end }}

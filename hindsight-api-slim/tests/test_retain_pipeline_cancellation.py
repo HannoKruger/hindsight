@@ -36,6 +36,14 @@ class _ExplodingPool:
         raise RuntimeError("deadlock detected")
 
 
+def _mock_config() -> MagicMock:
+    """A stand-in config that models the fields the streaming pipeline actually reads."""
+    config = MagicMock()
+    config.retain_memory_budget_mb = 128
+    config.retain_chunk_context_tokens = 0
+    return config
+
+
 @pytest.mark.asyncio
 # Injects the consumer failure through an exploding Postgres pool. The store-owned write path is
 # PG-free and never acquires from it, so the failure never fires, the deliberately-hanging
@@ -52,14 +60,14 @@ async def test_consumer_failure_cancels_in_flight_extractions(monkeypatch):
         nonlocal calls, cancelled
         calls += 1
         if calls == 1:
-            return [], [], [], TokenUsage()
+            return orchestrator._EmbeddedExtraction([], [], [], TokenUsage())
         hanging_started.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled += 1
             raise
-        return [], [], [], TokenUsage()
+        return orchestrator._EmbeddedExtraction([], [], [], TokenUsage())
 
     monkeypatch.setattr(orchestrator, "_extract_and_embed", fake_extract_and_embed)
 
@@ -76,12 +84,15 @@ async def test_consumer_failure_cancels_in_flight_extractions(monkeypatch):
             bank_id="bank-cancel",
             contents_dicts=[{"content": "\n".join(chunks)}],
             contents=[],
-            config=MagicMock(),
+            # A real number for the memory budget: `_streaming_retain_batch` builds a
+            # RetainMemoryBudget from it, and a bare MagicMock attribute makes every
+            # comparison inside it truthy — the producer then waits for room that is never
+            # reported, which is a hang rather than the cancellation this test is about.
+            config=_mock_config(),
             document_id="doc-cancel",
             is_first_batch=True,
             fact_type_override=None,
             document_tags=None,
-            agent_name="agent",
             log_buffer=[],
             start_time=0.0,
             all_pre_chunks=list(chunks),

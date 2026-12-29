@@ -3,6 +3,7 @@ import Link from '@theme-original/DocSidebarItem/Link';
 import type LinkType from '@theme/DocSidebarItem/Link';
 import type {WrapperProps} from '@docusaurus/types';
 import type {IconType} from 'react-icons';
+import {useBaseUrlUtils} from '@docusaurus/useBaseUrl';
 
 import {
   LuBrain, LuRefreshCw, LuSearch, LuMessageSquare, LuLanguages,
@@ -69,8 +70,43 @@ type Props = WrapperProps<typeof LinkType>;
 
 export default function LinkWrapper(props: Props): JSX.Element {
   const {item} = props;
+  const {withBaseUrl} = useBaseUrlUtils();
   const icon = item.customProps?.icon as string | undefined;
   const iconAfter = item.customProps?.iconAfter as string | undefined;
+  const cover = item.customProps?.cover as string | undefined;
+  const date = item.customProps?.date as string | undefined;
+
+  // Featured blog posts: a small cover thumbnail beside a two-line title, so a few fit stacked.
+  if (cover) {
+    const coverItem = {
+      ...item,
+      label: (
+        <span style={{display: 'flex', alignItems: 'center', gap: '10px'}}>
+          <img
+            src={withBaseUrl(cover)}
+            alt=""
+            style={{width: '64px', aspectRatio: '16 / 9', objectFit: 'cover', borderRadius: '4px', flexShrink: 0}}
+          />
+          <span style={{display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0}}>
+            <span
+              style={{
+                display: '-webkit-box',
+                WebkitLineClamp: 2,
+                WebkitBoxOrient: 'vertical',
+                overflow: 'hidden',
+                fontSize: '0.95em',
+                lineHeight: 1.3,
+              }}
+            >
+              {item.label}
+            </span>
+            {date && <span style={{fontSize: '0.75em', opacity: 0.55}}>{date}</span>}
+          </span>
+        </span>
+      ),
+    };
+    return <Link {...props} item={coverItem} />;
+  }
 
   if (!icon && !iconAfter) {
     return <Link {...props} />;
@@ -82,7 +118,7 @@ export default function LinkWrapper(props: Props): JSX.Element {
   const iconNode = icon
     ? IconComponent
       ? <IconComponent size={16} style={{flexShrink: 0, opacity: 0.65}} />
-      : <img src={icon} alt="" style={{width: '16px', height: '16px', flexShrink: 0, objectFit: 'contain'}} />
+      : <img src={withBaseUrl(icon)} alt="" style={{width: '16px', height: '16px', flexShrink: 0, objectFit: 'contain'}} />
     : null;
 
   const iconAfterNode = IconAfterComponent

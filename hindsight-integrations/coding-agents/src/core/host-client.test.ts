@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +44,76 @@ describe("resolveHostMemory", () => {
     expect(client.apiUrl).toBe("http://server");
     expect(client.apiToken).toBe("k");
     expect(client.maxParallelRetains).toBe(3);
+  });
+
+  // #7286: an SSO-only Cloudflare Access app hands out a token that expires mid-session; the
+  // configured command's output must reach every request the host sends.
+  it("sends the headers apiHeadersCommand prints", async () => {
+    writeConfig({
+      apiUrl: "http://server",
+      apiHeaders: { "x-static": "s" },
+      apiHeadersCommand: { "cf-access-token": "echo jwt-from-command" },
+    });
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      Response.json({})
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { resolveHostMemory } = await loadFactory();
+
+    await resolveHostMemory("dsh", root).client.req("GET", "http://server/thing");
+    const sent = new Headers(fetchMock.mock.calls[0][1]?.headers);
+    expect(sent.get("cf-access-token")).toBe("jwt-from-command");
+    expect(sent.get("x-static")).toBe("s");
+    vi.unstubAllGlobals();
+  });
+
+  // #4490: the host client named no project, so an initiative captured in a repo-owned bank was
+  // scoped to the bank id; a shared bank must still name none (it gets the shared-bank clause).
+  it("names the repo as the page subject only when the bank is that repo's", async () => {
+    const repo = join(root, "my-repo");
+    mkdirSync(repo);
+    execFileSync("git", ["init", "-q", repo]);
+    writeConfig({});
+    let { resolveHostMemory } = await loadFactory();
+    const own = resolveHostMemory("dsh", repo);
+    expect(own.client.project).toBe("my-repo");
+    expect(own.bankId).toContain("my-repo");
+
+    writeConfig({ bankId: "shared-memory" });
+    ({ resolveHostMemory } = await loadFactory());
+    expect(resolveHostMemory("dsh", repo).client.project).toBeUndefined();
+  });
+
+  // #4226: one bank for every repo, each memory tagged with its repo on the way in. Reads must be
+  // narrowed to the same tag, or every repo's answers draw on every other repo's memories.
+  it("narrows reads on a shared bank to the repo's own tag", async () => {
+    const repo = join(root, "my-repo");
+    mkdirSync(repo);
+    execFileSync("git", ["init", "-q", repo]);
+    writeConfig({
+      bankId: "shared-memory",
+      retainTags: ["project:{gitProject}"],
+      recallTags: ["project:{gitProject}"],
+    });
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      Response.json({ text: "answer", results: [] })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { resolveHostMemory } = await loadFactory();
+      const { client } = resolveHostMemory("dsh", repo);
+      await client.reflect("why?", { timeoutMs: 5_000 });
+      await client.recallObservations("why?", { timeoutMs: 5_000 });
+      for (const [, init] of fetchMock.mock.calls) {
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          tags: ["project:my-repo"],
+          tags_match: "any",
+        });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("enforces optInOnly for every host, not just the ones that remembered to pass a directory", async () => {
@@ -106,6 +177,27 @@ describe("resolveHostMemory", () => {
     const { resolveHostMemory } = await loadFactory();
     expect(resolveHostMemory("dsh", root).client.apiToken).toBe("per-bank");
   });
+
+  it("keeps a token re-read from reaching the old server after the config moved the directory", async () => {
+    writeConfig({ apiUrl: "http://server-a", apiToken: "key-a" });
+    const { resolveHostMemory } = await loadFactory();
+    const { client } = resolveHostMemory("dsh", root);
+
+    // The directory now points at another server: its key belongs there, not on server-a.
+    writeConfig({ apiUrl: "http://server-b", apiToken: "key-b" });
+    const calls: (string | null)[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        calls.push(new Headers(init.headers).get("Authorization"));
+        return new Response("{}", { status: 401, headers: { "Content-Type": "application/json" } });
+      })
+    );
+
+    await client.req("GET", "http://server-a/thing").catch(() => {});
+    expect(calls).toEqual(["Bearer key-a"]);
+    vi.unstubAllGlobals();
+  });
 });
 
 /**
@@ -123,6 +215,7 @@ describe("long-lived hosts build their client through the shared factory", () =>
     "core/hook.ts": "one-shot hook process — re-reads config on every invocation",
     "core/retain-hook.ts": "one-shot hook process, same",
     "core/session-start.ts": "one-shot hook process, same",
+    "core/live-entry.ts": "one-shot hook process, same",
     "status.ts": "one-shot CLI resolving config from --config/--harness, not from a workspace",
     "deepen.ts": "one-shot CLI, same",
   };

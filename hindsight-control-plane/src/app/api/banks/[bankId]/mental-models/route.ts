@@ -11,6 +11,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ bank
     const detail = searchParams.get("detail");
     const limit = searchParams.get("limit");
     const offset = searchParams.get("offset");
+    const excludePages = searchParams.get("exclude_pages");
 
     if (!bankId) {
       return NextResponse.json(
@@ -37,6 +38,9 @@ export async function GET(request: Request, { params }: { params: Promise<{ bank
     }
     if (offset) {
       queryParams.append("offset", offset);
+    }
+    if (excludePages) {
+      queryParams.append("exclude_pages", excludePages);
     }
 
     const url = dataplaneBankUrl(

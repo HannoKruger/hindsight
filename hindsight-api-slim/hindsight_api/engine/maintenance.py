@@ -17,7 +17,14 @@ from one place, so we don't spawn a separate ``asyncio`` task per concern:
   when the model is stale (new memories in its scope since its last refresh), so
   a scheduled tick never burns an LLM call to regenerate identical content. The
   per-model schedule lives in the cron expression; this loop only decides when to
-  *check*.
+  *check*. The same scan runs ``trigger.full_refresh_cron``, the independent
+  schedule on which a (typically delta) model gets a full-mode refresh (#4340).
+- **Attachment sweep** (configurable, default daily): delete the images and files
+  of retains that failed after the API stored them — attachments their document
+  still does not reference a day later (never created, or its update failed).
+  Discovery is one call to ``banks_with_attachments_in_window``.
+  Documents are read from the memories store, so this covers banks whose
+  documents live outside SQL too.
 
 The loop wakes on a short fixed tick and runs each job when its own
 ``last_run + interval`` is due (run-at-start, then on interval), so adding jobs
@@ -63,27 +70,27 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
-from ..config import HindsightConfig, get_config
+from ..config import ConfigLike, _get_raw_config, get_config, normalize_config_dict
 from ..models import RequestContext
+from ..schema_context import _current_schema
 from .db_utils import acquire_with_retry
+from .retain.attachment_store import ATTACHMENT_SWEEP_GRACE
 from .schema import _is_oracle, fq_routine, fq_table, fq_table_explicit
 
 if TYPE_CHECKING:
+    from .memories.base import MemoriesExtension
     from .memory_engine import MemoryEngine
 
 logger = logging.getLogger(__name__)
 
 # Short tick so jobs with different cadences share one loop without per-job tasks.
 _TICK_SECONDS = 60
-# Cross-store txn recovery (only when the memories store keeps its rows outside SQL): a backstop
-# for a writer that crashed between its external writes and the decide. The happy path decides
-# inline after commit, so this rarely finds work; five minutes bounds how long a crashed txn stalls
-# its namespace's fold.
-_TXN_RECOVERY_INTERVAL_SECONDS = 300
-# A pending txn is left alone for this long from first sighting before the sweep aborts an
-# unwitnessed one — the writer may still be mid-flight (PendingTxn carries no timestamp).
-_TXN_RECOVERY_GRACE_SECONDS = 300
-
+# How long stop() lets the job in progress reach a stopping point before cancelling it.
+_STOP_GRACE_SECONDS = 5.0
+# How long stop() then waits for the cancel to land. A job that suppresses or delays
+# cancellation (a call that does not yield, a cleanup that catches CancelledError) is
+# left behind after this rather than waited on.
+_STOP_CANCEL_GRACE_SECONDS = 5.0
 # ── retention sweep pacing ────────────────────────────────────────────────────
 # Retention used to issue one unbounded `DELETE FROM <table> WHERE started_at <
 # cutoff` per schema. On a table with a real backlog that is a single statement
@@ -100,6 +107,25 @@ _TXN_RECOVERY_GRACE_SECONDS = 300
 # transactions with a pause between them, so no statement holds locks for long and
 # the deletes never monopolise disk I/O.
 _RETENTION_BATCH_SIZE = 2000
+# Retention tables keyed by (bank_id, session_id, seq) instead of an id.
+_SESSION_TABLES = ("session_moments", "session_turns")
+# Session retention is per bank (``session_retention_days`` in a bank's config), so discovery cannot
+# use one server window: it asks for session rows at least this old, and each schema found is then
+# purged by its banks' own windows. A day, so a bank set to 1 is still found.
+_SESSION_MIN_DISCOVERY_DAYS = 1
+
+
+@dataclass(frozen=True)
+class _BankFilter:
+    """Which banks' rows one session purge pass may delete: ``only`` these, or all but ``exclude``."""
+
+    only: list[str] | None = None
+    exclude: list[str] | None = None
+
+
+# The seq bound that reaches every turn of a session (a store's seq is a uint64).
+_EVERY_TURN = 2**63 - 1
+
 # Ceiling on chunks per table per schema per run: a backstop against looping
 # forever on a table that is filling faster than it drains. A full run therefore
 # removes at most 2M rows per schema, and the next sweep (whose cadence is
@@ -109,14 +135,33 @@ _RETENTION_MAX_BATCHES = 1000
 # pods sweeping at once multiply that, which is still orders of magnitude gentler
 # than the unbounded delete this replaces.
 _RETENTION_BATCH_PAUSE_SECONDS = 0.25
+# ── attachment sweep ──────────────────────────────────────────────────────────
+# A retain's attachments are stored before the retain runs; one its document
+# still does not reference a day later — the document was never created, or an
+# update to it failed — belongs to a retain that failed. Only the past
+# week is checked, so a daily run asks about each attachment about seven times rather
+# than about every attachment the bank ever held.
+# An attachment orphaned before the job existed, or while every process was down
+# (or its retain queued) for over a week, falls out of the window: that is what
+# `hindsight-admin repair-bank --attachments` is for, the same rule with no
+# lower bound.
+_ATTACHMENT_SWEEP_LOOKBACK = timedelta(days=7)
 
 
-@dataclass
-class _DueRefresh:
-    """A cron-scheduled mental model whose schedule has fired since its last refresh."""
+@dataclass(frozen=True)
+class _DueScheduledRefresh:
+    """A discovery row whose schedule has fired; ``full`` when it is the full refresh's."""
 
     row: Any
-    cron_fired_at: datetime
+    full: bool
+
+
+@dataclass(frozen=True)
+class _ReconcileTarget:
+    """A bank the consolidation reconcile should reschedule, and the schema it lives in."""
+
+    schema_name: str
+    bank_id: str
 
 
 class MaintenanceLoop:
@@ -130,9 +175,6 @@ class MaintenanceLoop:
         self._stop = asyncio.Event()
         # Monotonic timestamps of the last run per job, keyed by job name.
         self._last_run: dict[str, float] = {}
-        # Cross-store txn recovery: first-sighting time per pending txn_id, so an unwitnessed
-        # txn gets a grace period before the sweep aborts it. Persists across ticks.
-        self._txn_first_seen: dict[str, float] = {}
 
     # ── lifecycle ──────────────────────────────────────────────────────────
 
@@ -157,14 +199,35 @@ class MaintenanceLoop:
             logger.debug("Cannot start maintenance loop: no running event loop")
 
     async def stop(self) -> None:
-        """Stop the loop and wait for the current tick to finish."""
+        """Stop the loop: let the current job reach its next stopping point, then cancel it.
+
+        A job can run for a long time (a scheduled-refresh pass over many models, a
+        reconcile over many banks), and shutdown waits on this. Every job is safe to
+        cut short: each unit of work is its own transaction, and whatever was not
+        reached is still due on the next tick of the next process.
+        """
         self._stop.set()
-        if self._task and not self._task.done():
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        task = self._task
         self._task = None
+        if task is None or task.done():
+            return
+        _, pending = await asyncio.wait({task}, timeout=_STOP_GRACE_SECONDS)
+        if pending:
+            logger.info(f"Maintenance: cancelling the job in progress after {_STOP_GRACE_SECONDS:.0f}s to stop")
+            task.cancel()
+            _, pending = await asyncio.wait({task}, timeout=_STOP_CANCEL_GRACE_SECONDS)
+            if pending:
+                logger.warning(
+                    f"Maintenance: the job in progress did not stop within {_STOP_CANCEL_GRACE_SECONDS:.0f}s "
+                    "of being cancelled; leaving it behind"
+                )
+                return
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Maintenance tick failed while stopping")
 
     @staticmethod
     def _any_job_enabled() -> bool:
@@ -176,32 +239,15 @@ class MaintenanceLoop:
         sweep_on = cfg.retention_sweep_interval_seconds > 0
         audit_on = sweep_on and cfg.audit_log_retention_days > 0
         llm_on = sweep_on and cfg.llm_trace_enabled and cfg.llm_trace_retention_days > 0
+        # Not gated on the server's session_retention_days: a bank can set its own (per-bank config),
+        # so a bank may keep its sessions for a while on a server that keeps them forever.
+        sessions_on = sweep_on and cfg.enable_sessions
         mm_refresh_on = cfg.mental_model_refresh_tick_seconds > 0
         op_cleanup_on = cfg.operation_cleanup_interval_seconds > 0 and cfg.operation_retention_days > 0
+        attachment_sweep_on = cfg.attachment_sweep_interval_seconds > 0
         return (
-            reconcile_on
-            or audit_on
-            or llm_on
-            or mm_refresh_on
-            or op_cleanup_on
-            or MaintenanceLoop._cross_store_recovery_enabled()
+            reconcile_on or audit_on or llm_on or sessions_on or mm_refresh_on or op_cleanup_on or attachment_sweep_on
         )
-
-    @staticmethod
-    def _cross_store_recovery_enabled() -> bool:
-        """True when the memories store keeps memories outside SQL and therefore has
-        cross-store write-group txns a crashed writer could leave undecided.
-
-        Deliberately reads the PROCESS-LEVEL class attribute, not the per-bank
-        ``writes_memory_rows_in_sql_for(bank_id)`` — this only decides whether the recovery LOOP
-        needs to run at all. A store that routes some banks outside SQL keeps the class attribute
-        False so the loop runs, then ``recover_pending_txns`` is bank-scoped inside it."""
-        try:
-            from .memories import get_memories
-
-            return not get_memories().writes_memory_rows_in_sql
-        except Exception:
-            return False
 
     # ── loop ───────────────────────────────────────────────────────────────
 
@@ -265,8 +311,9 @@ class MaintenanceLoop:
             and self._is_due("operation_cleanup", cleanup_interval)
         ):
             await self._run_timed("operation cleanup", self._run_operation_cleanup(cfg))
-        if self._cross_store_recovery_enabled() and self._is_due("txn_recovery", _TXN_RECOVERY_INTERVAL_SECONDS):
-            await self._run_timed("cross-store txn recovery", self._run_txn_recovery())
+        attachment_interval = cfg.attachment_sweep_interval_seconds
+        if attachment_interval > 0 and self._is_due("attachment_sweep", attachment_interval):
+            await self._run_timed("attachment sweep", self._run_attachment_sweep())
 
     async def _run_timed(self, name: str, coro: Coroutine[Any, Any, None]) -> None:
         """Run a maintenance job and emit one timing line for it.
@@ -282,7 +329,7 @@ class MaintenanceLoop:
 
     # ── retention ──────────────────────────────────────────────────────────
 
-    async def _run_retention(self, cfg: HindsightConfig) -> None:
+    async def _run_retention(self, cfg: ConfigLike) -> None:
         # Retention days are static server-level config, so one global cutoff
         # applies to every tenant schema (the routine sweeps them all).
         # Not gated on audit_log_enabled: it is per-bank overridable, so a bank
@@ -292,12 +339,21 @@ class MaintenanceLoop:
             await self._purge_expired("audit_log", "started_at", cfg.audit_log_retention_days)
         if cfg.llm_trace_enabled and cfg.llm_trace_retention_days > 0:
             await self._purge_expired("llm_requests", "started_at", cfg.llm_trace_retention_days)
+        # Only while sessions are on: with them off the tables are empty, and the sweep stays as it was.
+        if cfg.enable_sessions:
+            # session_retention_days is per bank, so the guarded config refuses it (#7781). The
+            # server's own value is only the default here; each bank's override is read per schema.
+            days = _get_raw_config().session_retention_days
+            await self._purge_expired_sessions("session_moments", "at", days)
+            await self._purge_expired_sessions("session_turns", "created_at", days)
+            await self._expire_store_turns(days)
 
     async def _purge_expired(self, table: str, ts_col: str, days: int) -> int:
         """Delete rows older than ``days`` from ``table`` across every tenant schema.
 
-        Only for the retention tables (``audit_log``, ``llm_requests``): chunking
-        deletes by primary key assumes the ``id`` column both of them carry.
+        For the retention tables: ``audit_log`` and ``llm_requests`` (chunked by
+        their ``id``), and the sessions' ``session_moments`` and ``session_turns``
+        (keyed by session and ``seq``; see ``_SESSION_TABLES``).
         Returns the number of rows deleted by *this* process.
         """
         backend = self._engine._backend
@@ -328,7 +384,149 @@ class MaintenanceLoop:
                 logger.info(f"Retention sweep {schema}.{table}: DELETE {deleted}")
         return total
 
-    async def _purge_table_in_batches(self, table: str, ts_col: str, cutoff: datetime) -> int:
+    async def _purge_expired_sessions(self, table: str, ts_col: str, default_days: int) -> int:
+        """``_purge_expired`` for a session table, by each bank's ``session_retention_days``.
+
+        A bank's own value (per-bank config) wins over the server's ``default_days``; 0 keeps forever.
+        Discovery asks for rows older than ``_SESSION_MIN_DISCOVERY_DAYS`` rather than the server's
+        window, so a schema whose banks keep sessions shorter than the server is still found. Per
+        schema found: one read of the banks that set a value, then one bounded purge per distinct
+        window (the banks on the server's value, then each group of banks sharing a value of their own).
+        Returns the number of rows deleted by *this* process.
+        """
+        backend = self._engine._backend
+        try:
+            async with acquire_with_retry(backend, max_retries=1) as conn:
+                rows = await conn.fetch(
+                    f"SELECT * FROM {fq_routine('schemas_with_expired_rows')}($1, $2, $3)",
+                    table,
+                    ts_col,
+                    _SESSION_MIN_DISCOVERY_DAYS,
+                )
+        except Exception as e:
+            logger.warning(f"Retention sweep discovery failed for {table}: {e}")
+            return 0
+
+        now = datetime.now(timezone.utc)
+        total = 0
+        for row in rows:
+            schema = row[0]
+            qschema = '"' + schema.replace('"', '""') + '"'
+            try:
+                own = await self._bank_session_retention(schema)
+                windows: list[tuple[int, _BankFilter]] = []
+                if default_days > 0:
+                    windows.append((default_days, _BankFilter(exclude=sorted(own))))
+                by_days: dict[int, list[str]] = {}
+                for bank_id, days in own.items():
+                    if days > 0:
+                        by_days.setdefault(days, []).append(bank_id)
+                windows += [(days, _BankFilter(only=sorted(banks))) for days, banks in sorted(by_days.items())]
+                deleted = 0
+                for days, banks in windows:
+                    deleted += await self._purge_table_in_batches(
+                        f"{qschema}.{table}", ts_col, now - timedelta(days=days), banks=banks
+                    )
+            except Exception as e:
+                logger.warning(f"Retention sweep failed for {schema}.{table}: {e}")
+                continue
+            if deleted:
+                total += deleted
+                logger.info(f"Retention sweep {schema}.{table}: DELETE {deleted}")
+        return total
+
+    async def _bank_session_retention(self, schema: str) -> dict[str, int]:
+        """The banks of ``schema`` that set ``session_retention_days`` in their config, with the value.
+
+        Read straight off ``banks.config`` (either key form: the field name or its env var name), so
+        the sweep needs no request context per bank. The text match only narrows the rows read; the
+        value comes from the parsed config, and one that is not a non-negative integer is ignored
+        (the bank falls back to the server's value, as config resolution does).
+        """
+        out: dict[str, int] = {}
+        async with acquire_with_retry(self._engine._backend, max_retries=1) as conn:
+            rows = await conn.fetch(
+                f"SELECT bank_id, config FROM {fq_table_explicit('banks', schema)} "
+                "WHERE config IS NOT NULL AND config::text ILIKE '%session_retention_days%'"
+            )
+            for r in rows:
+                raw = conn.parse_json(r["config"]) if isinstance(r["config"], str) else r["config"]
+                value = normalize_config_dict(raw or {}).get("session_retention_days")
+                if isinstance(value, bool) or value is None:
+                    continue
+                try:
+                    days = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if days >= 0:
+                    out[r["bank_id"]] = days
+        return out
+
+    async def _expire_store_turns(self, days: int) -> None:
+        """The same retention for the turns a bank's memories store keeps (``store_turn_store``),
+        which the SQL above never sees: per bank, one ``TurnStore.expire`` naming each session and
+        the seq its turns may expire up to — ``saved_seq``, or every turn when the session keeps no
+        document — the bound the SQL reads off ``sessions``. The store expires only turns stored
+        before the call, as the SQL deletes only rows there when it runs.
+
+        ponytail: every session of every store-kept bank on each run, as the store has no index by
+        ``at`` to ask; a session idle past the cutoff could be skipped once one sweep has covered it.
+        """
+        from .memories import get_memories
+        from .memories.base import MemoriesExtension
+        from .sessions.turns import store_turn_store
+
+        # A store that keeps no turns leaves them all to the SQL above: skip reading every session.
+        keeps = getattr(type(get_memories()), "session_turn_store", MemoriesExtension.session_turn_store)
+        if keeps is MemoriesExtension.session_turn_store:
+            return
+        engine = self._engine
+        try:
+            tenants = await engine._tenant_extension.list_tenants()
+        except Exception as e:
+            logger.warning(f"Store turn retention tenant discovery failed: {e}")
+            return
+        now = datetime.now(timezone.utc)
+        for schema in sorted({t.schema for t in tenants} | {get_config().database_schema}):
+            # The store derives where a bank's turns live from the schema, as a request sets it.
+            token = _current_schema.set(schema)
+            try:
+                by_bank: dict[str, dict[str, int]] = {}
+                async with acquire_with_retry(engine._backend, max_retries=1) as conn:
+                    rows = await conn.fetch(
+                        "SELECT bank_id, session_id, saved_seq, last_seq, settings "
+                        f"FROM {fq_table_explicit('sessions', schema)} WHERE last_seq > 0"
+                    )
+                    for r in rows:
+                        settings = conn.parse_json(r["settings"]) or {}
+                        # As the SQL reads it: `settings->>'document' = 'false'`.
+                        bound = _EVERY_TURN if settings.get("document") in (False, "false") else r["saved_seq"]
+                        if bound > 0:
+                            by_bank.setdefault(r["bank_id"], {})[r["session_id"]] = int(bound)
+                own = await self._bank_session_retention(schema) if by_bank else {}
+                expired = 0
+                for bank_id, sessions in by_bank.items():
+                    store = store_turn_store(bank_id)
+                    if store is None:
+                        continue
+                    bank_days = own.get(bank_id, days)
+                    if bank_days <= 0:  # this bank (or the server, for a bank on its value) keeps forever
+                        continue
+                    try:
+                        await store.expire(bank_id, now - timedelta(days=bank_days), sessions)
+                        expired += 1
+                    except Exception as e:
+                        logger.warning(f"Store turn retention failed for bank {bank_id} in {schema}: {e}")
+                if expired:
+                    logger.info(f"Store turn retention {schema}: {expired} bank(s)")
+            except Exception as e:
+                logger.warning(f"Store turn retention failed for schema {schema}: {e}")
+            finally:
+                _current_schema.reset(token)
+
+    async def _purge_table_in_batches(
+        self, table: str, ts_col: str, cutoff: datetime, banks: _BankFilter | None = None
+    ) -> int:
         """Delete expired rows from one qualified table in bounded chunks.
 
         Rows are claimed oldest-first off the ``(started_at)`` index with FOR UPDATE
@@ -340,6 +538,44 @@ class MaintenanceLoop:
         """
         backend = self._engine._backend
         deleted = 0
+        name = table.rsplit(".", 1)[-1]
+        if name in _SESSION_TABLES:
+            schema = table.rsplit(".", 1)[0] + "." if "." in table else ""
+            # Keyed by (bank_id, session_id, seq), not an id. A turn not saved into the session's
+            # document yet is never removed, however old: it would be lost from memory. A session
+            # with `document` off never saves, so its turns expire like any other row (they were
+            # kept forever before: saved_seq never moves there).
+            unsaved = (
+                f" AND EXISTS (SELECT 1 FROM {schema}sessions s"
+                " WHERE s.bank_id = x.bank_id AND s.session_id = x.session_id"
+                " AND (x.seq <= s.saved_seq OR s.settings->>'document' = 'false'))"
+                if name == "session_turns"
+                else ""
+            )
+            # One bank window at a time (see _purge_expired_sessions): its banks, or all but the
+            # banks with a window of their own.
+            if banks is not None and banks.only is not None:
+                unsaved += " AND x.bank_id = ANY($3::text[])"
+            elif banks is not None and banks.exclude:
+                unsaved += " AND NOT (x.bank_id = ANY($3::text[]))"
+            expired_sql = (
+                f"SELECT x.bank_id, x.session_id, x.seq FROM {table} x WHERE x.{ts_col} < $1{unsaved} "
+                f"ORDER BY x.{ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
+            )
+            delete_sql = (
+                f"DELETE FROM {table} t USING expired e "
+                "WHERE t.bank_id = e.bank_id AND t.session_id = e.session_id AND t.seq = e.seq RETURNING 1"
+            )
+        else:
+            expired_sql = (
+                f"SELECT id FROM {table} WHERE {ts_col} < $1 ORDER BY {ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
+            )
+            delete_sql = f"DELETE FROM {table} t USING expired e WHERE t.id = e.id RETURNING 1"
+        bank_args: list[Any] = [cutoff, _RETENTION_BATCH_SIZE]
+        if banks is not None and banks.only is not None:
+            bank_args.append(banks.only)
+        elif banks is not None and banks.exclude:
+            bank_args.append(banks.exclude)
         for batch in range(_RETENTION_MAX_BATCHES):
             if self._stop.is_set():
                 break
@@ -348,19 +584,10 @@ class MaintenanceLoop:
             async with acquire_with_retry(backend, max_retries=1) as conn, conn.transaction():
                 removed = await conn.fetchval(
                     f"""
-                    WITH expired AS (
-                        SELECT id FROM {table}
-                        WHERE {ts_col} < $1
-                        ORDER BY {ts_col}
-                        LIMIT $2
-                        FOR UPDATE SKIP LOCKED
-                    ), removed AS (
-                        DELETE FROM {table} t USING expired e WHERE t.id = e.id RETURNING 1
-                    )
+                    WITH expired AS ({expired_sql}), removed AS ({delete_sql})
                     SELECT count(*) FROM removed
                     """,
-                    cutoff,
-                    _RETENTION_BATCH_SIZE,
+                    *bank_args,
                 )
             deleted += removed
             # A short chunk means the expired range is drained — or that another
@@ -376,7 +603,7 @@ class MaintenanceLoop:
 
     # ── terminal operation cleanup ─────────────────────────────────────────
 
-    async def _run_operation_cleanup(self, cfg: HindsightConfig) -> None:
+    async def _run_operation_cleanup(self, cfg: ConfigLike) -> None:
         """Prune one bounded batch of expired terminal operations per tenant schema.
 
         Previously this rode the worker's task-claiming loop, so it only fired
@@ -413,8 +640,6 @@ class MaintenanceLoop:
             return
         known = {t.schema for t in tenants} | {get_config().database_schema}
 
-        from .memory_engine import _current_schema
-
         cutoff = datetime.now(timezone.utc) - timedelta(days=cfg.operation_retention_days)
         pruned = 0
         for row in rows:
@@ -449,50 +674,64 @@ class MaintenanceLoop:
         if pruned:
             logger.info(f"Operation cleanup: pruned {pruned} operation(s) total")
 
-    # ── cross-store txn recovery ─────────────────────────────────────────────
+    # ── attachment sweep ─────────────────────────────────────────────────────
 
-    async def _run_txn_recovery(self) -> None:
-        """Resolve write-group txns a crashed writer left undecided, for a store that keeps its
-        rows outside SQL.
+    async def _run_attachment_sweep(self) -> None:
+        """Delete the attachments of retains that failed before writing their document.
 
-        For each bank, the store lists its namespace's pending txns and decides each against the
-        Postgres witness table (present ⇒ commit, absent past the grace ⇒ abort — never on
-        assumption), then reaps expired witness rows. A no-op for the SQL stores. Best-effort: a
-        failure here only delays a stalled fold until the next tick.
+        Discovery is one cross-tenant round trip (``banks_with_attachments_in_window``)
+        returning the banks that stored an attachment in the window — a handful on a
+        large install — and the engine reads each of those banks' documents from its
+        memories store and drops the attachments the text does not show. Safe in
+        every process at once: the delete is idempotent, and a second sweeper finds
+        nothing left.
         """
-        from .memories import get_memories
-
-        store = get_memories()
-        if store.writes_memory_rows_in_sql:
-            return
-        # Best-effort includes not having an engine to ask: the loop can be constructed without one
-        # (see `__init__`), and this reap is explicitly allowed to be skipped. Only a store-owned
-        # deployment reaches this line — the SQL stores return above — where it would otherwise
-        # raise AttributeError. `_run` catches per tick and this reap is the tick's last job, so the
-        # cost was a logged traceback rather than lost work; it is still noise standing in for a
-        # condition the code should simply state.
         engine = self._engine
-        if engine is None:
-            return
-        backend = engine._backend
+        now = datetime.now(timezone.utc)
+        created_before = now - ATTACHMENT_SWEEP_GRACE
+        created_after = created_before - _ATTACHMENT_SWEEP_LOOKBACK
         try:
-            async with acquire_with_retry(backend, max_retries=1) as conn:
-                bank_ids = [r[0] for r in await conn.fetch(f"SELECT bank_id FROM {fq_table('banks')}")]
-                if not bank_ids:
-                    return
-                decided = await store.recover_pending_txns(
-                    conn=conn,
-                    fq_table=fq_table,
-                    bank_ids=bank_ids,
-                    first_seen=self._txn_first_seen,
-                    now=time.monotonic(),
-                    grace_seconds=_TXN_RECOVERY_GRACE_SECONDS,
+            async with acquire_with_retry(engine._backend, max_retries=1) as conn:
+                rows = await conn.fetch(
+                    f"SELECT schema_name, bank_id FROM {fq_routine('banks_with_attachments_in_window')}($1, $2)",
+                    created_after,
+                    created_before,
                 )
         except Exception as e:
-            logger.warning(f"Cross-store txn recovery failed: {e}")
+            logger.warning(f"Attachment sweep discovery failed: {e}")
             return
-        if decided:
-            logger.info(f"Cross-store txn recovery: decided {decided} undecided txn(s)")
+        if not rows:
+            return
+        # Only schemas the deployment serves, like operation cleanup; the routine
+        # reports every schema owning an attachments table.
+        try:
+            tenants = await engine._tenant_extension.list_tenants()
+        except Exception as e:
+            logger.warning(f"Attachment sweep tenant discovery failed: {e}")
+            return
+        tenant_by_schema = {t.schema: t for t in tenants}
+        default_schema = get_config().database_schema
+
+        removed = 0
+        for row in rows:
+            if self._stop.is_set():
+                break
+            schema, bank_id = row["schema_name"], row["bank_id"]
+            tenant = tenant_by_schema.get(schema)
+            if tenant is None and schema != default_schema:
+                continue
+            token = _current_schema.set(schema)
+            try:
+                context = RequestContext(internal=True, tenant_id=tenant.tenant_id if tenant else None)
+                removed += await engine.reclaim_unreferenced_attachments(
+                    bank_id, created_after, created_before, context
+                )
+            except Exception as e:
+                logger.warning(f"Attachment sweep failed for bank {bank_id} in {schema}: {e}")
+            finally:
+                _current_schema.reset(token)
+        if removed:
+            logger.info(f"Attachment sweep: deleted {removed} attachment(s) of retains that failed")
 
     # ── consolidation reconcile ──────────────────────────────────────────────
 
@@ -507,7 +746,11 @@ class MaintenanceLoop:
         except Exception as e:
             logger.warning(f"Consolidation reconcile discovery failed: {e}")
             return
-        if not rows:
+
+        from .memories import get_memories
+
+        store = get_memories()
+        if not rows and not store.store_owned:
             return
 
         # Only enqueue into schemas the worker actually polls (tenant discovery),
@@ -522,13 +765,23 @@ class MaintenanceLoop:
         tenant_by_schema = {t.schema: t for t in tenants}
         default_schema = get_config().database_schema
 
-        from .memory_engine import _current_schema
+        targets = [_ReconcileTarget(schema_name=r["schema_name"], bank_id=r["bank_id"]) for r in rows]
+        if store.store_owned:
+            # The routine reads `memory_units`, which holds none of a store-owned bank's
+            # memories, so it never names one: a fact stranded there (or requeued by
+            # `recover_consolidation`) waited forever. Ask the store, per schema, the same
+            # question the backlog gauge asks it. One store call per bank, like that gauge.
+            targets += await self._store_banks_needing_consolidation(store, {default_schema, *tenant_by_schema})
+        if not targets:
+            return
 
         submitted = 0
         skipped_unknown = 0
-        for row in rows:
-            schema = row["schema_name"]
-            bank_id = row["bank_id"]
+        for target in targets:
+            if self._stop.is_set():
+                break
+            schema = target.schema_name
+            bank_id = target.bank_id
             tenant = tenant_by_schema.get(schema)
             if tenant is None and schema != default_schema:
                 skipped_unknown += 1
@@ -555,10 +808,44 @@ class MaintenanceLoop:
                 + (f", skipped {skipped_unknown} in unrecognized schema(s)" if skipped_unknown else "")
             )
 
+    async def _store_banks_needing_consolidation(
+        self, store: MemoriesExtension, schemas: set[str]
+    ) -> list[_ReconcileTarget]:
+        """The store-owned banks with a consolidation backlog.
+
+        The schema is set for each, as a request would set it: a store derives where a bank's
+        memories live from it.
+        """
+        engine = self._engine
+        found: list[_ReconcileTarget] = []
+        for schema in sorted(schemas):
+            token = _current_schema.set(schema)
+            try:
+                async with acquire_with_retry(engine._backend, max_retries=1) as conn:
+
+                    async def _bank_ids(schema: str = schema) -> list[str]:
+                        rows = await conn.fetch(f"SELECT bank_id FROM {fq_table_explicit('banks', schema)}")
+                        return [row["bank_id"] for row in rows]
+
+                    counts = await store.count_consolidation_backlog(
+                        conn=conn, schema=schema, per_bank=True, bank_ids=_bank_ids
+                    )
+            except Exception as e:
+                logger.warning(f"Consolidation reconcile store discovery failed for schema {schema}: {e}")
+                continue
+            finally:
+                _current_schema.reset(token)
+            found.extend(
+                _ReconcileTarget(schema_name=schema, bank_id=bank_id)
+                for bank_id, count in counts.items()
+                if bank_id is not None and count > 0 and store.store_owned_for(bank_id)
+            )
+        return found
+
     # ── scheduled mental model refresh ───────────────────────────────────────
 
     async def _run_scheduled_mm_refresh(self) -> None:
-        """Refresh mental models whose ``trigger.refresh_cron`` is due.
+        """Refresh mental models whose ``trigger.refresh_cron`` or ``full_refresh_cron`` is due.
 
         Discovery (the set of cron-scheduled models, minus any with an in-flight
         refresh) is one cross-tenant round-trip via
@@ -568,14 +855,23 @@ class MaintenanceLoop:
         isn't expressible in plain SQL. Each due model is refreshed only when it is
         actually stale, so a schedule that fires while nothing changed costs a
         cheap staleness query, not an LLM call.
+
+        ``full_refresh_cron`` is the same check against its own clock,
+        ``last_full_refreshed_at`` (``last_refreshed_at`` moves on every delta, so a
+        weekly full refresh keyed off it would never come due on a model that deltas
+        daily). Its gate is different on purpose: not "stale" but "a refresh ran
+        since the last full one" — a full refresh exists to clear the drift past
+        delta edits left, which a quiet bank still carries. When both schedules are
+        due the full refresh is the one submitted; it covers the other.
         """
         engine = self._engine
         try:
             async with acquire_with_retry(engine._backend, max_retries=1) as conn:
-                rows = await conn.fetch(
-                    "SELECT schema_name, bank_id, mental_model_id, refresh_cron, last_refreshed_at "
-                    f"FROM {fq_routine('mental_models_with_cron')}()"
-                )
+                # SELECT *, and the full-refresh columns read with .get() below: a
+                # deployment that owns this routine (alembic/_owned.py) may still return
+                # the shape before d4f7a2c9e1b5, and its refresh_cron schedules must keep
+                # working — it just gets no full_refresh_cron until it adds the columns.
+                rows = await conn.fetch(f"SELECT * FROM {fq_routine('mental_models_with_cron')}()")
         except Exception as e:
             logger.warning(f"Scheduled mental model refresh discovery failed: {e}")
             return
@@ -585,20 +881,36 @@ class MaintenanceLoop:
         from croniter import croniter
 
         now = datetime.now(timezone.utc)
-        due: list[_DueRefresh] = []
+        # A cron's last fire depends only on the expression, and rows share a handful of
+        # them. Parsing one costs ~0.2 ms of event-loop CPU, so doing it per row stalled
+        # the loop for seconds on a few thousand models (#6667). None = invalid cron.
+        prev_fires: dict[str, datetime | None] = {}
+
+        def fired_since(cron: str | None, last: datetime | None, row: Any) -> bool:
+            if not cron:
+                return False
+            if cron not in prev_fires:
+                try:
+                    prev_fires[cron] = croniter(cron, now).get_prev(datetime)
+                except (ValueError, KeyError) as e:
+                    prev_fires[cron] = None
+                    logger.warning(
+                        f"Scheduled mental model refresh: skipping invalid cron {cron!r} (first seen on "
+                        f"{row['schema_name']}/{row['mental_model_id']}): {e}"
+                    )
+            prev_fire = prev_fires[cron]
+            if prev_fire is None:
+                return False
+            return last is None or prev_fire > last
+
+        due: list[_DueScheduledRefresh] = []
         for row in rows:
-            cron = row["refresh_cron"]
-            last = row["last_refreshed_at"]
-            try:
-                prev_fire = croniter(cron, now).get_prev(datetime)
-            except (ValueError, KeyError) as e:
-                logger.warning(
-                    f"Scheduled mental model refresh: skipping invalid cron {cron!r} for "
-                    f"{row['schema_name']}/{row['mental_model_id']}: {e}"
-                )
-                continue
-            if last is None or prev_fire > last:
-                due.append(_DueRefresh(row=row, cron_fired_at=prev_fire))
+            last_full = row.get("last_full_refreshed_at")
+            full_due = fired_since(row.get("full_refresh_cron"), last_full, row) and (
+                last_full is None or row["last_refreshed_at"] is None or row["last_refreshed_at"] > last_full
+            )
+            if full_due or fired_since(row["refresh_cron"], row["last_refreshed_at"], row):
+                due.append(_DueScheduledRefresh(row=row, full=full_due))
         if not due:
             return
 
@@ -613,15 +925,15 @@ class MaintenanceLoop:
         tenant_by_schema = {t.schema: t for t in tenants}
         default_schema = get_config().database_schema
 
-        from .memory_engine import _current_schema
-
         submitted = 0
         skipped_unknown = 0
         skipped_fresh = 0
         skipped_in_flight = 0
-        skipped_after_failure = 0
-        for due_refresh in due:
-            row = due_refresh.row
+        skipped_paused = 0
+        for item in due:
+            if self._stop.is_set():
+                break
+            row = item.row
             schema = row["schema_name"]
             bank_id = row["bank_id"]
             mm_id = row["mental_model_id"]
@@ -637,27 +949,23 @@ class MaintenanceLoop:
                 # refresh — a scheduled refresh must not regenerate identical
                 # content. compute_mental_model_is_stale needs the model's tags +
                 # trigger, which the discovery routine doesn't return, so re-read
-                # the row under the bank's schema context.
-                async with acquire_with_retry(engine._backend, max_retries=1) as conn:
-                    mm_row = await conn.fetchrow(
-                        f"SELECT id, tags, trigger, last_refreshed_at, last_memory_seen_at "
-                        f"FROM {fq_table('mental_models')} "
-                        "WHERE bank_id = $1 AND id = $2",
-                        bank_id,
-                        mm_id,
-                    )
-                    if mm_row is None:
+                # the row under the bank's schema context. A full refresh skips this
+                # gate (its own was applied above — see the docstring).
+                if not item.full:
+                    async with acquire_with_retry(engine._backend, max_retries=1) as conn:
+                        mm_row = await conn.fetchrow(
+                            f"SELECT id, tags, trigger, last_refreshed_at, last_memory_seen_at "
+                            f"FROM {fq_table('mental_models')} "
+                            "WHERE bank_id = $1 AND id = $2",
+                            bank_id,
+                            mm_id,
+                        )
+                        if mm_row is None:
+                            continue
+                        is_stale = await engine.compute_mental_model_is_stale(conn, bank_id, mm_row)
+                    if not is_stale:
+                        skipped_fresh += 1
                         continue
-                    is_stale = await engine.compute_mental_model_is_stale(conn, bank_id, mm_row)
-                    held_after_failure = is_stale and await engine.scheduled_refresh_held_after_failure(
-                        conn, bank_id, mm_row, due_refresh.cron_fired_at
-                    )
-                if not is_stale:
-                    skipped_fresh += 1
-                    continue
-                if held_after_failure:
-                    skipped_after_failure += 1
-                    continue
                 # skip_if_in_flight makes the enqueue itself idempotent. The discovery
                 # routine already excludes models with a pending/processing refresh,
                 # but that exclusion is a *read*: this loop runs in every process, so
@@ -670,8 +978,11 @@ class MaintenanceLoop:
                     request_context=context,
                     skip_if_in_flight=True,
                     automatic=True,
+                    mode="full" if item.full else None,
                 )
-                if result.get("deduplicated"):
+                if result.get("paused"):
+                    skipped_paused += 1
+                elif result.get("deduplicated"):
                     skipped_in_flight += 1
                 else:
                     submitted += 1
@@ -680,11 +991,11 @@ class MaintenanceLoop:
             finally:
                 _current_schema.reset(token)
 
-        if submitted or skipped_unknown or skipped_fresh or skipped_in_flight or skipped_after_failure:
+        if submitted or skipped_unknown or skipped_fresh or skipped_in_flight or skipped_paused:
             logger.info(
                 f"Scheduled mental model refresh: scheduled {submitted} model(s)"
                 + (f", {skipped_fresh} up-to-date" if skipped_fresh else "")
                 + (f", {skipped_in_flight} already in flight" if skipped_in_flight else "")
-                + (f", {skipped_after_failure} held after a failed refresh" if skipped_after_failure else "")
+                + (f", {skipped_paused} paused after a failed refresh" if skipped_paused else "")
                 + (f", skipped {skipped_unknown} in unrecognized schema(s)" if skipped_unknown else "")
             )

@@ -68,7 +68,7 @@ How it works:
 - **Automatic splitting**: Hindsight automatically splits large batches (>10,000 tokens) into optimized sub-batches
 - **Parallel processing**: Sub-batches are processed concurrently in the background
 - **Status tracking**: Parent operation aggregates status from all sub-batches
-- **Token-based**: Batching uses tiktoken for accurate token counting, not character counts
+- **Token-based**: Batching counts real tokens, not characters
 
 Benefits:
 - Send entire documents or datasets in one API call
@@ -155,7 +155,7 @@ export HINDSIGHT_API_LLAMACPP_EXTRA_ARGS="--n_threads 8"  # match physical cores
 # export HINDSIGHT_API_LLAMACPP_NO_GRAMMAR=true  # faster, but less reliable JSON output
 ```
 
-See [Built-in llama.cpp](./configuration#built-in-llamacpp) for the full option list.
+See [Built-in llama.cpp](./configuration.md#built-in-llamacpp) for the full option list.
 
 ### Reranker on CPU
 

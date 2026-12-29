@@ -21,7 +21,8 @@ import re
 import pytest
 
 from hindsight_api.engine.reflect import prompts
-from hindsight_api.engine.reflect.delta_ops import Operation
+from hindsight_api.engine.reflect.delta_ops import DeltaOperationList, Operation
+from hindsight_api.engine.structured_output import strict_json_schema
 
 # Prompts that instruct a model to emit operations. Add a prompt here when you
 # add one; the point of the list is that forgetting is what this test catches.
@@ -31,6 +32,20 @@ _OPERATION_PROMPTS = {
 }
 
 _OP_SHAPE_RX = re.compile(r'\{"op":\s*"(\w+)"([^`]*)')
+
+#: A shape marked with this is a counter-example — "do NOT send this" — so it
+#: names fields the schema rejects on purpose, and asserting over it would fail
+#: the prompt for teaching exactly what we want it to teach.
+_COUNTER_EXAMPLE = "\u274c"
+
+
+def _instructed_shapes(prompt: str):
+    """Every op shape the prompt tells the model to SEND, counter-examples excluded."""
+    for match in _OP_SHAPE_RX.finditer(prompt):
+        line_start = prompt.rfind("\n", 0, match.start()) + 1
+        if _COUNTER_EXAMPLE in prompt[line_start : match.start()]:
+            continue
+        yield match.group(1), match.group(2)
 
 
 def _operation_models() -> dict[str, type]:
@@ -48,7 +63,7 @@ class TestPromptsMatchTheSchema:
     def test_every_named_op_exists(self, prompt_name: str):
         """A prompt offering an op we do not implement wastes a whole refresh."""
         known = set(_operation_models())
-        named = {m.group(1) for m in _OP_SHAPE_RX.finditer(_OPERATION_PROMPTS[prompt_name])}
+        named = {op for op, _ in _instructed_shapes(_OPERATION_PROMPTS[prompt_name])}
         assert named, f"{prompt_name} documents no operations"
         assert named <= known, f"{prompt_name} offers unknown ops: {sorted(named - known)}"
 
@@ -61,8 +76,7 @@ class TestPromptsMatchTheSchema:
         """
         models = _operation_models()
         prompt = _OPERATION_PROMPTS[prompt_name]
-        for match in _OP_SHAPE_RX.finditer(prompt):
-            op_name, rest = match.group(1), match.group(2)
+        for op_name, rest in _instructed_shapes(prompt):
             shape = rest.split("``")[0]
             fields = set(re.findall(r'"(\w+)":', shape))
             allowed = set(models[op_name].model_fields)
@@ -70,6 +84,21 @@ class TestPromptsMatchTheSchema:
                 f"{prompt_name} tells the model to send {sorted(fields - allowed)} on "
                 f"{op_name!r}; the schema accepts {sorted(allowed)}"
             )
+
+    def test_every_op_shape_carries_every_field_strict_mode_requires(self, prompt_name: str) -> None:
+        """Under strict mode every field is required, nullable or not. A shape that leaves one
+        out — or prose that says "omit it" — tells the model to do what the grammar forbids,
+        and small models pad whitespace up to the token cap instead (#6752, #6673)."""
+        models = _operation_models()
+        required = {
+            name: set(d.get("required", [])) for name, d in strict_json_schema(DeltaOperationList)["$defs"].items()
+        }
+        for op_name, rest in _instructed_shapes(_OPERATION_PROMPTS[prompt_name]):
+            if rest.startswith(", ...}"):  # an op named in passing, not a shape to copy
+                continue
+            fields = set(re.findall(r'"(\w+)":', rest.split("``")[0])) | {"op"}
+            missing = required[models[op_name].__name__] - fields
+            assert not missing, f"{prompt_name} shows {op_name!r} without {sorted(missing)}, which strict mode requires"
 
     def test_blocks_are_never_described_as_typed_objects(self, prompt_name: str):
         """v1's typed block union is gone; a prompt still describing it teaches

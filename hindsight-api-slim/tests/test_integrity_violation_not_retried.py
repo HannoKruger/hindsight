@@ -2,10 +2,12 @@
 Regression tests for vectorize-io/hindsight#980.
 
 Deterministic Postgres integrity-constraint violations (UniqueViolationError,
-ForeignKeyViolationError, CheckViolationError, NotNullViolationError,
-ExclusionViolationError) must NOT be retried by the worker — they will never
-succeed on retry, and retrying just burns worker capacity for ~3 minutes
-(3 retries × 60s) before finally giving up.
+CheckViolationError, NotNullViolationError, ExclusionViolationError) must NOT be
+retried by the worker — they will never succeed on retry, and retrying just
+burns worker capacity for ~3 minutes (3 retries × 60s) before finally giving up.
+
+ForeignKeyViolationError is the exception, and is tested here as one: it is a
+concurrency race rather than a property of the data, so it IS retried (#4453).
 
 These tests verify that ``MemoryEngine.execute_task`` classifies
 ``asyncpg.exceptions.IntegrityConstraintViolationError`` as non-retryable
@@ -22,6 +24,7 @@ import asyncpg
 import pytest
 
 from hindsight_api.worker.exceptions import RetryTaskAt
+from tests import consolidation_actions
 
 
 async def _ensure_bank(pool, bank_id: str) -> None:
@@ -107,11 +110,19 @@ async def test_unique_violation_marks_failed_without_retry(memory):
 
 
 @pytest.mark.asyncio
-async def test_foreign_key_violation_also_not_retried(memory):
-    """
-    All subclasses of IntegrityConstraintViolationError are non-retryable —
-    verify ForeignKeyViolationError is classified the same way as
-    UniqueViolationError.
+async def test_foreign_key_violation_is_retried(memory):
+    """The FK class is carved OUT of #980's blanket — see #4453.
+
+    #980 swept ForeignKeyViolationError in with the rest for symmetry, without a
+    motivating FK failure; this test asserted that sweep. #4453 supplied the
+    missing case and it points the other way: a retain writing ``unit_entities``
+    races a delete removing the units underneath it, and the retry — running
+    against a settled database — succeeds. Marking it failed on first contact
+    dropped the retain at ``retry_count = 0``, silently, because an
+    ``async: true`` retain has already reported success to the caller.
+
+    ``tests/test_fk_violation_is_retryable.py`` reproduces the underlying race
+    against a real database; this one covers what ``execute_task`` does with it.
     """
     bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
     operation_id = uuid.uuid4()
@@ -121,7 +132,8 @@ async def test_foreign_key_violation_also_not_retried(memory):
     await _create_pending_operation(pool, bank_id, operation_id)
 
     fk_violation = asyncpg.exceptions.ForeignKeyViolationError(
-        'insert or update on table "memory_units" violates foreign key constraint "fk_bank"'
+        'insert or update on table "unit_entities" violates foreign key constraint '
+        '"fk_unit_entities_unit_id_memory_units"'
     )
 
     task_dict = {
@@ -132,16 +144,17 @@ async def test_foreign_key_violation_also_not_retried(memory):
     }
 
     with patch.object(memory, "_handle_batch_retain", side_effect=fk_violation):
-        try:
+        with pytest.raises(RetryTaskAt):
             await memory.execute_task(task_dict)
-        except RetryTaskAt as exc:
-            pytest.fail(f"ForeignKeyViolationError must not be retried, but execute_task raised {exc!r}")
 
     row = await pool.fetchrow(
         "SELECT status FROM async_operations WHERE operation_id = $1",
         operation_id,
     )
-    assert row["status"] == "failed"
+    assert row["status"] != "failed", (
+        "A concurrency-race FK violation must leave the operation retryable, not "
+        "terminal — marking it failed here is the silent memory loss in #4453."
+    )
 
     await pool.execute("DELETE FROM async_operations WHERE operation_id = $1", operation_id)
     await pool.execute("DELETE FROM banks WHERE bank_id = $1", bank_id)
@@ -185,7 +198,7 @@ class _AsyncNullCtx:
 
 
 def _fake_config() -> SimpleNamespace:
-    """Minimal config for _execute_update_action: ``text_search_extension='none'``
+    """Minimal config for the update action: ``text_search_extension='none'``
     so no native tsvector clause is emitted, and observation-history enabled so
     the 0-row guard is the only thing preventing the (FK-violating) history INSERT."""
     return SimpleNamespace(
@@ -209,7 +222,7 @@ def _observation_fact(observation_id: str):
 
 
 def _patch_update_action_deps(consolidator, conn, source_ids, append_mock) -> ExitStack:
-    """Enter the common patch set for the two _execute_update_action guard tests
+    """Enter the common patch set for the two update-action guard tests
     and return the live ExitStack (use as ``with _patch_update_action_deps(...):``).
 
     Stubs the pool/transaction acquisition, the (slow) embedder, the source
@@ -217,14 +230,22 @@ def _patch_update_action_deps(consolidator, conn, source_ids, append_mock) -> Ex
     capability flag, config, and the history append — leaving the UPDATE
     rowcount as the single variable under test.
     """
-    # The capability is consulted per bank (#3388), so the stub answers the bank-scoped
-    # form rather than carrying the bare class attribute it replaced.
-    store = SimpleNamespace(writes_memory_rows_in_sql_for=lambda bank_id: True)
+    # The real Postgres store: its UPDATE runs on the stub connection, so the rowcount the
+    # test sets is what the store reports (#4969 moved that SQL into the store).
+    from hindsight_api.engine.memories.pg import consolidation as pg_consolidation
+    from hindsight_api.engine.memories.postgres import PostgresMemories
+
+    store = PostgresMemories({})
     stack = ExitStack()
     stack.enter_context(patch("hindsight_api.config.get_config", _fake_config))
+    stack.enter_context(patch.object(pg_consolidation, "get_config", _fake_config))
     stack.enter_context(patch.object(consolidator, "acquire_with_retry", MagicMock(return_value=_AsyncNullCtx(conn))))
     stack.enter_context(patch.object(consolidator, "get_memories", MagicMock(return_value=store)))
-    stack.enter_context(patch.object(consolidator, "_any_live_source_memory", AsyncMock(return_value=True)))
+    stack.enter_context(
+        patch.object(
+            consolidator, "_live_source_ids", AsyncMock(side_effect=lambda _pool, _bank, ids: {str(i) for i in ids})
+        )
+    )
     stack.enter_context(patch.object(consolidator, "_filter_live_source_memories", AsyncMock(return_value=source_ids)))
     stack.enter_context(
         patch.object(
@@ -240,7 +261,7 @@ def _patch_update_action_deps(consolidator, conn, source_ids, append_mock) -> Ex
 @pytest.mark.asyncio
 async def test_update_action_bails_when_observation_row_missing():
     """
-    Regression: the source-liveness checks in ``_execute_update_action`` guard the
+    Regression: the source-liveness checks in ``execute_update_action`` guard the
     *source* memories, but the observation row itself (``UPDATE ... WHERE id = $5``)
     can be concurrently invalidated/deleted, matching 0 rows. The prior code ignored
     the rowcount and still called ``_append_observation_history``, whose INSERT carries
@@ -262,7 +283,7 @@ async def test_update_action_bails_when_observation_row_missing():
 
     append_mock = AsyncMock()
     with _patch_update_action_deps(consolidator, conn, source_ids, append_mock):
-        result = await consolidator._execute_update_action(
+        result = await consolidation_actions.execute_update_action(
             pool=MagicMock(),
             memory_engine=MagicMock(),
             bank_id="bank-x",
@@ -295,7 +316,7 @@ async def test_update_action_writes_history_when_row_present():
 
     append_mock = AsyncMock()
     with _patch_update_action_deps(consolidator, conn, source_ids, append_mock):
-        result = await consolidator._execute_update_action(
+        result = await consolidation_actions.execute_update_action(
             pool=MagicMock(),
             memory_engine=memory_engine,
             bank_id="bank-x",

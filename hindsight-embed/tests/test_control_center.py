@@ -5,14 +5,19 @@ and the HTTP server (token enforcement, routing) with the daemon lifecycle
 mocked so no real daemon is spawned.
 """
 
+import os
+import stat
+import sys
 import threading
 from http.server import ThreadingHTTPServer
 
 import httpx
 import pytest
 
+from hindsight_embed._http_probe import ProbeResponse
 from hindsight_embed.control_center import lifecycle, providers, service
 from hindsight_embed.control_center.server import ControlCenterHandler
+from hindsight_embed.profile_manager import ProfileManager
 
 
 @pytest.fixture
@@ -30,9 +35,35 @@ def temp_hindsight_dir(tmp_path, monkeypatch):
     return temp_home / ".hindsight"
 
 
+@pytest.fixture
+def stopped(monkeypatch):
+    """Stub daemon/UI shutdown as succeeding; returns the profiles each was asked to stop."""
+    from hindsight_embed import daemon_client
+
+    calls: dict[str, list[str]] = {"daemon": [], "ui": []}
+
+    def stop_daemon(profile=None):
+        calls["daemon"].append(profile)
+        return True
+
+    def stop_ui(profile=None, ui_port=None):
+        calls["ui"].append(profile)
+        return True
+
+    monkeypatch.setattr(daemon_client, "stop_daemon", stop_daemon)
+    monkeypatch.setattr(daemon_client, "stop_ui", stop_ui)
+    return calls
+
+
 # --------------------------------------------------------------------------
 # service layer
 # --------------------------------------------------------------------------
+
+_HEALTH = ProbeResponse(200, '{"status": "healthy", "database": "connected"}')
+_API = {"health": _HEALTH, "version": ProbeResponse(200, '{"api_version": "1.3.2"}')}
+_WORKER = {"health": _HEALTH, "version": ProbeResponse(404, '{"detail": "Not Found"}')}
+
+
 class TestService:
     def test_save_and_read_default_profile(self, temp_hindsight_dir):
         view = service.save_llm_config("", "openai", "sk-abcdef123456", "gpt-4o-mini", "")
@@ -91,6 +122,30 @@ class TestService:
         # raw edit is reflected in the structured view
         assert service.get_profile_config("").provider == "groq"
 
+    def test_raw_env_io_is_utf8_regardless_of_locale(self, temp_hindsight_dir, monkeypatch):
+        """The control center touches the same profile .env as the CLI (#3837).
+
+        The generated template carries em dashes, so on a legacy Windows
+        codepage (cp936/cp1252) a locale-default read raises UnicodeDecodeError
+        and a locale-default write raises or mojibakes the user's edits. Force a
+        narrow codec as the process default and assert the round trip survives.
+        """
+        import io
+
+        real_open = io.open
+
+        def narrow_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, *args, **kwargs):
+            # pathlib passes the sentinel "locale" when the caller gave no encoding.
+            if "b" not in mode and encoding in (None, "locale"):
+                encoding = "ascii"
+            return real_open(file, mode, buffering, encoding, errors, newline, *args, **kwargs)
+
+        monkeypatch.setattr(io, "open", narrow_open)
+
+        service.write_env_file("", "# \u4fdd\u5b58 \u2014 keep this comment\nHINDSIGHT_API_LLM_PROVIDER=groq\n")
+        assert "\u2014" in service.read_env_file("").content
+        assert service._read_raw_env("")["HINDSIGHT_API_LLM_PROVIDER"] == "groq"
+
     def test_write_env_adds_trailing_newline(self, temp_hindsight_dir):
         view = service.write_env_file("", "HINDSIGHT_API_LLM_PROVIDER=openai")
         assert view.content.endswith("\n")
@@ -103,6 +158,15 @@ class TestService:
         assert paths.daemon_url.startswith("http://localhost:")
         assert "127.0.0.1" not in paths.ui_url and "0.0.0.0" not in paths.ui_url
 
+    def test_profile_paths_show_external_database(self, temp_hindsight_dir, monkeypatch):
+        # Issue #6065: a profile on an external server must not be shown a pg0 directory.
+        monkeypatch.delenv("HINDSIGHT_EMBED_API_DATABASE_URL", raising=False)
+        monkeypatch.delenv("HINDSIGHT_API_DATABASE_URL", raising=False)
+        assert service.get_profile_paths("").database_path is not None
+
+        service.write_env_file("", "HINDSIGHT_API_DATABASE_URL=postgresql://u:p@127.0.0.1:5433/db\n")
+        assert service.get_profile_paths("").database_path is None
+
     def test_tail_log_missing_file(self, temp_hindsight_dir):
         view = service.tail_log("", 10)
         assert view.exists is False and view.content == ""
@@ -113,7 +177,25 @@ class TestService:
         assert daemon.path.endswith(".log") and not daemon.path.endswith(".ui.log")
         assert ui.path.endswith(".ui.log")
 
-    def test_delete_named_profile(self, temp_hindsight_dir):
+    def test_tail_log_reads_utf8_regardless_of_locale(self, temp_hindsight_dir, monkeypatch):
+        import io
+
+        from hindsight_embed.profile_manager import ProfileManager
+
+        path = ProfileManager().resolve_profile_paths("").log
+        path.write_bytes("retained — 保存\n".encode())
+        real_open = io.open
+
+        def narrow_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, *args, **kwargs):
+            if "b" not in mode and encoding in (None, "locale"):
+                encoding = "ascii"
+            return real_open(file, mode, buffering, encoding, errors, newline, *args, **kwargs)
+
+        monkeypatch.setattr(io, "open", narrow_open)
+
+        assert service.tail_log("", 10).content == "retained — 保存"
+
+    def test_delete_named_profile(self, temp_hindsight_dir, stopped):
         service.save_llm_config("scratch", "openai", "sk-key1234567890", "", "")
         assert (temp_hindsight_dir / "profiles" / "scratch.env").exists()
         result = service.delete_profile("scratch")
@@ -182,16 +264,20 @@ class TestService:
     def test_health_reports_healthy(self, temp_hindsight_dir, monkeypatch):
         from hindsight_embed import daemon_client
 
-        class _Resp:
-            status_code = 200
-
-            def json(self):
-                return {"status": "healthy", "database": "connected"}
-
-        monkeypatch.setattr(service, "_http_get", lambda *a, **k: _Resp())
+        monkeypatch.setattr(service, "_http_get", lambda url, **k: _API[url.rsplit("/", 1)[-1]])
         monkeypatch.setattr(daemon_client, "is_ui_running", lambda *a, **k: True)
         h = service.health("default")
         assert h.api_ok and h.ui_ok and "connected" in h.api_detail
+
+    def test_health_reports_worker_as_not_the_api(self, temp_hindsight_dir, monkeypatch):
+        """Regression for #7466: a worker's /health looks like the API's, but it has no /version."""
+        from hindsight_embed import daemon_client
+
+        monkeypatch.setattr(service, "_http_get", lambda url, **k: _WORKER[url.rsplit("/", 1)[-1]])
+        monkeypatch.setattr(daemon_client, "is_ui_running", lambda *a, **k: False)
+        h = service.health("default")
+        assert h.api_ok is False
+        assert "not a Hindsight API" in h.api_detail
 
 
 # --------------------------------------------------------------------------
@@ -220,6 +306,37 @@ class TestLifecycle:
         assert lifecycle.resolve_control_port() == 9191
         monkeypatch.setenv(lifecycle.ENV_CONTROL_PORT, "not-a-port")
         assert lifecycle.resolve_control_port() == lifecycle.CONTROL_PORT_DEFAULT
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+class TestSecretFilesOwnerOnly:
+    """The .env and the token hold secrets: they must be 0600 from creation (#7053).
+
+    A write-then-chmod leaves the file world-readable for a moment, so turn chmod
+    into a no-op: only a file created 0600 still ends up 0600.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _no_chmod(self, monkeypatch):
+        old_umask = os.umask(0o022)
+        monkeypatch.setattr(os, "chmod", lambda *a, **k: None)
+        yield
+        os.umask(old_umask)
+
+    def _mode(self, path) -> int:
+        return stat.S_IMODE(path.stat().st_mode)
+
+    def test_token_file(self, temp_hindsight_dir):
+        lifecycle.get_or_create_token()
+        assert self._mode(lifecycle.token_file()) == 0o600
+
+    def test_raw_env_edit(self, temp_hindsight_dir):
+        service.write_env_file("", "HINDSIGHT_API_LLM_API_KEY=sk-x\n")
+        assert self._mode(ProfileManager().resolve_profile_paths("").config) == 0o600
+
+    def test_structured_save(self, temp_hindsight_dir):
+        service._write_raw_env("", {"HINDSIGHT_API_LLM_API_KEY": "sk-x"})
+        assert self._mode(ProfileManager().resolve_profile_paths("").config) == 0o600
 
 
 # --------------------------------------------------------------------------
@@ -339,7 +456,7 @@ class TestServer:
         assert set(body) >= {"api_ok", "api_detail", "ui_ok"}
         assert body["api_ok"] is False  # probe mocked as unreachable
 
-    def test_delete_profile_over_http(self, server):
+    def test_delete_profile_over_http(self, server, stopped):
         httpx.post(
             f"{server}/api/profiles/throwaway/config",
             headers=_auth(),
@@ -350,6 +467,68 @@ class TestServer:
         # gone from the list
         names = {p["name"] for p in httpx.get(f"{server}/api/profiles", headers=_auth()).json()["profiles"]}
         assert "throwaway" not in names
+
+    def test_unicode_profile_crud_over_http(self, server, stopped):
+        # The UI percent-encodes names; the server must decode them once (#6121).
+        from urllib.parse import quote
+
+        url = f"{server}/api/profiles/{quote('工作')}"
+        post = httpx.post(f"{url}/config", headers=_auth(), json={"provider": "groq", "api_key": "gsk-1234567890"})
+        assert post.status_code == 200
+        get = httpx.get(f"{url}/config", headers=_auth()).json()
+        assert get["name"] == "工作" and get["provider"] == "groq"
+        assert "工作" in {p["name"] for p in httpx.get(f"{server}/api/profiles", headers=_auth()).json()["profiles"]}
+        assert httpx.post(f"{url}/delete", headers=_auth()).json()["ok"] is True
+        assert stopped["daemon"] == ["工作"]
+
+    @pytest.mark.parametrize("segment", ["..%2F..%2Fetc", "a%5Cb", "%2E%2E", "."])
+    def test_encoded_path_parts_rejected(self, server, segment):
+        r = httpx.get(f"{server}/api/profiles/{segment}/config", headers=_auth())
+        assert r.status_code == 404
+        r = httpx.post(f"{server}/api/profiles/{segment}/delete", headers=_auth())
+        assert r.status_code == 404
+
+    @pytest.mark.parametrize("action", ["stop", "restart"])
+    def test_stop_and_restart_reach_unhealthy_daemon(self, server, stopped, monkeypatch, action):
+        # A busy daemon fails /health but is alive; Stop/Restart must still stop it (#6122).
+        from hindsight_embed import daemon_client
+
+        monkeypatch.setattr(daemon_client, "is_daemon_running", lambda profile=None: False)
+        monkeypatch.setattr(daemon_client, "ensure_daemon_running", lambda *a, **k: True)
+        r = httpx.post(f"{server}/api/profiles/default/daemon/{action}", headers=_auth())
+        assert r.status_code == 200
+        assert stopped["daemon"] == [""]
+
+    @pytest.mark.parametrize("action", ["stop", "restart"])
+    def test_failed_stop_is_reported(self, server, monkeypatch, action):
+        from hindsight_embed import daemon_client
+
+        # A busy daemon: fails /health and refuses to stop. It must still read as running.
+        started = []
+        monkeypatch.setattr(daemon_client, "stop_daemon", lambda profile=None: False)
+        monkeypatch.setattr(daemon_client, "is_daemon_running", lambda profile=None: False)
+        monkeypatch.setattr(daemon_client, "ensure_daemon_running", lambda *a, **k: started.append(1) or True)
+        monkeypatch.setattr(daemon_client, "get_daemon_url", lambda profile=None: "http://127.0.0.1:8888")
+        r = httpx.post(f"{server}/api/profiles/default/daemon/{action}", headers=_auth()).json()
+        assert r["ok"] is False and r["running"] is True
+        assert started == []  # restart never starts on top of a daemon it failed to stop
+
+    @pytest.mark.parametrize("component", ["daemon", "ui"])
+    def test_delete_keeps_profile_when_stop_fails(self, server, stopped, monkeypatch, temp_hindsight_dir, component):
+        # A failed shutdown must not wipe the config/logs of a still-running process (#6123).
+        from hindsight_embed import daemon_client
+
+        httpx.post(f"{server}/api/profiles/keep/config", headers=_auth(), json={"provider": "openai"})
+        if component == "daemon":
+            monkeypatch.setattr(daemon_client, "stop_daemon", lambda profile=None: False)
+        else:
+            monkeypatch.setattr(daemon_client, "stop_ui", lambda profile=None, ui_port=None: False)
+        r = httpx.post(f"{server}/api/profiles/keep/delete", headers=_auth()).json()
+        assert r["ok"] is False
+        expected = "daemon" if component == "daemon" else "control plane UI"
+        assert expected in r["message"]
+        assert (temp_hindsight_dir / "profiles" / "keep.env").exists()
+        assert "keep" in {p["name"] for p in httpx.get(f"{server}/api/profiles", headers=_auth()).json()["profiles"]}
 
     def test_responses_are_no_store(self, server):
         assert httpx.get(f"{server}/").headers.get("cache-control") == "no-store"

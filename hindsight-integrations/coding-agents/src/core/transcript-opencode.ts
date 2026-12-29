@@ -9,7 +9,7 @@
  * memory back into recall and tool noise stays out of the bank.
  */
 import type { TransportTurn } from "./chat";
-import { actionLine, stripInjectedMemory } from "./transcript-util";
+import { toolTurn, stripInjectedMemory } from "./transcript-util";
 
 /** Structural subset of the opencode SDK's ToolState we render (avoids a hard dep on its types). */
 interface OcToolState {
@@ -53,7 +53,8 @@ function renderMessage(m: OcMessage): TransportTurn[] {
       const t = stripInjectedMemory(p.text).trim();
       if (t) texts.push(t);
     } else if (p.type === "tool" && typeof p.tool === "string") {
-      actions.push({ role: "action", content: actionLine(p.tool, p.state?.input), ...ts });
+      // An errored call delivered nothing: a reply tool that failed was never said.
+      actions.push({ ...toolTurn(p.tool, p.state?.input, p.state?.status === "error"), ...ts });
     }
     // reasoning / step-start / step-finish / snapshot / patch / …: dropped
   }
@@ -73,7 +74,15 @@ export function readOpencodeMessages(messages: OcMessage[]): TransportTurn[] {
   return (messages || []).flatMap((m) => renderMessage(m));
 }
 
-/** The session id carried on the messages (first message that has one), or undefined. */
+/**
+ * The session the request is being built for: the id on the NEWEST message that carries one.
+ *
+ * `messages.transform` gets no session id in its input (`{}`), so it has to come from the list. It
+ * used to be the FIRST message's id, but a side session that starts from its parent's history (the
+ * oh-my-opencode "btw" question) carries the parent's messages first — so its transcript replaced
+ * the parent's `conversation:` document (#5052). The latest message is the one just sent in the
+ * session actually running.
+ */
 export function opencodeSessionId(messages: OcMessage[]): string | undefined {
-  return (messages || []).find((m) => m.info?.sessionID)?.info?.sessionID;
+  return [...(messages || [])].reverse().find((m) => m.info?.sessionID)?.info?.sessionID;
 }

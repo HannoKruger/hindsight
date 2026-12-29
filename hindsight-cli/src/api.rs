@@ -56,9 +56,43 @@ where
         }
         ClientError::InvalidResponsePayload(bytes, src) => {
             let body = String::from_utf8_lossy(&bytes);
-            anyhow::anyhow!("Invalid response payload ({}): {}", src, body)
+            anyhow::anyhow!(
+                "{}: {}\nResponse was: {}",
+                crate::errors::INVALID_RESPONSE_PAYLOAD,
+                src,
+                body
+            )
+        }
+        // reqwest words a timeout as "error sending request for url ...", which reads as
+        // a connection failure. Name it, so the guidance points at the timeout setting.
+        ClientError::CommunicationError(e) if e.is_timeout() => {
+            anyhow::anyhow!(
+                "Request timeout: no answer from the API within the CLI's request timeout"
+            )
         }
         other => anyhow::anyhow!("{}", other),
+    }
+}
+
+/// Await a generated-client call as `call(..).humanized().await?` rather than
+/// `call(..).await?`: this carries the HTTP response body into the error so the
+/// CLI can print what the server actually said, instead of progenitor's
+/// body-less "Unexpected Response: Response { .. }" (see issue #4049).
+#[allow(async_fn_in_trait)]
+trait Humanized<T> {
+    async fn humanized(self) -> anyhow::Result<T>;
+}
+
+impl<F, T, E> Humanized<T> for F
+where
+    F: std::future::Future<Output = std::result::Result<T, ClientError<E>>>,
+    E: serde::Serialize + std::fmt::Debug + Send + Sync + 'static,
+{
+    async fn humanized(self) -> anyhow::Result<T> {
+        match self.await {
+            Ok(value) => Ok(value),
+            Err(err) => Err(humanize_client_error(err).await),
+        }
     }
 }
 
@@ -111,9 +145,48 @@ pub struct MemoryPutResult {
     pub operation_id: Option<String>,
 }
 
+/// One file to upload: its name, the document id to store it under, and its bytes.
+pub struct FileUpload {
+    pub filename: String,
+    pub document_id: String,
+    pub content: Vec<u8>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FileRetainResult {
     pub operation_ids: Vec<String>,
+}
+
+/// Tag filter for the page tree, page search and the document list, with recall's semantics
+/// (the document list's server default `tags_match` is `any_strict`, not `any`).
+#[derive(Debug, Default)]
+pub struct PageTagFilter {
+    pub tags: Vec<String>,
+    pub tags_match: Option<types::TagsMatch>,
+    /// JSON-encoded `tag_groups`, passed through as the query param the server parses.
+    pub tag_groups: Option<String>,
+}
+
+impl PageTagFilter {
+    fn tags(&self) -> Option<&Vec<String>> {
+        (!self.tags.is_empty()).then_some(&self.tags)
+    }
+}
+
+/// How a document update changes its tags: a full replacement (`tags`), or tags added and
+/// removed while the rest stay.
+pub struct TagChange {
+    pub tags: Option<Vec<String>>,
+    pub add_tags: Option<Vec<String>>,
+    pub remove_tags: Option<Vec<String>>,
+}
+
+/// Which kind of bank an operation belongs to: memory banks and knowledge banks keep their
+/// background operations behind separate endpoints that answer with the same shapes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BankKind {
+    Memory,
+    Knowledge,
 }
 
 #[derive(Clone)]
@@ -125,12 +198,13 @@ pub struct ApiClient {
 }
 
 impl ApiClient {
-    pub fn new(base_url: String, api_key: Option<String>) -> Result<Self> {
+    pub fn new(base_url: String, api_key: Option<String>, timeout_secs: u64) -> Result<Self> {
         let runtime = std::sync::Arc::new(tokio::runtime::Runtime::new()?);
 
-        // Create HTTP client with 2-minute timeout and optional auth header
+        // Per-request timeout from the CLI config (HINDSIGHT_TIMEOUT / `timeout`, default
+        // 120s). It was a fixed 120s, which a retain against a busy LLM outlasts (#7333).
         let mut client_builder =
-            reqwest::Client::builder().timeout(std::time::Duration::from_secs(120));
+            reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
 
         client_builder = client_builder.default_headers(default_headers(api_key.as_deref())?);
 
@@ -154,6 +228,7 @@ impl ApiClient {
                 let page = self
                     .client
                     .list_banks(Some(PAGE_SIZE), Some(banks.len() as u64), None, None)
+                    .humanized()
                     .await?
                     .into_inner();
                 let fetched = page.banks.len();
@@ -167,14 +242,23 @@ impl ApiClient {
         })
     }
 
-    pub fn get_profile(
-        &self,
-        agent_id: &str,
-        _verbose: bool,
-    ) -> Result<types::BankProfileResponse> {
+    /// Look one bank up by exact id.
+    ///
+    /// The per-bank profile endpoint was retired server-side (it answers 410), so a
+    /// single bank is found by filtering the list endpoint — `q` is a substring
+    /// match, hence the exact-id check on the way out.
+    pub fn find_bank(&self, bank_id: &str, _verbose: bool) -> Result<types::BankListItem> {
         self.runtime.block_on(async {
-            let response = self.client.get_bank_profile(agent_id, None).await?;
-            Ok(response.into_inner())
+            let page = self
+                .client
+                .list_banks(Some(100), Some(0), Some(bank_id), None)
+                .humanized()
+                .await?
+                .into_inner();
+            page.banks
+                .into_iter()
+                .find(|bank| bank.bank_id == bank_id)
+                .ok_or_else(|| anyhow::anyhow!("Bank '{}' not found", bank_id))
         })
     }
 
@@ -182,7 +266,11 @@ impl ApiClient {
         self.runtime.block_on(async {
             // Third arg is the `refresh` query param (force fresh stats); the CLI
             // always reads the cached value, so pass None.
-            let response = self.client.get_agent_stats(agent_id, None, None).await?;
+            let response = self
+                .client
+                .get_agent_stats(agent_id, None, None)
+                .humanized()
+                .await?;
             let value = response.into_inner();
             // Convert to JSON Value first, then parse into our type
             let json_value = serde_json::to_value(&value)?;
@@ -208,26 +296,7 @@ impl ApiClient {
             let response = self
                 .client
                 .create_or_update_bank(agent_id, None, &request)
-                .await?;
-            Ok(response.into_inner())
-        })
-    }
-
-    pub fn add_background(
-        &self,
-        agent_id: &str,
-        content: &str,
-        update_disposition: bool,
-        _verbose: bool,
-    ) -> Result<types::BackgroundResponse> {
-        self.runtime.block_on(async {
-            let request = types::AddBackgroundRequest {
-                content: content.to_string(),
-                update_disposition,
-            };
-            let response = self
-                .client
-                .add_bank_background(agent_id, None, &request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -246,10 +315,11 @@ impl ApiClient {
             );
         }
         self.runtime.block_on(async {
-            let response = match self.client.recall_memories(agent_id, None, request).await {
-                Ok(r) => r,
-                Err(e) => return Err(humanize_client_error(e).await),
-            };
+            let response = self
+                .client
+                .recall_memories(agent_id, None, request)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -261,10 +331,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::ReflectResponse> {
         self.runtime.block_on(async {
-            let response = match self.client.reflect(agent_id, None, request).await {
-                Ok(r) => r,
-                Err(e) => return Err(humanize_client_error(e).await),
-            };
+            let response = self
+                .client
+                .reflect(agent_id, None, request)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -277,10 +348,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<MemoryPutResult> {
         self.runtime.block_on(async {
-            let response = match self.client.retain_memories(agent_id, None, request).await {
-                Ok(r) => r,
-                Err(e) => return Err(humanize_client_error(e).await),
-            };
+            let response = self
+                .client
+                .retain_memories(agent_id, None, request)
+                .humanized()
+                .await?;
             let result = response.into_inner();
             Ok(MemoryPutResult {
                 success: result.success,
@@ -297,7 +369,7 @@ impl ApiClient {
     pub fn file_retain(
         &self,
         bank_id: &str,
-        files: Vec<(String, Vec<u8>)>,
+        files: Vec<FileUpload>,
         context: Option<String>,
         strategy: Option<String>,
         verbose: bool,
@@ -310,7 +382,7 @@ impl ApiClient {
 
             let files_metadata: Vec<serde_json::Value> = files
                 .iter()
-                .map(|(name, _)| {
+                .map(|file| {
                     let mut meta = serde_json::json!({});
                     if let Some(ctx) = &context {
                         meta["context"] = serde_json::Value::String(ctx.clone());
@@ -318,13 +390,7 @@ impl ApiClient {
                     if let Some(strat) = &strategy {
                         meta["strategy"] = serde_json::Value::String(strat.clone());
                     }
-                    // Use filename stem as document_id for deduplication
-                    if let Some(stem) = std::path::Path::new(name)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                    {
-                        meta["document_id"] = serde_json::Value::String(stem.to_string());
-                    }
+                    meta["document_id"] = serde_json::Value::String(file.document_id.clone());
                     meta
                 })
                 .collect();
@@ -336,9 +402,9 @@ impl ApiClient {
             let mut form =
                 reqwest::multipart::Form::new().text("request", request_json.to_string());
 
-            for (filename, content) in files {
-                let part = reqwest::multipart::Part::bytes(content)
-                    .file_name(filename)
+            for file in files {
+                let part = reqwest::multipart::Part::bytes(file.content)
+                    .file_name(file.filename)
                     .mime_str("application/octet-stream")?;
                 form = form.part("files", part);
             }
@@ -373,6 +439,7 @@ impl ApiClient {
                 let response = self
                     .client
                     .list_operations(agent_id, None, None, None, None, None, None)
+                    .humanized()
                     .await?;
                 let ops = response.into_inner();
 
@@ -437,6 +504,7 @@ impl ApiClient {
             let response = self
                 .client
                 .clear_bank_memories(agent_id, None, Some(fact_type))
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -448,6 +516,8 @@ impl ApiClient {
         q: Option<&str>,
         limit: Option<i32>,
         offset: Option<i32>,
+        cursor: Option<&str>,
+        filter: &PageTagFilter,
         _verbose: bool,
     ) -> Result<types::ListDocumentsResponse> {
         self.runtime.block_on(async {
@@ -455,13 +525,19 @@ impl ApiClient {
                 .client
                 .list_documents(
                     agent_id,
+                    cursor,
+                    None, // end_date
                     limit.map(|l| l as u64),
                     offset.map(|o| o as u64),
                     q,
-                    None,
-                    None,
-                    None,
+                    None, // start_date
+                    filter.tag_groups.as_deref(),
+                    filter.tags(),
+                    filter.tags_match.clone(),
+                    None, // time_field
+                    None, // authorization
                 )
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -477,6 +553,30 @@ impl ApiClient {
             let response = self
                 .client
                 .get_document(agent_id, document_id, None)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn get_document_history(
+        &self,
+        agent_id: &str,
+        document_id: &str,
+        limit: i32,
+        offset: i32,
+    ) -> Result<types::DocumentHistoryResponse> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .get_document_history(
+                    agent_id,
+                    document_id,
+                    std::num::NonZeroU64::new(limit.max(1) as u64),
+                    Some(offset as u64),
+                    None, // authorization
+                )
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -492,6 +592,7 @@ impl ApiClient {
             let response = self
                 .client
                 .delete_document(agent_id, document_id, None)
+                .humanized()
                 .await?;
             let value = response.into_inner();
             // Convert typed response to DeleteResponse
@@ -503,12 +604,29 @@ impl ApiClient {
         })
     }
 
-    pub fn list_operations(&self, agent_id: &str, _verbose: bool) -> Result<OperationsResponse> {
+    pub fn list_operations(
+        &self,
+        agent_id: &str,
+        kind: BankKind,
+        _verbose: bool,
+    ) -> Result<OperationsResponse> {
         self.runtime.block_on(async {
-            let response = self
-                .client
-                .list_operations(agent_id, None, None, None, None, None, None)
-                .await?;
+            let response = match kind {
+                BankKind::Memory => {
+                    self.client
+                        .list_operations(agent_id, None, None, None, None, None, None)
+                        .humanized()
+                        .await?
+                }
+                BankKind::Knowledge => {
+                    self.client
+                        .list_knowledge_bank_operations(
+                            agent_id, None, None, None, None, None, None,
+                        )
+                        .humanized()
+                        .await?
+                }
+            };
             let value = response.into_inner();
             // Convert to JSON Value first, then parse into our type
             let json_value = serde_json::to_value(&value)?;
@@ -521,13 +639,24 @@ impl ApiClient {
         &self,
         agent_id: &str,
         operation_id: &str,
+        kind: BankKind,
         _verbose: bool,
     ) -> Result<types::DeleteResponse> {
         self.runtime.block_on(async {
-            let response = self
-                .client
-                .cancel_operation(agent_id, operation_id, None)
-                .await?;
+            let response = match kind {
+                BankKind::Memory => {
+                    self.client
+                        .cancel_operation(agent_id, operation_id, None)
+                        .humanized()
+                        .await?
+                }
+                BankKind::Knowledge => {
+                    self.client
+                        .cancel_knowledge_bank_operation(agent_id, operation_id, None)
+                        .humanized()
+                        .await?
+                }
+            };
             let value = response.into_inner();
             // Convert typed response to DeleteResponse
             Ok(types::DeleteResponse {
@@ -554,16 +683,20 @@ impl ApiClient {
                     bank_id,
                     None, // consolidation_state
                     None, // document_id
+                    None, // end_date
                     None, // entity_id
                     limit.map(|l| l as u64),
                     offset.map(|o| o as u64),
                     q,
+                    None, // start_date
                     None, // state
                     None, // tags
                     None, // tags_match
+                    None, // time_field
                     type_filter,
                     None, // authorization
                 )
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -584,7 +717,11 @@ impl ApiClient {
                     limit.map(|l| l as u64),
                     offset.map(|o| o as u64),
                     None,
+                    None,
+                    None,
+                    None,
                 )
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -597,7 +734,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::EntityDetailResponse> {
         self.runtime.block_on(async {
-            let response = self.client.get_entity(bank_id, entity_id, None).await?;
+            let response = self
+                .client
+                .get_entity(bank_id, entity_id, None, None, None, None)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -612,6 +753,7 @@ impl ApiClient {
             let response = self
                 .client
                 .regenerate_entity_observations(bank_id, entity_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -619,7 +761,7 @@ impl ApiClient {
 
     pub fn delete_bank(&self, bank_id: &str, _verbose: bool) -> Result<types::DeleteResponse> {
         self.runtime.block_on(async {
-            let response = self.client.delete_bank(bank_id, None).await?;
+            let response = self.client.delete_bank(bank_id, None).humanized().await?;
             Ok(response.into_inner())
         })
     }
@@ -639,7 +781,52 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<serde_json::Value> {
         self.runtime.block_on(async {
-            let response = self.client.get_memory(bank_id, memory_id, None).await?;
+            let response = self
+                .client
+                .get_memory(bank_id, memory_id, None)
+                .humanized()
+                .await?;
+            Ok(serde_json::to_value(response.into_inner())?)
+        })
+    }
+
+    /// Several memory units by ID in one request: found ones keyed by ID, plus the missing IDs.
+    pub fn get_memories(
+        &self,
+        bank_id: &str,
+        ids: &[String],
+    ) -> Result<types::GetMemoryUnitsResponse> {
+        let request = types::GetMemoryUnitsRequest { ids: ids.to_vec() };
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .get_memories(bank_id, None, &request)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    /// The bank's observations as a tree of topic files, optionally for one tag scope.
+    pub fn get_observation_tree(
+        &self,
+        bank_id: &str,
+        tags: &[String],
+        tags_match: Option<types::TagsMatch>,
+    ) -> Result<types::ObservationTreeFolder> {
+        let tags = tags.to_vec();
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .get_observation_tree(
+                    bank_id,
+                    None, // tag_groups
+                    (!tags.is_empty()).then_some(&tags),
+                    tags_match,
+                    None, // authorization
+                )
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -656,6 +843,7 @@ impl ApiClient {
             let response = self
                 .client
                 .create_or_update_bank(bank_id, None, request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -668,7 +856,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::BankProfileResponse> {
         self.runtime.block_on(async {
-            let response = self.client.update_bank(bank_id, None, request).await?;
+            let response = self
+                .client
+                .update_bank(bank_id, None, request)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -687,7 +879,11 @@ impl ApiClient {
                 disposition: None,
                 ..Default::default()
             };
-            let response = self.client.update_bank(bank_id, None, &request).await?;
+            let response = self
+                .client
+                .update_bank(bank_id, None, &request)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -713,6 +909,7 @@ impl ApiClient {
                     type_filter,
                     None,
                 )
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -724,7 +921,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::BankConfigResponse> {
         self.runtime.block_on(async {
-            let response = self.client.get_bank_config(bank_id, None).await?;
+            let response = self
+                .client
+                .get_bank_config(bank_id, None)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -745,6 +946,7 @@ impl ApiClient {
             let response = self
                 .client
                 .update_bank_config(bank_id, None, &request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -756,7 +958,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::BankConfigResponse> {
         self.runtime.block_on(async {
-            let response = self.client.reset_bank_config(bank_id, None).await?;
+            let response = self
+                .client
+                .reset_bank_config(bank_id, None)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -782,6 +988,145 @@ impl ApiClient {
                     None,
                     None,
                 )
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    // --- Session Methods ---
+
+    pub fn list_sessions(
+        &self,
+        bank_id: &str,
+        q: Option<&str>,
+        limit: u64,
+        offset: u64,
+    ) -> Result<types::SessionListResponse> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                // No date window from the CLI: the endpoint takes start/end dates too.
+                .list_sessions(bank_id, None, Some(limit), Some(offset), q, None, None)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn get_session(&self, bank_id: &str, session_id: &str) -> Result<types::SessionDetail> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .get_session(bank_id, session_id, None)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn list_session_turns(
+        &self,
+        bank_id: &str,
+        session_id: &str,
+        from_seq: u64,
+        to_seq: Option<u64>,
+        limit: u64,
+    ) -> Result<types::SessionTurnsResponse> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .list_session_turns(
+                    bank_id,
+                    session_id,
+                    std::num::NonZeroU64::new(from_seq),
+                    std::num::NonZeroU64::new(limit),
+                    to_seq.and_then(std::num::NonZeroU64::new),
+                    None,
+                )
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_sessions(
+        &self,
+        bank_id: &str,
+        q: &str,
+        session_ids: Option<&Vec<String>>,
+        start_date: Option<&chrono::DateTime<chrono::Utc>>,
+        end_date: Option<&chrono::DateTime<chrono::Utc>>,
+        role: Option<types::SearchSessionsRole>,
+        limit: u64,
+    ) -> Result<types::SessionSearchResponse> {
+        let q: types::Q = q
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid query '{}': {}", q, e))?;
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .search_sessions(
+                    bank_id,
+                    end_date,
+                    std::num::NonZeroU64::new(limit),
+                    &q,
+                    role,
+                    session_ids,
+                    start_date,
+                    None,
+                )
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn update_session(
+        &self,
+        bank_id: &str,
+        session_id: &str,
+        body: serde_json::Value,
+    ) -> Result<types::SessionSummary> {
+        let request: types::SessionUpdateRequest = serde_json::from_value(body)?;
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .update_session(bank_id, session_id, None, &request)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    /// `body` is the request as JSON (events and options): the events come from the command line or a file.
+    pub fn append_session(
+        &self,
+        bank_id: &str,
+        session_id: &str,
+        body: serde_json::Value,
+    ) -> Result<types::SessionAppendResponse> {
+        let request: types::SessionAppendRequest = serde_json::from_value(body)?;
+        let session: types::SessionId = session_id
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid session id '{}': {}", session_id, e))?;
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .append_session(bank_id, &session, None, &request)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn delete_session(&self, bank_id: &str, session_id: &str) -> Result<types::DeleteResponse> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .delete_session(bank_id, session_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -791,7 +1136,7 @@ impl ApiClient {
 
     pub fn get_chunk(&self, chunk_id: &str, _verbose: bool) -> Result<types::ChunkResponse> {
         self.runtime.block_on(async {
-            let response = self.client.get_chunk(chunk_id, None).await?;
+            let response = self.client.get_chunk(chunk_id, None).humanized().await?;
             Ok(response.into_inner())
         })
     }
@@ -802,13 +1147,24 @@ impl ApiClient {
         &self,
         bank_id: &str,
         operation_id: &str,
+        kind: BankKind,
         _verbose: bool,
     ) -> Result<types::OperationStatusResponse> {
         self.runtime.block_on(async {
-            let response = self
-                .client
-                .get_operation_status(bank_id, operation_id, None, None)
-                .await?;
+            let response = match kind {
+                BankKind::Memory => {
+                    self.client
+                        .get_operation_status(bank_id, operation_id, None, None)
+                        .humanized()
+                        .await?
+                }
+                BankKind::Knowledge => {
+                    self.client
+                        .get_knowledge_bank_operation(bank_id, operation_id, None, None)
+                        .humanized()
+                        .await?
+                }
+            };
             Ok(response.into_inner())
         })
     }
@@ -817,14 +1173,18 @@ impl ApiClient {
 
     pub fn health(&self, _verbose: bool) -> Result<serde_json::Value> {
         self.runtime.block_on(async {
-            let response = self.client.health_endpoint_health_get().await?;
+            let response = self.client.health_endpoint_health_get().humanized().await?;
             Ok(response.into_inner())
         })
     }
 
     pub fn metrics(&self, _verbose: bool) -> Result<serde_json::Value> {
         self.runtime.block_on(async {
-            let response = self.client.metrics_endpoint_metrics_get().await?;
+            let response = self
+                .client
+                .metrics_endpoint_metrics_get()
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -834,12 +1194,32 @@ impl ApiClient {
     pub fn list_mental_models(
         &self,
         bank_id: &str,
-        _verbose: bool,
+        verbose: bool,
     ) -> Result<types::MentalModelListResponse> {
+        // The endpoint defaults to `metadata`, which omits the content this
+        // command previews (and that scripts read out of `--output json`), so
+        // ask for it explicitly. `--verbose` additionally pulls the heavyweight
+        // reflect_response provenance chains.
+        let detail = if verbose {
+            types::Detail::Full
+        } else {
+            types::Detail::Content
+        };
         self.runtime.block_on(async {
             let response = self
                 .client
-                .list_mental_models(bank_id, None, None, None, None, None, None)
+                .list_mental_models(
+                    bank_id,
+                    Some(detail),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -855,6 +1235,7 @@ impl ApiClient {
             let response = self
                 .client
                 .get_mental_model(bank_id, mental_model_id, None, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -870,6 +1251,7 @@ impl ApiClient {
             let response = self
                 .client
                 .create_mental_model(bank_id, None, request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -886,6 +1268,7 @@ impl ApiClient {
             let response = self
                 .client
                 .update_mental_model(bank_id, mental_model_id, None, request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -901,6 +1284,7 @@ impl ApiClient {
             let response = self
                 .client
                 .delete_mental_model(bank_id, mental_model_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -910,12 +1294,18 @@ impl ApiClient {
         &self,
         bank_id: &str,
         mental_model_id: &str,
+        full: bool,
         _verbose: bool,
     ) -> Result<types::AsyncOperationSubmitResponse> {
+        // `full` forces a one-off full refresh; the model's stored mode is untouched.
+        let body = types::RefreshMentalModelRequest {
+            mode: full.then(|| "full".to_string()),
+        };
         self.runtime.block_on(async {
             let response = self
                 .client
-                .refresh_mental_model(bank_id, mental_model_id, None)
+                .refresh_mental_model(bank_id, mental_model_id, None, &body)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -931,6 +1321,7 @@ impl ApiClient {
             let response = self
                 .client
                 .dry_run_refresh_mental_model(bank_id, mental_model_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -946,102 +1337,160 @@ impl ApiClient {
             let response = self
                 .client
                 .get_mental_model_history(bank_id, mental_model_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
     }
 
-    // --- Knowledge Base Methods ---
+    // --- Pages Methods ---
 
-    pub fn get_knowledge_base_tree(
+    pub fn get_page_tree(
         &self,
         bank_id: &str,
+        filter: &PageTagFilter,
         _verbose: bool,
-    ) -> Result<types::KnowledgeTreeResponse> {
+    ) -> Result<types::PageTreeResponse> {
         self.runtime.block_on(async {
-            let response = self.client.get_knowledge_base_tree(bank_id, None).await?;
+            let response = self
+                .client
+                .get_page_tree(
+                    bank_id,
+                    // Server default (metadata): the tree view shows each page's staleness.
+                    None,
+                    filter.tag_groups.as_deref(),
+                    filter.tags(),
+                    filter.tags_match.clone(),
+                    None,
+                )
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
 
-    pub fn create_knowledge_folder(
+    pub fn create_page_folder(
         &self,
         bank_id: &str,
         request: &types::CreateFolderRequest,
         _verbose: bool,
-    ) -> Result<types::KnowledgeNode> {
+    ) -> Result<types::PageNode> {
         self.runtime.block_on(async {
             let response = self
                 .client
-                .create_knowledge_folder(bank_id, None, request)
+                .create_page_folder(bank_id, None, request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
     }
 
-    pub fn create_knowledge_page(
+    pub fn create_page(
         &self,
         bank_id: &str,
         request: &types::CreatePageRequest,
         _verbose: bool,
-    ) -> Result<types::CreateKnowledgePageResponse> {
+    ) -> Result<types::CreatePageResponse> {
         self.runtime.block_on(async {
             let response = self
                 .client
-                .create_knowledge_page(bank_id, None, request)
+                .create_page(bank_id, None, request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
     }
 
-    pub fn get_knowledge_page(
+    pub fn get_page(
         &self,
         bank_id: &str,
         page_id: &str,
         _verbose: bool,
-    ) -> Result<types::KnowledgePageResponse> {
+    ) -> Result<types::PageResponse> {
         self.runtime.block_on(async {
             let response = self
                 .client
-                .get_knowledge_page(bank_id, page_id, None)
+                .get_page(bank_id, page_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
     }
 
-    pub fn search_knowledge_base(
+    pub fn search_pages(
         &self,
         bank_id: &str,
         query: &types::Q,
         limit: Option<std::num::NonZeroU64>,
+        filter: &PageTagFilter,
+        min_scores: Option<&str>,
         _verbose: bool,
-    ) -> Result<types::KnowledgePageSearchResponse> {
+    ) -> Result<types::PageSearchResponse> {
         self.runtime.block_on(async {
             let response = self
                 .client
-                .search_knowledge_base(bank_id, limit, query, None)
+                .search_pages(
+                    bank_id,
+                    limit,
+                    min_scores,
+                    query,
+                    filter.tag_groups.as_deref(),
+                    filter.tags(),
+                    filter.tags_match.clone(),
+                    None,
+                )
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
     }
 
-    pub fn update_knowledge_node(
+    pub fn search_mental_models(
+        &self,
+        bank_id: &str,
+        query: &types::Q,
+        limit: Option<std::num::NonZeroU64>,
+        filter: &PageTagFilter,
+        min_scores: Option<&str>,
+        _verbose: bool,
+    ) -> Result<types::MentalModelSearchResponse> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .search_mental_models(
+                    bank_id,
+                    limit,
+                    min_scores,
+                    query,
+                    filter.tag_groups.as_deref(),
+                    filter.tags(),
+                    filter.tags_match.clone(),
+                    None,
+                )
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn update_page_node(
         &self,
         bank_id: &str,
         node_id: &str,
         request: &types::UpdateNodeRequest,
         _verbose: bool,
-    ) -> Result<types::KnowledgeNode> {
+    ) -> Result<types::PageNode> {
         self.runtime.block_on(async {
             let response = self
                 .client
-                .update_knowledge_node(bank_id, node_id, None, request)
+                .update_page_node(bank_id, node_id, None, request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
     }
 
-    pub fn delete_knowledge_node(
+    pub fn delete_page_node(
         &self,
         bank_id: &str,
         node_id: &str,
@@ -1050,19 +1499,16 @@ impl ApiClient {
         self.runtime.block_on(async {
             let response = self
                 .client
-                .delete_knowledge_node(bank_id, node_id, None)
+                .delete_page_node(bank_id, node_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
     }
 
-    pub fn export_knowledge_base(
-        &self,
-        bank_id: &str,
-        _verbose: bool,
-    ) -> Result<types::KnowledgePageBundleResponse> {
+    pub fn export_pages(&self, bank_id: &str, _verbose: bool) -> Result<types::PageBundleResponse> {
         self.runtime.block_on(async {
-            let response = self.client.export_knowledge_base(bank_id, None).await?;
+            let response = self.client.export_pages(bank_id, None).humanized().await?;
             Ok(response.into_inner())
         })
     }
@@ -1078,6 +1524,7 @@ impl ApiClient {
             let response = self
                 .client
                 .list_directives(bank_id, None, None, None, None, None, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1093,6 +1540,7 @@ impl ApiClient {
             let response = self
                 .client
                 .get_directive(bank_id, directive_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1105,7 +1553,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::DirectiveResponse> {
         self.runtime.block_on(async {
-            let response = self.client.create_directive(bank_id, None, request).await?;
+            let response = self
+                .client
+                .create_directive(bank_id, None, request)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -1121,6 +1573,7 @@ impl ApiClient {
             let response = self
                 .client
                 .update_directive(bank_id, directive_id, None, request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1136,6 +1589,80 @@ impl ApiClient {
             let response = self
                 .client
                 .delete_directive(bank_id, directive_id, None)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    // --- Bank Alias Methods ---
+
+    pub fn list_bank_aliases(
+        &self,
+        bank_id: &str,
+        _verbose: bool,
+    ) -> Result<types::BankAliasesResponse> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .list_bank_aliases(bank_id, None)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn create_bank_alias(
+        &self,
+        bank_id: &str,
+        alias: &str,
+        _verbose: bool,
+    ) -> Result<types::BankAliasesResponse> {
+        self.runtime.block_on(async {
+            let request = types::CreateBankAliasRequest {
+                alias: alias.to_string(),
+                // Added separately with `alias primary`, so creating one never
+                // silently changes which id the bank is displayed under.
+                primary: false,
+            };
+            let response = self
+                .client
+                .create_bank_alias(bank_id, None, &request)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn set_bank_alias_primary(
+        &self,
+        bank_id: &str,
+        alias: &str,
+        primary: bool,
+        _verbose: bool,
+    ) -> Result<types::BankAliasesResponse> {
+        self.runtime.block_on(async {
+            let request = types::SetBankAliasPrimaryRequest { primary };
+            let response = self
+                .client
+                .set_bank_alias_primary(bank_id, alias, None, &request)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn delete_bank_alias(
+        &self,
+        bank_id: &str,
+        alias: &str,
+        _verbose: bool,
+    ) -> Result<types::BankAliasesResponse> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .delete_bank_alias(bank_id, alias, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1153,6 +1680,7 @@ impl ApiClient {
             let response = self
                 .client
                 .trigger_consolidation(bank_id, None, &body)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1164,7 +1692,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::DeleteResponse> {
         self.runtime.block_on(async {
-            let response = self.client.clear_observations(bank_id, None).await?;
+            let response = self
+                .client
+                .clear_observations(bank_id, None)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -1173,7 +1705,7 @@ impl ApiClient {
 
     pub fn get_version(&self, _verbose: bool) -> Result<types::VersionResponse> {
         self.runtime.block_on(async {
-            let response = self.client.get_version().await?;
+            let response = self.client.get_version().humanized().await?;
             Ok(response.into_inner())
         })
     }
@@ -1193,7 +1725,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::WebhookListResponse> {
         self.runtime.block_on(async {
-            let response = self.client.list_webhooks(bank_id, None).await?;
+            let response = self
+                .client
+                .list_webhooks(bank_id, None, None, None)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -1205,7 +1741,11 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::WebhookResponse> {
         self.runtime.block_on(async {
-            let response = self.client.create_webhook(bank_id, None, request).await?;
+            let response = self
+                .client
+                .create_webhook(bank_id, None, request)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
@@ -1221,6 +1761,7 @@ impl ApiClient {
             let response = self
                 .client
                 .update_webhook(bank_id, webhook_id, None, request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1236,6 +1777,7 @@ impl ApiClient {
             let response = self
                 .client
                 .delete_webhook(bank_id, webhook_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1249,10 +1791,15 @@ impl ApiClient {
         limit: Option<i64>,
         _verbose: bool,
     ) -> Result<types::WebhookDeliveryListResponse> {
+        // The API takes a limit of at least 1; zero or negative falls back to its default.
+        let limit_nz = limit
+            .and_then(|l| u64::try_from(l).ok())
+            .and_then(std::num::NonZeroU64::new);
         self.runtime.block_on(async {
             let response = self
                 .client
-                .list_webhook_deliveries(bank_id, webhook_id, cursor, limit, None)
+                .list_webhook_deliveries(bank_id, webhook_id, cursor, limit_nz, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1278,6 +1825,23 @@ impl ApiClient {
                 .list_audit_logs(
                     bank_id, action, end_date, limit_nz, offset, start_date, transport, None,
                 )
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    pub fn get_audit_log(
+        &self,
+        bank_id: &str,
+        log_id: &str,
+        _verbose: bool,
+    ) -> Result<types::AuditLogEntry> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .get_audit_log(bank_id, log_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1294,6 +1858,7 @@ impl ApiClient {
             let response = self
                 .client
                 .audit_log_stats(bank_id, action, period, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1303,7 +1868,7 @@ impl ApiClient {
 
     pub fn get_bank_template_schema(&self, _verbose: bool) -> Result<serde_json::Value> {
         self.runtime.block_on(async {
-            let response = self.client.get_bank_template_schema().await?;
+            let response = self.client.get_bank_template_schema().humanized().await?;
             Ok(response.into_inner())
         })
     }
@@ -1314,14 +1879,20 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::BankTemplateManifest> {
         self.runtime.block_on(async {
-            let response = self.client.export_bank_template(bank_id, None).await?;
+            let response = self
+                .client
+                .export_bank_template(bank_id, None)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
 
-    /// Import a bank template manifest. The OpenAPI spec does not declare a
-    /// request body for this endpoint, so the progenitor-generated client does
-    /// not expose one — we POST the manifest JSON via raw HTTP instead.
+    /// Import a bank template manifest via the JSON endpoint.
+    ///
+    /// The CLI keeps using its direct HTTP path here so it can accept the
+    /// manifest as an untyped JSON value; the generated Rust client now also
+    /// exposes the typed request body from the OpenAPI schema.
     pub fn import_bank_template(
         &self,
         bank_id: &str,
@@ -1354,14 +1925,39 @@ impl ApiClient {
         &self,
         bank_id: &str,
         document_id: &str,
-        tags: Option<Vec<String>>,
+        tag_change: TagChange,
+        observation_scopes: Option<serde_json::Value>,
         _verbose: bool,
     ) -> Result<types::UpdateDocumentResponse> {
         self.runtime.block_on(async {
-            let request = types::UpdateDocumentRequest { tags };
+            // Through serde so the CLI does not depend on the generated union's variant names.
+            let request: types::UpdateDocumentRequest =
+                serde_json::from_value(serde_json::json!({
+                    "tags": tag_change.tags,
+                    "add_tags": tag_change.add_tags,
+                    "remove_tags": tag_change.remove_tags,
+                    "observation_scopes": observation_scopes,
+                }))?;
             let response = self
                 .client
                 .update_document(bank_id, document_id, None, &request)
+                .humanized()
+                .await?;
+            Ok(response.into_inner())
+        })
+    }
+
+    /// Bulk document delete: a dry-run preview (counts) or a queued background operation.
+    pub fn delete_documents(
+        &self,
+        bank_id: &str,
+        request: &types::DeleteDocumentsRequest,
+    ) -> Result<types::DeleteDocumentsResponse> {
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .delete_documents(bank_id, None, request)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1379,6 +1975,7 @@ impl ApiClient {
             let response = self
                 .client
                 .get_observation_history(bank_id, memory_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1394,6 +1991,7 @@ impl ApiClient {
             let response = self
                 .client
                 .clear_memory_observations(bank_id, memory_id, None)
+                .humanized()
                 .await?;
             Ok(response.into_inner())
         })
@@ -1405,13 +2003,24 @@ impl ApiClient {
         &self,
         bank_id: &str,
         operation_id: &str,
+        kind: BankKind,
         _verbose: bool,
     ) -> Result<types::RetryOperationResponse> {
         self.runtime.block_on(async {
-            let response = self
-                .client
-                .retry_operation(bank_id, operation_id, None)
-                .await?;
+            let response = match kind {
+                BankKind::Memory => {
+                    self.client
+                        .retry_operation(bank_id, operation_id, None)
+                        .humanized()
+                        .await?
+                }
+                BankKind::Knowledge => {
+                    self.client
+                        .retry_knowledge_bank_operation(bank_id, operation_id, None)
+                        .humanized()
+                        .await?
+                }
+            };
             Ok(response.into_inner())
         })
     }
@@ -1420,13 +2029,24 @@ impl ApiClient {
         &self,
         bank_id: &str,
         operation_id: &str,
+        kind: BankKind,
         _verbose: bool,
     ) -> Result<types::DeleteOperationResponse> {
         self.runtime.block_on(async {
-            let response = self
-                .client
-                .delete_operation(bank_id, operation_id, None)
-                .await?;
+            let response = match kind {
+                BankKind::Memory => {
+                    self.client
+                        .delete_operation(bank_id, operation_id, None)
+                        .humanized()
+                        .await?
+                }
+                BankKind::Knowledge => {
+                    self.client
+                        .delete_knowledge_bank_operation(bank_id, operation_id, None)
+                        .humanized()
+                        .await?
+                }
+            };
             Ok(response.into_inner())
         })
     }
@@ -1439,40 +2059,360 @@ impl ApiClient {
         _verbose: bool,
     ) -> Result<types::RecoverConsolidationResponse> {
         self.runtime.block_on(async {
-            let response = self.client.recover_consolidation(bank_id, None).await?;
+            let response = self
+                .client
+                .recover_consolidation(bank_id, None)
+                .humanized()
+                .await?;
             Ok(response.into_inner())
         })
     }
 
     // --- Bank Disposition ---
 
-    pub fn update_bank_disposition(
+    /// Disposition traits are bank configuration; there is no profile endpoint.
+    pub fn set_bank_disposition(
         &self,
         bank_id: &str,
         skepticism: u64,
         literalism: u64,
         empathy: u64,
-        _verbose: bool,
-    ) -> Result<types::BankProfileResponse> {
+        verbose: bool,
+    ) -> Result<types::BankConfigResponse> {
+        let updates = std::collections::HashMap::from([
+            ("disposition_skepticism".to_string(), skepticism.into()),
+            ("disposition_literalism".to_string(), literalism.into()),
+            ("disposition_empathy".to_string(), empathy.into()),
+        ]);
+        self.update_bank_config(bank_id, updates, verbose)
+    }
+}
+
+// --- Knowledge banks ---
+//
+// Each method is named after the operation it calls, so the CLI coverage check finds the three
+// that bypass the generated client (multipart upload and the two byte downloads, which progenitor
+// does not model).
+
+/// A knowledge bank upload or download can be far bigger than any JSON call, so it gets its own
+/// deadline instead of the client's 2 minutes.
+const KB_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Options for one file of a knowledge bank file ingest.
+#[derive(Debug, Default, Serialize)]
+pub struct KnowledgeFileOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+}
+
+impl ApiClient {
+    pub fn list_knowledge_banks(
+        &self,
+        q: Option<&str>,
+        limit: u64,
+        offset: u64,
+    ) -> Result<types::KnowledgeBankListResponse> {
         self.runtime.block_on(async {
-            let to_nz = |v: u64| -> Result<std::num::NonZeroU64> {
-                std::num::NonZeroU64::new(v)
-                    .ok_or_else(|| anyhow::anyhow!("disposition traits must be 1-5"))
-            };
-            let request = types::UpdateDispositionRequest {
-                disposition: types::DispositionTraits {
-                    skepticism: to_nz(skepticism)?,
-                    literalism: to_nz(literalism)?,
-                    empathy: to_nz(empathy)?,
-                },
-            };
-            let response = self
+            Ok(self
                 .client
-                .update_bank_disposition(bank_id, None, &request)
-                .await?;
-            Ok(response.into_inner())
+                .list_knowledge_banks(Some(limit), Some(offset), q, None)
+                .humanized()
+                .await?
+                .into_inner())
         })
     }
+
+    pub fn create_knowledge_bank(&self, bank_id: &str) -> Result<types::KnowledgeBankResponse> {
+        let body = types::CreateKnowledgeBankRequest {
+            bank_id: bank_id.to_string(),
+        };
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .create_knowledge_bank(None, &body)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    pub fn get_knowledge_bank(&self, bank_id: &str) -> Result<types::KnowledgeBankResponse> {
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .get_knowledge_bank(bank_id, None)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    pub fn delete_knowledge_bank(&self, bank_id: &str) -> Result<types::KnowledgeDeletedResponse> {
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .delete_knowledge_bank(bank_id, None)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    pub fn get_knowledge_bank_config(
+        &self,
+        bank_id: &str,
+    ) -> Result<types::KnowledgeBankConfigResponse> {
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .get_knowledge_bank_config(bank_id, None)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    pub fn update_knowledge_bank_config(
+        &self,
+        bank_id: &str,
+        updates: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<types::KnowledgeBankConfigResponse> {
+        let body = types::KnowledgeBankConfigUpdate { updates };
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .update_knowledge_bank_config(bank_id, None, &body)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    pub fn reset_knowledge_bank_config(
+        &self,
+        bank_id: &str,
+    ) -> Result<types::KnowledgeBankConfigResponse> {
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .reset_knowledge_bank_config(bank_id, None)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    /// Upload one file to a knowledge bank, streamed from disk (files can be gigabytes).
+    pub fn ingest_knowledge_files(
+        &self,
+        bank_id: &str,
+        path: &std::path::Path,
+        options: &KnowledgeFileOptions,
+        verbose: bool,
+    ) -> Result<types::KnowledgeIngestResponse> {
+        let url = format!(
+            "{}/v1/default/knowledge-banks/{}/files/ingest",
+            self.base_url, bank_id
+        );
+        let request = serde_json::json!({ "files": [options] }).to_string();
+        if verbose {
+            eprintln!("POST {} request={}", url, request);
+        }
+        self.runtime.block_on(async {
+            let form = reqwest::multipart::Form::new()
+                .text("request", request)
+                .file("files", path)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path.display(), e))?;
+            let response = self
+                .http_client
+                .post(&url)
+                .timeout(KB_TRANSFER_TIMEOUT)
+                .multipart(form)
+                .send()
+                .await?;
+            json_or_error(response).await
+        })
+    }
+
+    pub fn ingest_knowledge_texts(
+        &self,
+        bank_id: &str,
+        body: &types::KnowledgeIngestRequest,
+    ) -> Result<types::KnowledgeIngestResponse> {
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .ingest_knowledge_texts(bank_id, None, body)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    pub fn search_knowledge_bank(
+        &self,
+        bank_id: &str,
+        body: &types::KnowledgeSearchRequest,
+        verbose: bool,
+    ) -> Result<types::KnowledgeSearchResponse> {
+        if verbose {
+            eprintln!(
+                "Request body: {}",
+                serde_json::to_string_pretty(body).unwrap_or_default()
+            );
+        }
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .search_knowledge_bank(bank_id, None, body)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_knowledge_documents(
+        &self,
+        bank_id: &str,
+        q: Option<&str>,
+        status: Option<&str>,
+        media_type: Option<&str>,
+        tags: &Vec<String>,
+        limit: u64,
+        offset: u64,
+    ) -> Result<types::KnowledgeDocumentListResponse> {
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .list_knowledge_documents(
+                    bank_id,
+                    std::num::NonZeroU64::new(limit),
+                    media_type,
+                    Some(offset),
+                    q,
+                    status,
+                    (!tags.is_empty()).then_some(tags),
+                    None,
+                )
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    pub fn get_knowledge_document(
+        &self,
+        bank_id: &str,
+        document_id: &str,
+    ) -> Result<types::KnowledgeDocumentDetailResponse> {
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .get_knowledge_document(bank_id, document_id, None)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    pub fn delete_knowledge_document(
+        &self,
+        bank_id: &str,
+        document_id: &str,
+    ) -> Result<types::KnowledgeDeletedResponse> {
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .delete_knowledge_document(bank_id, document_id, None)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    pub fn list_knowledge_bank_tags(
+        &self,
+        bank_id: &str,
+        q: Option<&str>,
+        limit: u64,
+        offset: u64,
+    ) -> Result<types::KnowledgeTagsResponse> {
+        self.runtime.block_on(async {
+            Ok(self
+                .client
+                .list_knowledge_bank_tags(bank_id, Some(limit), Some(offset), q, None)
+                .humanized()
+                .await?
+                .into_inner())
+        })
+    }
+
+    /// Stream a document's original file into `out`; returns the bytes written.
+    pub fn get_knowledge_document_file(
+        &self,
+        bank_id: &str,
+        document_id: &str,
+        out: &mut dyn std::io::Write,
+    ) -> Result<u64> {
+        let url = format!(
+            "{}/v1/default/knowledge-banks/{}/documents/{}/file",
+            self.base_url, bank_id, document_id
+        );
+        self.download(&url, out)
+    }
+
+    /// Stream one passage's media (a page image, an image, an audio or video window) into `out`.
+    pub fn get_knowledge_passage_media(
+        &self,
+        bank_id: &str,
+        document_id: &str,
+        index: i64,
+        out: &mut dyn std::io::Write,
+    ) -> Result<u64> {
+        let url = format!(
+            "{}/v1/default/knowledge-banks/{}/documents/{}/passages/{}/media",
+            self.base_url, bank_id, document_id, index
+        );
+        self.download(&url, out)
+    }
+
+    fn download(&self, url: &str, out: &mut dyn std::io::Write) -> Result<u64> {
+        self.runtime.block_on(async {
+            let mut response = self
+                .http_client
+                .get(url)
+                .timeout(KB_TRANSFER_TIMEOUT)
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                anyhow::bail!("API request failed ({}): {}", status, body);
+            }
+            let mut written = 0u64;
+            while let Some(chunk) = response.chunk().await? {
+                out.write_all(&chunk)?;
+                written += chunk.len() as u64;
+            }
+            out.flush()?;
+            Ok(written)
+        })
+    }
+}
+
+async fn json_or_error<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        anyhow::bail!("API request failed ({}): {}", status, body);
+    }
+    Ok(response.json().await?)
 }
 
 // Re-export types from the generated client for use in commands

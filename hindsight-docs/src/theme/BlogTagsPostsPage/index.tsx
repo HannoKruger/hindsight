@@ -1,8 +1,10 @@
 import React from 'react';
 import Link from '@docusaurus/Link';
+import useBaseUrl from '@docusaurus/useBaseUrl';
 import Layout from '@theme/Layout';
 import type {Props} from '@theme/BlogTagsPostsPage';
 import type {PropBlogPostContent} from '@docusaurus/plugin-content-blog';
+import {useIsPublished} from '@site/src/lib/use-is-published';
 import styles from '../BlogListPage/styles.module.css';
 
 function formatDate(dateString: string): string {
@@ -13,7 +15,7 @@ function formatDate(dateString: string): string {
 function BlogCard({content}: {content: PropBlogPostContent}) {
   const {metadata, assets} = content;
   const {title, description, date, readingTime, permalink, frontMatter} = metadata;
-  const image = assets.image ?? frontMatter.image ?? '/img/blog-default.jpg';
+  const image = useBaseUrl(assets.image ?? frontMatter.image ?? '/img/blog-default.jpg');
 
   return (
     <Link to={permalink} className={styles.card}>
@@ -57,7 +59,9 @@ const TAG_LABELS: Record<string, {title: string; subtitle: string}> = {
   },
 };
 
-export default function BlogTagsPostsPage({tag, items, listMetadata}: Props): React.ReactElement {
+export default function BlogTagsPostsPage({tag, items: allItems, listMetadata}: Props): React.ReactElement {
+  const isPublished = useIsPublished();
+  const items = allItems.filter(({content}) => isPublished(content.metadata.permalink));
   const {totalPages, page, nextPage, previousPage} = listMetadata;
   const tagInfo = TAG_LABELS[tag.label] ?? {title: tag.label, subtitle: undefined};
 

@@ -57,7 +57,10 @@ from hindsight_api.engine.vector_index_health import (
 # doing that to one table outlasts any retry budget (the same storm as
 # f9cef24cb). Advisory locks are banned, so the isolation has to come from the
 # scheduler.
-pytestmark = pytest.mark.xdist_group("vector_index_reconcile")
+# memory_backend_incompatible: every test here asserts which pgvector indexes exist on
+# memory_units. A store that keeps memories outside SQL builds none, so the plans come back
+# empty by construction rather than by a bug.
+pytestmark = [pytest.mark.xdist_group("vector_index_reconcile"), pytest.mark.memory_backend_incompatible]
 
 _TEST_SCHEMA = "public"
 
@@ -164,7 +167,7 @@ async def _seed_bank(memory: MemoryEngine, request_context: RequestContext, rows
     state those tests are about.
     """
     bank_id = f"test-repair-{uuid.uuid4().hex[:8]}"
-    await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+    await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
     backend = await memory._get_backend()
     async with acquire_with_retry(backend) as conn:
@@ -214,7 +217,7 @@ async def _build_indexes_for(conn, bank_id: str) -> list[str]:
 
         await retry_with_backoff(_rebuild)
 
-    health = await vector_index_health._index_health(conn, _TEST_SCHEMA, names)
+    health = await vector_index_health._index_health(conn, _TEST_SCHEMA, names, bank_id)
     unhealthy = [name for name in names if health.get(name) is not True]
     assert not unhealthy, f"setup: these indexes were not left valid and ready: {unhealthy}"
     return names
@@ -530,7 +533,7 @@ class TestDefaultThresholdIsBackwardsCompatible:
     async def test_bank_creation_builds_all_three_indexes(self, memory: MemoryEngine, request_context: RequestContext):
         """The bank is entitled from the moment it exists, before any row lands."""
         bank_id = f"test-repair-{uuid.uuid4().hex[:8]}"
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
         backend = await memory._get_backend()
         try:
             async with acquire_with_retry(backend) as conn:
@@ -631,9 +634,13 @@ class TestReconcileMechanics:
                 names = await _expected_index_names(conn, bank_id)
                 # Recreate the FIRST expected name with the WRONG definition: a
                 # plain btree with no partial predicate. Name matches, shape does
-                # not. CONCURRENTLY so the decoy never takes ACCESS EXCLUSIVE.
+                # not. A plain build, not CONCURRENTLY (#6189): CONCURRENTLY waits out every
+                # older snapshot while holding a lock that blocks other workers' bank creates,
+                # whose own plain CREATE INDEX holds a snapshot while it waits — a deadlock
+                # this setup step cannot retry out of. A plain build takes a SHARE lock, which
+                # those builds share, and waits on no snapshot, so it has no such cycle.
                 bogus = names[0]
-                await conn.execute(f"CREATE INDEX CONCURRENTLY {bogus} ON memory_units (bank_id)")
+                await conn.execute(f"CREATE INDEX {bogus} ON memory_units (bank_id)")
                 assert not await _index_is_partial_vector(conn, bogus)
 
                 result = await _reconcile(conn, bank_id)
@@ -724,12 +731,13 @@ class TestRepairBankCommand:
         bank_id = await _seed_bank(memory, request_context, _BUILD_AT)
         backend = await memory._get_backend()
         try:
-            results = await _run_repair_bank(
+            sweep = await _run_repair_bank(
                 pg0_db_url, base_schema=_TEST_SCHEMA, schema=_TEST_SCHEMA, bank_id=bank_id, dry_run=False
             )
 
-            assert len(results) == 1
-            result = results[0]
+            assert sweep.skipped_schemas == []
+            assert len(sweep.banks) == 1
+            result = sweep.banks[0]
             assert result.failed == 0, result.failed_indexes
             assert result.created == len(_BANK_INDEX_FACT_TYPES)
 
@@ -750,21 +758,37 @@ class TestRepairBankCommand:
         assert both.exit_code == 2, both.output
 
     @pytest.mark.asyncio
-    async def test_backend_without_per_bank_indexes_is_noop(
-        self, memory: MemoryEngine, request_context: RequestContext, monkeypatch, low_threshold
+    async def test_backend_without_per_bank_indexes_skips_index_repair(
+        self, memory: MemoryEngine, request_context: RequestContext, monkeypatch, low_threshold, pg0_db_url: str
     ):
-        """AlloyDB ScaNN / Oracle keep a single global index — nothing to reconcile."""
+        """AlloyDB ScaNN keeps a single global index — nothing to reconcile, but the
+        orphan observation sweep still runs."""
         bank_id = await _seed_bank(memory, request_context, _BUILD_AT)
         backend = await memory._get_backend()
         try:
+            async with acquire_with_retry(backend) as conn:
+                # An observation citing a fact that no longer exists, as a delete that
+                # skipped the observation sweep would leave behind (#5937).
+                await conn.execute(
+                    """
+                    INSERT INTO memory_units (id, bank_id, text, fact_type, event_date, source_memory_ids,
+                                              created_at, updated_at)
+                    VALUES ($1, $2, 'orphan', 'observation', NOW(), $3, NOW(), NOW())
+                    """,
+                    uuid.uuid4(),
+                    bank_id,
+                    [uuid.uuid4()],
+                )
             monkeypatch.setattr(cli, "_vector_index_clause", lambda: None)
 
-            from typer.testing import CliRunner
+            sweep = await _run_repair_bank(
+                pg0_db_url, base_schema=_TEST_SCHEMA, schema=_TEST_SCHEMA, bank_id=bank_id, dry_run=False
+            )
 
-            runner = CliRunner()
-            result = runner.invoke(cli.app, ["repair-bank", "--all"])
-            assert result.exit_code == 0, result.output
-            assert "does not use per-bank vector indexes" in result.output
+            assert sweep.skipped_schemas == []
+            assert sweep.banks == []
+            assert sweep.banks_scanned == 1
+            assert sweep.orphan_observations == 1
 
             async with acquire_with_retry(backend) as conn:
                 for name in await _expected_index_names(conn, bank_id):
@@ -805,7 +829,7 @@ class TestRestoredBankCoverage:
         bank_id = f"test-import-{uuid.uuid4().hex[:8]}"
         backend = await memory._get_backend()
         try:
-            await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             async with acquire_with_retry(backend) as conn:
                 archive = await export_bank(conn, bank_id)
 
@@ -832,7 +856,7 @@ class TestRestoredBankCoverage:
         bank_id = f"test-import-{uuid.uuid4().hex[:8]}"
         backend = await memory._get_backend()
         try:
-            await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             async with acquire_with_retry(backend) as conn:
                 archive = await export_bank(conn, bank_id)
 
@@ -861,7 +885,7 @@ class TestRestoredBankCoverage:
         backend = await memory._get_backend()
         try:
             # Bank row first — this is the SELECT branch that #2645 fell through.
-            await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             async with acquire_with_retry(backend) as conn:
                 for name in await _expected_index_names(conn, bank_id):
                     assert not await _index_exists(conn, name)
@@ -1474,3 +1498,47 @@ class TestHandlerConnectionSource:
         backend = await memory._get_backend()
 
         assert getattr(backend, "dsn", None), "the pool's DSN must be reachable for out-of-pool DDL"
+
+
+class _RecordingConnection:
+    """Records the SQL the admin connection runs on open; one extension sits in a stranded schema."""
+
+    def __init__(self) -> None:
+        self.executed: list[str] = []
+
+    async def set_type_codec(self, *args, **kwargs) -> None:
+        pass
+
+    async def fetch(self, sql: str, *args):
+        return [("extensions",)]
+
+    async def execute(self, sql: str, *args) -> str:
+        self.executed.append(sql)
+        return "SET"
+
+
+@pytest.mark.parametrize("extension", ["vchord", "native"])
+async def test_admin_connection_puts_vchord_schemas_on_search_path(monkeypatch, extension):
+    """repair-bank re-tokenizes observations with vchord's tokenize(), which lives in
+    tokenizer_catalog. The admin connection must add those schemas (and any stranded
+    extension schema) before any command runs, or the rebuild fails with
+    "function tokenize(...) does not exist" (#7331). Other backends keep the role's path."""
+    conn = _RecordingConnection()
+
+    async def fake_connect(url):
+        return conn
+
+    async def fake_resolve(url):
+        return url
+
+    monkeypatch.setattr(cli.asyncpg, "connect", fake_connect)
+    monkeypatch.setattr(cli, "resolve_database_url", fake_resolve)
+    monkeypatch.setattr(cli, "get_config", lambda: type("C", (), {"text_search_extension": extension})())
+
+    assert await cli._admin_connect("postgresql://unused") is conn
+    if extension == "vchord":
+        assert conn.executed == [
+            'SET search_path TO "$user", "public", "bm25_catalog", "tokenizer_catalog", "extensions"'
+        ]
+    else:
+        assert conn.executed == []

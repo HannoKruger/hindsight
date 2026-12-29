@@ -29,22 +29,25 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Default `User-Agent` header sent on every request unless overridden.
 pub const DEFAULT_USER_AGENT: &str = concat!("hindsight-client-rust/", env!("CARGO_PKG_VERSION"));
 
-/// Build a [`reqwest::Client`] with the given `User-Agent` header.
+/// Build a [`reqwest::Client`] whose `User-Agent` is `user_agent` followed by
+/// [`DEFAULT_USER_AGENT`] (e.g. `"hindsight-cli/0.6.2 hindsight-client-rust/0.6.2"`).
 ///
-/// Integrations should use this to identify themselves (e.g.
-/// `"hindsight-cli/0.6.2"`) so self-hosted deployments behind Cloudflare or
-/// other UA-based filters accept the traffic. Pass the resulting client to
-/// [`Client::new_with_client`].
+/// Integrations should use this to identify themselves, so self-hosted
+/// deployments behind Cloudflare or other UA-based filters accept the traffic
+/// and the server still learns the client version. Pass the resulting client
+/// to [`Client::new_with_client`].
 pub fn reqwest_client_with_user_agent(
     user_agent: impl Into<String>,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder().user_agent(user_agent.into()).build()
+    build_reqwest_client(prefixed_user_agent(&user_agent.into()))
 }
 
-/// Construct a [`Client`] with a custom `User-Agent` header.
-///
-/// Equivalent to [`Client::new`] but sets the UA string. Use this instead of
-/// the bare `Client::new` when pointing at a hosted Hindsight deployment.
+fn build_reqwest_client(user_agent: String) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder().user_agent(user_agent).build()
+}
+
+/// Construct a [`Client`] with a caller `User-Agent`, prefixed as in
+/// [`reqwest_client_with_user_agent`].
 pub fn client_with_user_agent(
     base_url: &str,
     user_agent: impl Into<String>,
@@ -53,17 +56,30 @@ pub fn client_with_user_agent(
     Ok(Client::new_with_client(base_url, http))
 }
 
+fn prefixed_user_agent(user_agent: &str) -> String {
+    format!("{user_agent} {DEFAULT_USER_AGENT}")
+}
+
 /// Construct a [`Client`] with the default Hindsight `User-Agent`.
 ///
 /// Prefer this over `Client::new` — the bare `Client::new` uses reqwest's
 /// default UA which is blocked by some reverse proxies (e.g. Cloudflare).
 pub fn default_client(base_url: &str) -> Result<Client, reqwest::Error> {
-    client_with_user_agent(base_url, DEFAULT_USER_AGENT)
+    let http = build_reqwest_client(DEFAULT_USER_AGENT.to_string())?;
+    Ok(Client::new_with_client(base_url, http))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_caller_user_agent_keeps_client_version() {
+        assert_eq!(
+            prefixed_user_agent("hindsight-test/1.2.3"),
+            format!("hindsight-test/1.2.3 {DEFAULT_USER_AGENT}")
+        );
+    }
 
     #[test]
     fn test_client_creation() {
@@ -72,14 +88,78 @@ mod tests {
         assert!(true);
     }
 
+    /// Same-titled inline enums used to collapse into one generated type (see
+    /// `dedupe_inline_enum_titles` in build.rs), so these schema-valid values
+    /// failed to decode.
+    #[test]
+    fn test_same_titled_enums_keep_their_own_values() {
+        let details: types::RefreshMentalModelOperationDetails = serde_json::from_value(serde_json::json!({
+            "operation_type": "refresh_mental_model",
+            "outcome": "refresh_failed_error",
+            "failure_reason": "unexpected_error",
+        }))
+        .expect("refresh_failed_error is a documented outcome");
+        assert_eq!(details.outcome.to_string(), "refresh_failed_error");
+
+        let block: types::PromptBlockModel = serde_json::from_value(serde_json::json!({
+            "text": "t", "source": "config", "kind": "text",
+        }))
+        .expect("text is a documented prompt block kind");
+        assert_eq!(block.kind.to_string(), "text");
+    }
+
+    /// Query-parameter enums with the same title get their own type too (#6997):
+    /// `list_mental_models`' `tags_match` allows fewer values than `list_memories`'.
+    #[test]
+    fn test_same_titled_query_enums_keep_their_own_values() {
+        assert!("any_strict".parse::<types::TagsMatch>().is_ok());
+        assert!("exact".parse::<types::ListMentalModelsTagsMatch>().is_ok());
+        assert!("any_strict".parse::<types::ListMentalModelsTagsMatch>().is_err());
+    }
+
+    /// A value or shape the server added after this client was built parses
+    /// instead of failing the whole response (#6912), and writes back unchanged.
+    #[test]
+    fn test_unknown_enum_value_parses_and_round_trips() {
+        let budget: types::Budget = serde_json::from_value(serde_json::json!("low")).unwrap();
+        assert_eq!(budget, types::Budget::Low);
+
+        let budget: types::Budget = serde_json::from_value(serde_json::json!("a_budget_added_later")).unwrap();
+        assert_eq!(budget, types::Budget::Unknown("a_budget_added_later".to_string()));
+        assert_eq!(budget.to_string(), "a_budget_added_later");
+        assert_eq!(serde_json::to_value(&budget).unwrap(), serde_json::json!("a_budget_added_later"));
+
+        // Input typed by a user is still checked.
+        assert!("a_budget_added_later".parse::<types::Budget>().is_err());
+
+        let details: types::RefreshMentalModelOperationDetails = serde_json::from_value(serde_json::json!({
+            "operation_type": "refresh_mental_model",
+            "outcome": "an_outcome_added_later",
+            "failure_reason": "a_reason_added_later",
+        }))
+        .expect("unknown enum values must not fail the response");
+        assert_eq!(details.outcome.to_string(), "an_outcome_added_later");
+    }
+
+    #[test]
+    fn test_unknown_union_shape_parses_and_round_trips() {
+        let leaf: types::TagGroupsItem = serde_json::from_value(serde_json::json!({"tags": ["a"]})).unwrap();
+        assert!(matches!(leaf, types::TagGroupsItem::Leaf(_)));
+
+        let shape = serde_json::json!({"xor": [{"tags": ["b"]}]});
+        let unknown: types::TagGroupsItem = serde_json::from_value(shape.clone()).unwrap();
+        assert!(matches!(unknown, types::TagGroupsItem::Unknown(_)));
+        assert_eq!(serde_json::to_value(&unknown).unwrap(), shape);
+    }
+
     #[tokio::test]
     async fn test_memory_lifecycle() {
         let api_url = std::env::var("HINDSIGHT_API_URL")
             .unwrap_or_else(|_| "http://localhost:8888".to_string());
 
-        // Use a custom reqwest client with longer timeout for LLM operations
+        // Outlast CI's LLM retries: 14 attempts on a busy shared LLM (429) take ~10 min (#7120).
         let http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(std::time::Duration::from_secs(900))
             .build()
             .expect("Failed to build HTTP client");
         let client = Client::new_with_client(&api_url, http_client);
@@ -103,7 +183,7 @@ mod tests {
             async_: false,
             items: vec![
                 types::MemoryItem {
-                    content: "Alice is a software engineer at Google".to_string(),
+                    content: types::Content::Variant0("Alice is a software engineer at Google".to_string()),
                     context: None,
                     document_id: None,
                     metadata: None,
@@ -116,7 +196,7 @@ mod tests {
                     update_mode: None,
                 },
                 types::MemoryItem {
-                    content: "Bob works with Alice on the search team".to_string(),
+                    content: types::Content::Variant0("Bob works with Alice on the search team".to_string()),
                     context: None,
                     document_id: None,
                     metadata: None,
@@ -143,7 +223,8 @@ mod tests {
             query: "Who is Alice?".to_string(),
             max_tokens: 4096,
             trace: false,
-            prefer_observations: false,
+            prefer_observations: None,
+            rerank: None,
             budget: None,
             include: None,
             query_timestamp: None,

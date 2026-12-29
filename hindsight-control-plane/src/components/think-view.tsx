@@ -1,11 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import { client } from "@/lib/api";
 import { useBank } from "@/lib/bank-context";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import { DisclosureButton, Hint, Row, Section, Segmented } from "@/components/form-layout";
 import {
   Select,
   SelectContent,
@@ -13,34 +15,60 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Checkbox } from "@/components/ui/checkbox";
 import { FactType, FactTypeFilter } from "@/components/fact-type-filter";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  Sparkles,
-  Info,
-  Tag,
-  Clock,
-  Database,
-  Brain,
-  MessageSquare,
-  X,
-  Check,
-  Play,
-} from "lucide-react";
+import { Info, Clock, X, Play } from "lucide-react";
+import { AttachmentStrip } from "@/components/ui/inline-attachment-text";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import JsonView from "react18-json-view";
 import "react18-json-view/src/style.css";
 import { MemoryDetailModal } from "./memory-detail-modal";
+import { ReflectLLMStep } from "./reflect-llm-step";
 import { MentalModelDetailModal } from "./mental-model-detail-modal";
 import { ResponseSchemaField } from "./response-schema-field";
+import { buildReflectTimeline, traceIterations, traceWallMs } from "@/lib/reflect-timeline";
 import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { REMARK_PLUGINS } from "@/components/compact-markdown";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 type TagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
 type ViewMode = "answer" | "trace" | "json";
-type BasedOnTab = "directives" | "mental_models" | "observations" | "world" | "experience";
+type BasedOnTab =
+  | "directives"
+  | "mental_models"
+  | "observations"
+  | "world"
+  | "experience"
+  | "documents";
+
+type KnowledgeDocument = { source?: string; document_id: string; text?: string };
+
+/**
+ * The linked knowledge banks' passages reflect read. They reach the agent inside the recall
+ * tool's output (`documents`), not in `based_on`, so they are read from the trace.
+ */
+export function knowledgeDocuments(trace: any): KnowledgeDocument[] {
+  const seen = new Set<string>();
+  return (trace?.tool_calls ?? [])
+    .filter((tc: any) => tc.tool === "recall")
+    .flatMap((tc: any) => (tc.output?.documents ?? []) as KnowledgeDocument[])
+    .filter((d: KnowledgeDocument) => {
+      const key = `${d.document_id}|${d.text ?? ""}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+// Stable component identity preserves the table's scroll position when controls change.
+function ReflectMarkdownTable({ children }: { children?: ReactNode }) {
+  return (
+    <div className="overflow-x-auto">
+      <table>{children}</table>
+    </div>
+  );
+}
 
 export function ThinkView() {
   const t = useTranslations("thinkView");
@@ -59,6 +87,7 @@ export function ThinkView() {
   const [excludeMentalModels, setExcludeMentalModels] = useState(false);
   const [excludeMentalModelIds, setExcludeMentalModelIds] = useState("");
   const [responseSchema, setResponseSchema] = useState("");
+  const [optionsOpen, setOptionsOpen] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [feedbackSubmitted, setFeedbackSubmitted] = useState(false);
@@ -70,6 +99,18 @@ export function ThinkView() {
   const [activeBasedOnTab, setActiveBasedOnTab] = useState<BasedOnTab>("world");
 
   const FEEDBACK_DIRECTIVE_NAME = "General Feedback";
+
+  // How many collapsed options differ from their defaults, so a hidden setting
+  // still shows on the Options toggle.
+  const activeOptions = [
+    maxTokens !== 4096,
+    !includeFacts,
+    !includeToolCalls,
+    Boolean(tags.trim()),
+    excludeMentalModels,
+    Boolean(excludeMentalModelIds.trim()),
+    Boolean(responseSchema.trim()),
+  ].filter(Boolean).length;
 
   // Load full observation data when one is selected
   const handleSelectObservation = async (observation: any) => {
@@ -172,7 +213,7 @@ export function ThinkView() {
     return (
       <Card className="border-dashed">
         <CardContent className="flex flex-col items-center justify-center py-16">
-          <Database className="h-12 w-12 text-muted-foreground mb-4" />
+          <FEATURE_ICONS.memoryBanks className="h-12 w-12 text-muted-foreground mb-4" />
           <h3 className="text-xl font-semibold mb-2">{t("noBankSelected")}</h3>
           <p className="text-muted-foreground">{t("noBankSelectedDescription")}</p>
         </CardContent>
@@ -187,7 +228,7 @@ export function ThinkView() {
         <CardContent className="pt-6">
           <div className="flex gap-3">
             <div className="flex-1 relative">
-              <Sparkles className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+              <FEATURE_ICONS.reflect className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input
                 type="text"
                 value={query}
@@ -202,110 +243,136 @@ export function ThinkView() {
             </Button>
           </div>
 
-          {/* Filters */}
-          <div className="flex flex-wrap items-center gap-6 mt-4 pt-4 border-t">
-            {/* Budget */}
+          {/* Everyday options inline; everything else behind Options. */}
+          <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-3">
             <div className="flex items-center gap-2">
-              <span className="text-sm font-medium text-muted-foreground">{t("budgetLabel")}</span>
-              <Select value={budget} onValueChange={(value: any) => setBudget(value)}>
-                <SelectTrigger className="w-24 h-8">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="low">{t("budgetLow")}</SelectItem>
-                  <SelectItem value="mid">{t("budgetMid")}</SelectItem>
-                  <SelectItem value="high">{t("budgetHigh")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            {/* Max Tokens */}
-            <div className="flex items-center gap-2">
-              <span className="text-sm text-muted-foreground">{t("tokensLabel")}</span>
-              <Input
-                type="number"
-                value={maxTokens}
-                onChange={(e) => setMaxTokens(parseInt(e.target.value) || 4096)}
-                className="w-24 h-8"
+              <span className="text-sm text-muted-foreground">{t("budget")}</span>
+              <Hint text={t("helpBudget")} />
+              <Segmented
+                value={budget}
+                onChange={setBudget}
+                ariaLabel={t("budget")}
+                options={[
+                  { value: "low", label: t("budgetLow") },
+                  { value: "mid", label: t("budgetMid") },
+                  { value: "high", label: t("budgetHigh") },
+                ]}
               />
             </div>
-
-            <div className="h-6 w-px bg-border" />
-
-            {/* Include options */}
-            <div className="flex items-center gap-4">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <Checkbox
-                  checked={includeFacts}
-                  onCheckedChange={(c) => setIncludeFacts(c as boolean)}
-                />
-                <span className="text-sm">{t("includeSource")}</span>
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <Checkbox
-                  checked={includeToolCalls}
-                  onCheckedChange={(c) => setIncludeToolCalls(c as boolean)}
-                />
-                <span className="text-sm">{t("includeTools")}</span>
-              </label>
+            <div className="flex items-center gap-1.5">
+              <FactTypeFilter value={factTypes} onChange={setFactTypes} />
+              <Hint text={t("helpFactTypes")} />
             </div>
-          </div>
-
-          {/* Tags Filter */}
-          <div className="flex items-center gap-4 mt-4 pt-4 border-t">
-            <Tag className="h-4 w-4 text-muted-foreground" />
-            <div className="flex-1 max-w-md">
-              <Input
-                type="text"
-                value={tags}
-                onChange={(e) => setTags(e.target.value)}
-                placeholder={t("tagsPlaceholder")}
-                className="h-8"
-              />
-            </div>
-            <Select value={tagsMatch} onValueChange={(v) => setTagsMatch(v as TagsMatch)}>
-              <SelectTrigger className="w-40 h-8">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="any">{t("tagsMatchAny")}</SelectItem>
-                <SelectItem value="all">{t("tagsMatchAll")}</SelectItem>
-                <SelectItem value="any_strict">{t("tagsMatchAnyStrict")}</SelectItem>
-                <SelectItem value="all_strict">{t("tagsMatchAllStrict")}</SelectItem>
-                <SelectItem value="exact">{t("tagsMatchExact")}</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          {/* Fact Types & Mental Model Filters */}
-          <div className="flex flex-wrap items-center gap-6 mt-4 pt-4 border-t">
-            <FactTypeFilter value={factTypes} onChange={setFactTypes} />
-            <div className="h-6 w-px bg-border" />
-            <label className="flex items-center gap-2 cursor-pointer">
-              <Checkbox
-                checked={excludeMentalModels}
-                onCheckedChange={(c) => setExcludeMentalModels(c as boolean)}
-              />
-              <span className="text-sm">{t("excludeMentalModels")}</span>
-            </label>
-            <div className="flex items-center gap-2">
-              <span className="text-sm text-muted-foreground">{t("excludeIdsLabel")}</span>
-              <Input
-                type="text"
-                value={excludeMentalModelIds}
-                onChange={(e) => setExcludeMentalModelIds(e.target.value)}
-                placeholder={t("excludeIdsPlaceholder")}
-                className="h-8 w-48"
+            <div className="ml-auto">
+              <DisclosureButton
+                open={optionsOpen}
+                onToggle={() => setOptionsOpen((open) => !open)}
+                label={t("optionsLabel")}
+                badge={activeOptions}
               />
             </div>
           </div>
 
-          {/* Structured Output Schema */}
-          <ResponseSchemaField
-            className="mt-4 pt-4 border-t"
-            value={responseSchema}
-            onChange={setResponseSchema}
-          />
+          {optionsOpen && (
+            <div className="mt-5 grid gap-8 md:grid-cols-2">
+              <Section title={t("sectionAnswer")}>
+                <Row
+                  label={t("maxTokensLabel")}
+                  description={t("helpMaxTokens")}
+                  htmlFor="reflect-max-tokens"
+                >
+                  <Input
+                    id="reflect-max-tokens"
+                    type="number"
+                    value={maxTokens}
+                    onChange={(e) => setMaxTokens(parseInt(e.target.value) || 4096)}
+                    className="h-8"
+                  />
+                </Row>
+                <Row
+                  label={t("includeSource")}
+                  description={t("helpIncludeSource")}
+                  htmlFor="reflect-include-source"
+                >
+                  <div className="flex sm:justify-end">
+                    <Switch
+                      id="reflect-include-source"
+                      checked={includeFacts}
+                      onCheckedChange={setIncludeFacts}
+                    />
+                  </div>
+                </Row>
+                <Row
+                  label={t("includeTools")}
+                  description={t("helpIncludeTools")}
+                  htmlFor="reflect-include-tools"
+                >
+                  <div className="flex sm:justify-end">
+                    <Switch
+                      id="reflect-include-tools"
+                      checked={includeToolCalls}
+                      onCheckedChange={setIncludeToolCalls}
+                    />
+                  </div>
+                </Row>
+                <ResponseSchemaField value={responseSchema} onChange={setResponseSchema} />
+              </Section>
+
+              <Section title={t("sectionScope")}>
+                <Row label={t("tagsLabel")} description={t("helpTags")} htmlFor="reflect-tags">
+                  <Input
+                    id="reflect-tags"
+                    type="text"
+                    value={tags}
+                    onChange={(e) => setTags(e.target.value)}
+                    placeholder={t("tagsPlaceholder")}
+                    className="h-8"
+                  />
+                </Row>
+                <Row label={t("tagsMatchLabel")} description={t("helpTagsMatch")}>
+                  <Select value={tagsMatch} onValueChange={(v) => setTagsMatch(v as TagsMatch)}>
+                    <SelectTrigger className="h-8">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="any">{t("tagsMatchAny")}</SelectItem>
+                      <SelectItem value="all">{t("tagsMatchAll")}</SelectItem>
+                      <SelectItem value="any_strict">{t("tagsMatchAnyStrict")}</SelectItem>
+                      <SelectItem value="all_strict">{t("tagsMatchAllStrict")}</SelectItem>
+                      <SelectItem value="exact">{t("tagsMatchExact")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Row>
+                <Row
+                  label={t("excludeMentalModels")}
+                  description={t("helpExcludeMentalModels")}
+                  htmlFor="reflect-exclude-models"
+                >
+                  <div className="flex sm:justify-end">
+                    <Switch
+                      id="reflect-exclude-models"
+                      checked={excludeMentalModels}
+                      onCheckedChange={setExcludeMentalModels}
+                    />
+                  </div>
+                </Row>
+                <Row
+                  label={t("excludeIdsRowLabel")}
+                  description={t("helpExcludeIds")}
+                  htmlFor="reflect-exclude-ids"
+                >
+                  <Input
+                    id="reflect-exclude-ids"
+                    type="text"
+                    value={excludeMentalModelIds}
+                    onChange={(e) => setExcludeMentalModelIds(e.target.value)}
+                    placeholder={t("excludeIdsPlaceholder")}
+                    className="h-8"
+                  />
+                </Row>
+              </Section>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -399,8 +466,13 @@ export function ThinkView() {
                   <CardTitle>{t("answerTitle")}</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  <div className="prose prose-sm max-w-none dark:prose-invert">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{result.text}</ReactMarkdown>
+                  <div className="reflect-answer prose prose-base max-w-none dark:prose-invert prose-headings:font-semibold prose-h1:text-2xl prose-h2:text-xl prose-h3:text-lg">
+                    <ReactMarkdown
+                      remarkPlugins={REMARK_PLUGINS}
+                      components={{ table: ReflectMarkdownTable }}
+                    >
+                      {result.text}
+                    </ReactMarkdown>
                   </div>
                 </CardContent>
               </Card>
@@ -423,7 +495,7 @@ export function ThinkView() {
               <Card className="border-blue-200 dark:border-blue-800">
                 <CardHeader className="py-4">
                   <CardTitle className="flex items-center gap-2 text-base">
-                    <MessageSquare className="w-4 h-4" />
+                    <FEATURE_ICONS.directives className="w-4 h-4" />
                     {t("addDirectiveTitle")}
                   </CardTitle>
                   <CardDescription className="text-xs">
@@ -473,7 +545,7 @@ export function ThinkView() {
                 <Card className="border-emerald-200 dark:border-emerald-800">
                   <CardHeader className="bg-emerald-50 dark:bg-emerald-950 py-3">
                     <CardTitle className="flex items-center gap-2 text-base">
-                      <Brain className="w-4 h-4 text-emerald-600" />
+                      <FEATURE_ICONS.observations className="w-4 h-4 text-emerald-600" />
                       {t("observationsCreatedTitle", { count: result.observations_created.length })}
                     </CardTitle>
                     <CardDescription className="text-xs">
@@ -510,17 +582,13 @@ export function ThinkView() {
                     <CardTitle className="text-base">{t("executionTraceTitle")}</CardTitle>
                     <CardDescription className="text-xs">
                       {t("executionTraceDescription", {
-                        iterations: result.iterations || 0,
-                        iterationsPlural: (result.iterations || 0) !== 1 ? "s" : "",
-                        totalMs:
-                          (result.trace?.llm_calls?.reduce(
-                            (sum: number, lc: any) => sum + lc.duration_ms,
-                            0
-                          ) || 0) +
-                          (result.trace?.tool_calls?.reduce(
-                            (sum: number, tc: any) => sum + tc.duration_ms,
-                            0
-                          ) || 0),
+                        iterations: traceIterations(result.trace?.tool_calls || []),
+                        iterationsPlural:
+                          traceIterations(result.trace?.tool_calls || []) !== 1 ? "s" : "",
+                        totalMs: traceWallMs(
+                          result.trace?.llm_calls || [],
+                          result.trace?.tool_calls || []
+                        ),
                       })}
                     </CardDescription>
                   </CardHeader>
@@ -538,155 +606,83 @@ export function ThinkView() {
                     ) : (result.trace?.llm_calls && result.trace.llm_calls.length > 0) ||
                       (result.trace?.tool_calls && result.trace.tool_calls.length > 0) ? (
                       <div className="max-h-[500px] overflow-y-auto pr-2">
-                        {/* Build timeline: LLM -> Tools -> LLM -> Tools */}
-                        {(() => {
-                          const llmCalls = result.trace?.llm_calls || [];
-                          const toolCalls = result.trace?.tool_calls || [];
+                        {buildReflectTimeline(
+                          result.trace?.llm_calls || [],
+                          result.trace?.tool_calls || []
+                        ).map((item, idx, timeline) => (
+                          <div key={idx} className="relative">
+                            {/* Timeline connector */}
+                            {idx < timeline.length - 1 && (
+                              <div className="absolute left-3 top-6 bottom-0 w-0.5 bg-border" />
+                            )}
 
-                          // Build interleaved timeline
-                          const timeline: Array<{
-                            type: "llm" | "tools";
-                            llm?: any;
-                            tools?: any[];
-                            iteration: number;
-                            isFinal?: boolean;
-                          }> = [];
-
-                          llmCalls.forEach((lc: any, idx: number) => {
-                            // Add tools for this iteration (using iteration field from tool trace)
-                            const iterTools = toolCalls.filter(
-                              (tc: any) => tc.iteration === idx + 1
-                            );
-                            // Determine if this is the final LLM call:
-                            // - scope includes "final", OR
-                            // - it's the last LLM call AND no tools were called after it
-                            const isLastLLMCall = idx === llmCalls.length - 1;
-                            const isFinal =
-                              lc.scope.includes("final") ||
-                              (isLastLLMCall && iterTools.length === 0);
-                            const iterNum = isFinal ? llmCalls.length : idx + 1;
-
-                            // Add LLM call
-                            timeline.push({
-                              type: "llm",
-                              llm: lc,
-                              iteration: iterNum,
-                              isFinal,
-                            });
-
-                            if (iterTools.length > 0) {
-                              timeline.push({
-                                type: "tools",
-                                tools: iterTools,
-                                iteration: idx + 1,
-                              });
-                            }
-                          });
-
-                          return timeline.map((item, idx) => (
-                            <div key={idx} className="relative">
-                              {/* Timeline connector */}
-                              {idx < timeline.length - 1 && (
-                                <div className="absolute left-3 top-6 bottom-0 w-0.5 bg-border" />
-                              )}
-
-                              {item.type === "llm" ? (
-                                // LLM Call
-                                <div className="flex items-start gap-3 pb-3">
-                                  <div
-                                    className={`w-6 h-6 rounded-full flex items-center justify-center flex-shrink-0 ${
-                                      item.isFinal
-                                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                                        : "bg-primary/10 text-primary"
-                                    }`}
-                                  >
-                                    {item.isFinal ? (
-                                      <Check className="w-3.5 h-3.5" strokeWidth={2.5} />
-                                    ) : (
-                                      <span className="text-[10px] font-semibold">
-                                        {item.iteration}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="flex-1 min-w-0">
-                                    <div className="flex items-center justify-between">
-                                      <span className="font-medium text-sm">
-                                        {item.isFinal ? t("responseGenerated") : t("agentDecided")}
-                                      </span>
-                                      <span className="text-xs text-muted-foreground flex items-center gap-1">
-                                        <Clock className="w-3 h-3" />
-                                        {item.llm.duration_ms}ms
-                                      </span>
-                                    </div>
-                                    <span className="text-xs text-muted-foreground">
-                                      {item.isFinal ? t("finalAnswer") : t("calledToolsBelow")}
-                                    </span>
-                                  </div>
+                            {item.kind === "llm" ? (
+                              <ReflectLLMStep
+                                step={item.step}
+                                durationMs={item.duration_ms}
+                                offsetMs={item.offset_ms}
+                              />
+                            ) : (
+                              <div className="flex items-start gap-3 pb-3">
+                                <div className="w-6 h-6 rounded-full flex items-center justify-center bg-blue-500/15 text-blue-600 dark:text-blue-400 flex-shrink-0">
+                                  <Play className="w-3 h-3" fill="currentColor" />
                                 </div>
-                              ) : (
-                                // Tool Calls
-                                <div className="flex items-start gap-3 pb-3">
-                                  <div className="w-6 h-6 rounded-full flex items-center justify-center bg-blue-500/15 text-blue-600 dark:text-blue-400 flex-shrink-0">
-                                    <Play className="w-3 h-3" fill="currentColor" />
+                                <div className="flex-1 min-w-0 space-y-2">
+                                  <div className="text-xs text-muted-foreground">
+                                    {item.tools.length !== 1
+                                      ? t("executingToolsPlural", { count: item.tools.length })
+                                      : t("executingTools", { count: item.tools.length })}
+                                    <span className="font-mono"> · +{item.offset_ms}ms</span>
                                   </div>
-                                  <div className="flex-1 min-w-0 space-y-2">
-                                    <div className="text-xs text-muted-foreground">
-                                      {(item.tools?.length ?? 0) !== 1
-                                        ? t("executingToolsPlural", {
-                                            count: item.tools?.length ?? 0,
-                                          })
-                                        : t("executingTools", { count: item.tools?.length ?? 0 })}
-                                    </div>
-                                    {item.tools?.map((tc: any, tcIdx: number) => (
-                                      <div
-                                        key={tcIdx}
-                                        className="border border-border rounded-lg overflow-hidden"
-                                      >
-                                        <div className="flex items-center justify-between px-3 py-1.5 bg-muted/50">
-                                          <span className="font-medium text-sm text-foreground">
-                                            {tc.tool}
-                                          </span>
-                                          <span className="text-xs text-muted-foreground flex items-center gap-1">
-                                            <Clock className="w-3 h-3" />
-                                            {tc.duration_ms}ms
-                                          </span>
+                                  {item.tools.map((tc: any, tcIdx: number) => (
+                                    <div
+                                      key={tcIdx}
+                                      className="border border-border rounded-lg overflow-hidden"
+                                    >
+                                      <div className="flex items-center justify-between px-3 py-1.5 bg-muted/50">
+                                        <span className="font-medium text-sm text-foreground">
+                                          {tc.tool}
+                                        </span>
+                                        <span className="text-xs text-muted-foreground flex items-center gap-1">
+                                          <Clock className="w-3 h-3" />
+                                          {tc.duration_ms}ms
+                                        </span>
+                                      </div>
+                                      <div className="p-2 space-y-2">
+                                        <div>
+                                          <p className="text-[10px] font-semibold text-muted-foreground mb-1">
+                                            {t("toolInputLabel")}
+                                          </p>
+                                          <div className="bg-muted p-1.5 rounded text-xs overflow-auto max-h-32">
+                                            <JsonView
+                                              src={tc.input}
+                                              collapsed={1}
+                                              theme="default"
+                                            />
+                                          </div>
                                         </div>
-                                        <div className="p-2 space-y-2">
+                                        {tc.output && (
                                           <div>
                                             <p className="text-[10px] font-semibold text-muted-foreground mb-1">
-                                              {t("toolInputLabel")}
+                                              {t("toolOutputLabel")}
                                             </p>
                                             <div className="bg-muted p-1.5 rounded text-xs overflow-auto max-h-32">
                                               <JsonView
-                                                src={tc.input}
+                                                src={tc.output}
                                                 collapsed={1}
                                                 theme="default"
                                               />
                                             </div>
                                           </div>
-                                          {tc.output && (
-                                            <div>
-                                              <p className="text-[10px] font-semibold text-muted-foreground mb-1">
-                                                {t("toolOutputLabel")}
-                                              </p>
-                                              <div className="bg-muted p-1.5 rounded text-xs overflow-auto max-h-32">
-                                                <JsonView
-                                                  src={tc.output}
-                                                  collapsed={1}
-                                                  theme="default"
-                                                />
-                                              </div>
-                                            </div>
-                                          )}
-                                        </div>
+                                        )}
                                       </div>
-                                    ))}
-                                  </div>
+                                    </div>
+                                  ))}
                                 </div>
-                              )}
-                            </div>
-                          ));
-                        })()}
+                              </div>
+                            )}
+                          </div>
+                        ))}
                       </div>
                     ) : (
                       <div className="flex items-start gap-3 p-3 bg-muted border border-border rounded-lg">
@@ -713,7 +709,8 @@ export function ThinkView() {
                           (result.based_on?.observations?.filter(
                             (o: any) => o.subtype !== "directive"
                           )?.length || 0) +
-                          (result.based_on?.directives?.length || 0),
+                          (result.based_on?.directives?.length || 0) +
+                          knowledgeDocuments(result.trace).length,
                       })}
                     </CardDescription>
                   </CardHeader>
@@ -734,7 +731,8 @@ export function ThinkView() {
                       (result.based_on?.mental_models &&
                         result.based_on.mental_models.length > 0) ||
                       (result.based_on?.directives && result.based_on.directives.length > 0) ||
-                      (result.based_on?.observations && result.based_on.observations.length > 0) ? (
+                      (result.based_on?.observations && result.based_on.observations.length > 0) ||
+                      knowledgeDocuments(result.trace).length > 0 ? (
                       (() => {
                         const memories = result.based_on?.memories || [];
                         const worldFacts = memories.filter((f: any) => f.type === "world");
@@ -748,6 +746,7 @@ export function ThinkView() {
                         );
                         // Directives are in based_on.directives
                         const directives = result.based_on?.directives || [];
+                        const documents = knowledgeDocuments(result.trace);
 
                         // Build tabs array with all categories
                         const tabs: { id: BasedOnTab; label: string; count: number }[] = [
@@ -768,9 +767,18 @@ export function ThinkView() {
                             label: t("tabExperience"),
                             count: experienceFacts.length,
                           },
+                          {
+                            id: "documents",
+                            label: t("tabKnowledgeBanks"),
+                            count: documents.length,
+                          },
                         ];
 
-                        const currentTab = activeBasedOnTab;
+                        // The chosen tab, or the first with anything in it: a reflect answered from
+                        // documents alone would otherwise open on an empty "World".
+                        const currentTab = tabs.find((tab) => tab.id === activeBasedOnTab)?.count
+                          ? activeBasedOnTab
+                          : (tabs.find((tab) => tab.count > 0)?.id ?? activeBasedOnTab);
 
                         const getCurrentFacts = () => {
                           switch (currentTab) {
@@ -784,6 +792,8 @@ export function ThinkView() {
                               return worldFacts;
                             case "experience":
                               return experienceFacts;
+                            case "documents":
+                              return documents;
                             default:
                               return [];
                           }
@@ -794,12 +804,13 @@ export function ThinkView() {
                         return (
                           <div>
                             {/* Tabs */}
-                            <div className="flex items-center gap-1 bg-muted rounded-lg p-1 mb-4">
+                            {/* Wraps: six tabs do not fit side by side in a half-width card. */}
+                            <div className="flex flex-wrap items-center gap-1 bg-muted rounded-lg p-1 mb-4">
                               {tabs.map((tab) => (
                                 <button
                                   key={tab.id}
                                   onClick={() => setActiveBasedOnTab(tab.id)}
-                                  className={`flex-1 px-3 py-1.5 rounded-md text-sm font-medium transition-all ${
+                                  className={`flex-1 whitespace-nowrap px-3 py-1.5 rounded-md text-sm font-medium transition-all ${
                                     currentTab === tab.id
                                       ? "bg-background text-foreground shadow-sm"
                                       : "text-muted-foreground hover:text-foreground"
@@ -817,12 +828,13 @@ export function ThinkView() {
                                   <div
                                     key={item.id || i}
                                     className={`p-4 bg-muted/50 rounded-lg border border-border/50 ${
-                                      currentTab !== "directives"
+                                      currentTab !== "directives" && currentTab !== "documents"
                                         ? "cursor-pointer hover:bg-muted/80 transition-colors"
                                         : ""
                                     }`}
                                     onClick={() => {
-                                      if (currentTab === "directives") return; // Not clickable
+                                      if (currentTab === "directives" || currentTab === "documents")
+                                        return; // Not clickable
                                       if (currentTab === "observations")
                                         handleSelectObservation(item);
                                       else if (currentTab === "mental_models")
@@ -836,6 +848,17 @@ export function ThinkView() {
                                         {item.content && (
                                           <p className="mt-1 text-xs text-muted-foreground line-clamp-2">
                                             {item.content}
+                                          </p>
+                                        )}
+                                      </>
+                                    ) : currentTab === "documents" ? (
+                                      <>
+                                        <div className="font-medium text-sm">
+                                          {item.source || item.document_id}
+                                        </div>
+                                        {item.text && (
+                                          <p className="mt-1 whitespace-pre-wrap text-xs text-muted-foreground line-clamp-4">
+                                            {item.text}
                                           </p>
                                         )}
                                       </>
@@ -863,6 +886,20 @@ export function ThinkView() {
                                         {item.context && (
                                           <div className="text-xs text-muted-foreground mt-2">
                                             {item.context}
+                                          </div>
+                                        )}
+                                        {item.attachments?.length > 0 && currentBank && (
+                                          // Each attachment links to its own bytes; stop the click
+                                          // so it does not also open the memory dialog.
+                                          <div
+                                            className="mt-2"
+                                            onClick={(e) => e.stopPropagation()}
+                                            role="presentation"
+                                          >
+                                            <AttachmentStrip
+                                              bankId={currentBank}
+                                              attachments={item.attachments}
+                                            />
                                           </div>
                                         )}
                                       </>
@@ -917,7 +954,7 @@ export function ThinkView() {
       {!loading && !result && (
         <Card className="border-dashed">
           <CardContent className="flex flex-col items-center justify-center py-16">
-            <Sparkles className="h-12 w-12 text-muted-foreground mb-4" />
+            <FEATURE_ICONS.reflect className="h-12 w-12 text-muted-foreground mb-4" />
             <h3 className="text-lg font-semibold mb-2">{t("readyToReflect")}</h3>
             <p className="text-muted-foreground text-center max-w-md">
               {t("readyToReflectDescription")}
@@ -931,11 +968,11 @@ export function ThinkView() {
 
       {/* Observation Detail Panel */}
       {selectedObservation && (
-        <div className="fixed right-0 top-0 h-screen w-[420px] bg-card border-l shadow-2xl z-50 overflow-y-auto">
+        <div className="fixed right-0 top-0 h-dvh w-full sm:w-[420px] bg-card border-l shadow-2xl z-50 overflow-y-auto">
           <div className="p-6">
             <div className="flex items-center justify-between mb-6">
               <div className="flex items-center gap-2">
-                <Brain className="w-5 h-5" />
+                <FEATURE_ICONS.observations className="w-5 h-5" />
                 <h2 className="text-lg font-semibold">{t("observationPanelTitle")}</h2>
               </div>
               <Button
@@ -960,7 +997,7 @@ export function ThinkView() {
                     {t("observationTextField")}
                   </h3>
                   <div className="mt-1 prose prose-sm max-w-none dark:prose-invert">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>
                       {fullObservation?.text || selectedObservation.text}
                     </ReactMarkdown>
                   </div>
@@ -976,7 +1013,7 @@ export function ThinkView() {
                           key={tag}
                           className="text-xs px-2 py-0.5 rounded bg-muted text-muted-foreground flex items-center gap-1"
                         >
-                          <Tag className="w-2.5 h-2.5" />
+                          <FEATURE_ICONS.tags className="w-2.5 h-2.5" />
                           {tag}
                         </span>
                       ))}

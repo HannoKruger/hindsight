@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { buildRetainStamp } from "./retain-stamp";
+import { buildRetainStamp, resolveRecallTags } from "./retain-stamp";
 
 let repo: string;
 const ctx = (over: Partial<Parameters<typeof buildRetainStamp>[1]> = {}) => ({
@@ -16,7 +16,7 @@ const ctx = (over: Partial<Parameters<typeof buildRetainStamp>[1]> = {}) => ({
 
 beforeEach(() => {
   repo = mkdtempSync(join(tmpdir(), "hs-stamp-repo-"));
-  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
 });
 
 afterEach(() => {
@@ -26,12 +26,70 @@ afterEach(() => {
 });
 
 describe("buildRetainStamp", () => {
-  it("adds nothing when neither setting is configured", () => {
-    expect(buildRetainStamp({}, ctx())).toEqual({ tags: [], metadata: {} });
+  it("adds only the branch when neither setting is configured (#6456)", () => {
+    expect(buildRetainStamp({}, ctx())).toEqual({ tags: [], metadata: { branch: "main" } });
     expect(buildRetainStamp({ retainTags: [], retainMetadata: {} }, ctx())).toEqual({
       tags: [],
-      metadata: {},
+      metadata: { branch: "main" },
     });
+  });
+
+  it("stamps {project} and {gitProject} in NFC whichever form the folder arrived in (#7268)", () => {
+    const name = "\u00c7al\u0131\u015fma";
+    const root = mkdtempSync(join(tmpdir(), "hs-stamp-nfc-"));
+    try {
+      const dir = join(root, name.normalize("NFD"));
+      mkdirSync(dir);
+      const stamp = buildRetainStamp(
+        { retainTags: ["p:{project}", "g:{gitProject}"] },
+        ctx({ directory: dir, sessionRoot: dir, stampBranch: false })
+      );
+      expect(stamp.tags).toEqual([`p:${name}`, `g:${name}`]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves the branch out of imported history and outside a repository", () => {
+    expect(buildRetainStamp({}, ctx({ stampBranch: false })).metadata).toEqual({});
+    const plain = mkdtempSync(join(tmpdir(), "hs-stamp-plain-"));
+    try {
+      expect(buildRetainStamp({}, ctx({ directory: plain })).metadata).toEqual({});
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it("takes the branch from the session root when the live directory is outside git", () => {
+    const plain = mkdtempSync(join(tmpdir(), "hs-stamp-plain-"));
+    try {
+      expect(buildRetainStamp({}, ctx({ directory: plain, sessionRoot: repo })).metadata).toEqual({
+        branch: "main",
+      });
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves {branch} for tags, `detached` on a detached HEAD", () => {
+    const tag = () => buildRetainStamp({ retainTags: ["branch:{branch}"] }, ctx()).tags;
+    execFileSync("git", ["checkout", "-q", "-b", "feat/x"], { cwd: repo });
+    expect(tag()).toEqual(["branch:feat/x"]);
+    const git = [
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@t",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      "c",
+    ];
+    execFileSync("git", git, { cwd: repo });
+    execFileSync("git", ["checkout", "-q", "--detach"], { cwd: repo });
+    expect(tag()).toEqual(["branch:detached"]);
+    expect(buildRetainStamp({}, ctx()).metadata).toEqual({ branch: "detached" });
   });
 
   it("resolves {gitProject} to the repo name — the #3269 use case", () => {
@@ -41,7 +99,7 @@ describe("buildRetainStamp", () => {
     );
     const name = repo.split("/").pop()!;
     expect(tags).toEqual([`project:${name}`]);
-    expect(metadata).toEqual({ repo: name });
+    expect(metadata).toEqual({ branch: "main", repo: name });
   });
 
   it("resolves {gitProject} from the session root outside a repository", () => {
@@ -122,5 +180,81 @@ describe("buildRetainStamp", () => {
       ctx()
     );
     expect(tags[0]).toBe(`t:${metadata.at}`);
+  });
+});
+
+describe("retainContext", () => {
+  it("is undefined when unconfigured, so the caller keeps its own default", () => {
+    expect(buildRetainStamp({}, ctx()).context).toBeUndefined();
+    expect(buildRetainStamp({ retainTags: ["a:b"] }, ctx()).context).toBeUndefined();
+  });
+
+  it("is returned verbatim when it carries no placeholder", () => {
+    const text =
+      "Conversation between the user and a coding agent. Assistant turns are agent-generated.";
+    expect(buildRetainStamp({ retainContext: text }, ctx()).context).toBe(text);
+  });
+
+  it("resolves the same placeholders as retainTags", () => {
+    const stamp = buildRetainStamp(
+      { retainContext: "session {sessionId} via {harness} in {bankId}" },
+      ctx()
+    );
+    expect(stamp.context).toBe("session sess-1 via codex in shared-bank");
+  });
+
+  it("builds a stamp even when it is the ONLY setting configured", () => {
+    // The early return used to bail when tags and metadata were both empty, which
+    // would have silently dropped a context-only config.
+    const stamp = buildRetainStamp({ retainContext: "ctx" }, ctx());
+    expect(stamp.context).toBe("ctx");
+    expect(stamp.tags).toEqual([]);
+  });
+
+  it("falls back to undefined rather than empty when a template collapses", () => {
+    // An empty context would STRIP the caller's default instead of replacing it.
+    expect(buildRetainStamp({ retainContext: "   " }, ctx()).context).toBeUndefined();
+  });
+});
+
+describe("resolveRecallTags (#4226)", () => {
+  it("resolves the retainTags placeholders and keeps the namespaces only writes reserve", () => {
+    const name = repo.split("/").pop()!;
+    expect(resolveRecallTags(["project:{gitProject}", "harness:{harness}", " "], ctx())).toEqual([
+      `project:${name}`,
+      "harness:codex",
+    ]);
+    expect(resolveRecallTags([], ctx())).toEqual([]);
+  });
+});
+
+describe("recallTagGroups (#7037)", () => {
+  const groups = [
+    ["project:mod-core", "project:mod-prompts", "project:mod-actions"],
+    ["project:dotfiles", "project:notes"],
+  ];
+
+  it("adds every group that shares a tag with the resolved list, deduplicated", () => {
+    expect(resolveRecallTags(["project:mod-prompts", "env:work"], ctx(), groups)).toEqual([
+      "project:mod-prompts",
+      "env:work",
+      "project:mod-core",
+      "project:mod-actions",
+    ]);
+  });
+
+  it("leaves the list exactly as resolved when no group matches or none is set", () => {
+    const tags = ["project:other", "project:other"];
+    expect(resolveRecallTags(tags, ctx(), groups)).toEqual(tags);
+    expect(resolveRecallTags(tags, ctx())).toEqual(tags);
+    expect(resolveRecallTags([], ctx(), groups)).toEqual([]);
+  });
+
+  it("skips groups under the all-tags match modes, where extra tags would match nothing", () => {
+    for (const match of ["all", "all_strict"] as const)
+      expect(resolveRecallTags(["project:mod-core"], ctx(), groups, match)).toEqual([
+        "project:mod-core",
+      ]);
+    expect(resolveRecallTags(["project:mod-core"], ctx(), groups, "any_strict")).toHaveLength(3);
   });
 });

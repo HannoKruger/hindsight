@@ -3,6 +3,7 @@
 Documents API examples for Hindsight.
 Run: python examples/api/documents.py
 """
+import asyncio
 import os
 import requests
 
@@ -57,42 +58,36 @@ client.retain(
 
 
 # [docs:document-list]
-from hindsight_client_api import ApiClient, Configuration
-from hindsight_client_api.api import DocumentsApi
+# List all documents
+result = client.list_documents(bank_id="my-bank")
+print(f"Total documents: {result.total}")
 
-async def list_documents_example():
-    config = Configuration(host="http://localhost:8888")
-    api_client = ApiClient(config)
-    api = DocumentsApi(api_client)
+# Filter by document ID substring
+result = client.list_documents(bank_id="my-bank", q="report")
 
-    # List all documents
-    result = await api.list_documents(bank_id="my-bank")
-    print(f"Total documents: {result.total}")
+# Filter by tags — only docs tagged with "team-a" (untagged excluded)
+result = client.list_documents(bank_id="my-bank", tags=["team-a"], tags_match="any_strict")
 
-    # Filter by document ID substring
-    result = await api.list_documents(bank_id="my-bank", q="report")
+# Combine ID search and tags
+result = client.list_documents(
+    bank_id="my-bank",
+    q="meeting",
+    tags=["team-a", "team-b"],
+    tags_match="all_strict",  # must have both tags
+)
 
-    # Filter by tags — only docs tagged with "team-a" (untagged excluded)
-    result = await api.list_documents(
-        bank_id="my-bank",
-        tags=["team-a"],
-        tags_match="any_strict",
-    )
+# Compound filter: tagged "team-a" OR "team-b", and NOT "archived"
+result = client.list_documents(
+    bank_id="my-bank",
+    tag_groups=[
+        {"or": [{"tags": ["team-a"]}, {"tags": ["team-b"]}]},
+        {"not": {"tags": ["archived"]}},
+    ],
+)
 
-    # Combine ID search and tags
-    result = await api.list_documents(
-        bank_id="my-bank",
-        q="meeting",
-        tags=["team-a", "team-b"],
-        tags_match="all_strict",  # must have both tags
-    )
-
-    # Paginate
-    result = await api.list_documents(bank_id="my-bank", limit=20, offset=40)
-    print(f"Page items: {len(result.items)}")
-
-import asyncio
-asyncio.run(list_documents_example())
+# Paginate
+result = client.list_documents(bank_id="my-bank", limit=20, offset=40)
+print(f"Page items: {len(result.items)}")
 # [/docs:document-list]
 
 
@@ -101,7 +96,7 @@ from hindsight_client_api import ApiClient, Configuration
 from hindsight_client_api.api import DocumentsApi
 
 async def get_document_example():
-    config = Configuration(host="http://localhost:8888")
+    config = Configuration(host=HINDSIGHT_URL)
     api_client = ApiClient(config)
     api = DocumentsApi(api_client)
 
@@ -119,14 +114,29 @@ async def get_document_example():
 asyncio.run(get_document_example())
 # [/docs:document-get]
 
+# [docs:document-history]
+async def document_history_example():
+    api = DocumentsApi(ApiClient(Configuration(host=HINDSIGHT_URL)))
 
-# [docs:document-update]
+    # What each retain, fact edit and consolidation did to this document, newest first
+    history = await api.get_document_history(bank_id="my-bank", document_id="meeting-2024-03-15", limit=50)
+    for event in history.items:
+        print(
+            f"{event.created_at} {event.kind}: +{event.facts_added}/-{event.facts_removed} facts, "
+            f"observations removed: {event.observations_removed.ids}"
+        )
+
+asyncio.run(document_history_example())
+# [/docs:document-history]
+
+
+# [docs:document-update-tags]
 from hindsight_client_api import ApiClient, Configuration
 from hindsight_client_api.api import DocumentsApi
 from hindsight_client_api.models import UpdateDocumentRequest
 
 async def update_document_example():
-    config = Configuration(host="http://localhost:8888")
+    config = Configuration(host=HINDSIGHT_URL)
     api_client = ApiClient(config)
     api = DocumentsApi(api_client)
 
@@ -146,7 +156,48 @@ async def update_document_example():
     )
 
 asyncio.run(update_document_example())
-# [/docs:document-update]
+# [/docs:document-update-tags]
+
+
+async def _set_tags(tags: list[str]) -> None:
+    api = DocumentsApi(ApiClient(Configuration(host=HINDSIGHT_URL)))
+    await api.update_document(
+        bank_id="my-bank", document_id="meeting-2024-03-15", update_document_request=UpdateDocumentRequest(tags=tags)
+    )
+
+
+async def _current_tags() -> list[str] | None:
+    api = DocumentsApi(ApiClient(Configuration(host=HINDSIGHT_URL)))
+    doc = await api.get_document(bank_id="my-bank", document_id="meeting-2024-03-15")
+    return doc.tags
+
+
+# Start from two tags so the partial update below has one to remove and one to keep.
+asyncio.run(_set_tags(["team-a", "team-b"]))
+
+# [docs:document-update-tags-partial]
+from hindsight_client_api import ApiClient, Configuration
+from hindsight_client_api.api import DocumentsApi
+from hindsight_client_api.models import UpdateDocumentRequest
+
+
+async def update_some_tags_example():
+    config = Configuration(host=HINDSIGHT_URL)
+    api = DocumentsApi(ApiClient(config))
+
+    # Add one tag and remove another; every other tag stays
+    await api.update_document(
+        bank_id="my-bank",
+        document_id="meeting-2024-03-15",
+        update_document_request=UpdateDocumentRequest(add_tags=["team-c"], remove_tags=["team-a"]),
+    )
+
+
+asyncio.run(update_some_tags_example())
+# [/docs:document-update-tags-partial]
+
+_partial_tags = asyncio.run(_current_tags())
+assert _partial_tags == ["team-b", "team-c"], f"expected ['team-b', 'team-c'], got {_partial_tags}"
 
 
 # [docs:document-delete]
@@ -154,7 +205,7 @@ from hindsight_client_api import ApiClient, Configuration
 from hindsight_client_api.api import DocumentsApi
 
 async def delete_document_example():
-    config = Configuration(host="http://localhost:8888")
+    config = Configuration(host=HINDSIGHT_URL)
     api_client = ApiClient(config)
     api = DocumentsApi(api_client)
 
@@ -168,6 +219,35 @@ async def delete_document_example():
 
 asyncio.run(delete_document_example())
 # [/docs:document-delete]
+
+
+# [docs:document-bulk-delete]
+from hindsight_client_api.models import DeleteDocumentsRequest
+
+async def delete_documents_example():
+    config = Configuration(host=HINDSIGHT_URL)
+    api_client = ApiClient(config)
+    api = DocumentsApi(api_client)
+
+    # Preview: what deleting every "meeting-2024-03-15-section-*" document would remove
+    preview = await api.delete_documents(
+        bank_id="my-bank",
+        delete_documents_request=DeleteDocumentsRequest(id_prefix="meeting-2024-03-15-section-", dry_run=True),
+    )
+    print(f"Would delete {preview.counts.documents} documents, {preview.counts.memory_units} memories")
+
+    # Run it as one background operation
+    result = await api.delete_documents(
+        bank_id="my-bank",
+        delete_documents_request=DeleteDocumentsRequest(id_prefix="meeting-2024-03-15-section-"),
+    )
+    print(f"Deleting in operation {result.operation_id}")
+    return preview
+
+_bulk_preview = asyncio.run(delete_documents_example())
+# [/docs:document-bulk-delete]
+
+assert _bulk_preview.counts.documents == 3, f"expected 3 documents, got {_bulk_preview.counts.documents}"
 
 
 # =============================================================================

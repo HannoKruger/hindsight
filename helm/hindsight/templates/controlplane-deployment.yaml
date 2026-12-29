@@ -6,6 +6,9 @@ metadata:
   labels:
     {{- include "hindsight.controlPlane.labels" . | nindent 4 }}
 spec:
+  {{- with include "hindsight.revisionHistoryLimit" (dict "local" .Values.controlPlane.revisionHistoryLimit "root" .) }}
+  {{ . }}
+  {{- end }}
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.controlPlane.replicaCount }}
   {{- end }}
@@ -29,6 +32,10 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.controlPlane.extraInitContainers }}
+      initContainers:
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
       containers:
       - name: control-plane
         securityContext:
@@ -67,6 +74,9 @@ spec:
           {{- toYaml .Values.controlPlane.readinessProbe | nindent 10 }}
         resources:
           {{- toYaml .Values.controlPlane.resources | nindent 10 }}
+      {{- with .Values.controlPlane.extraContainers }}
+      {{- toYaml . | nindent 6 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -74,6 +84,10 @@ spec:
       {{- with (.Values.controlPlane.affinity | default .Values.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.controlPlane.topologySpreadConstraints | default .Values.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "hindsight.topologySpreadConstraints" (dict "constraints" . "selectorLabels" (include "hindsight.controlPlane.selectorLabels" $)) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

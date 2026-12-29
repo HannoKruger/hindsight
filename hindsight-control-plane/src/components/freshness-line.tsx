@@ -3,6 +3,7 @@
 import { useTranslations } from "next-intl";
 import { formatAbsoluteDateTime, formatRelativeTime, formatWatermark } from "@/lib/relative-time";
 import { cn } from "@/lib/utils";
+import type { RefreshAttempt } from "@/lib/use-refresh-attempts";
 import { NextRefresh } from "./next-refresh";
 import { StalenessBadge } from "./staleness-badge";
 
@@ -47,12 +48,18 @@ export function FreshnessLine({
   trigger,
   lastRefreshedAt,
   lastMemorySeenAt,
+  refreshFailedAt,
+  attempt,
   className,
 }: {
   isStale: boolean | null | undefined;
   trigger?: TriggerLike | null;
   lastRefreshedAt: string | null;
   lastMemorySeenAt?: string | null;
+  /** ISO time of the last failed refresh, or null when the last one succeeded. */
+  refreshFailedAt?: string | null;
+  /** A refresh that is queued or running for this model, if any. */
+  attempt?: RefreshAttempt | null;
   className?: string;
 }) {
   const t = useTranslations("mentalModels");
@@ -66,10 +73,16 @@ export function FreshnessLine({
         className
       )}
     >
-      <StalenessBadge isStale={isStale} trigger={trigger} variant="inline" />
+      <StalenessBadge
+        isStale={isStale}
+        trigger={trigger}
+        refreshFailedAt={refreshFailedAt}
+        attempt={attempt}
+        variant="inline"
+      />
       {lastRefreshedAt && (
         <>
-          {isStale !== null && isStale !== undefined && <Sep />}
+          {(refreshFailedAt || attempt || (isStale !== null && isStale !== undefined)) && <Sep />}
           <span title={formatAbsoluteDateTime(lastRefreshedAt)}>
             {t("freshnessRefreshed", { time: formatRelativeTime(lastRefreshedAt) })}
           </span>
@@ -85,7 +98,8 @@ export function FreshnessLine({
       )}
       <Sep />
       <span>
-        {t("freshnessNext")} <NextRefresh trigger={trigger} />
+        {t("freshnessNext")}{" "}
+        <NextRefresh trigger={trigger} refreshFailedAt={refreshFailedAt} attempt={attempt} />
       </span>
       {factTypes && (
         <>

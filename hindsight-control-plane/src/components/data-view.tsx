@@ -1,9 +1,19 @@
 "use client";
 
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
-import { useTranslations } from "next-intl";
+import { useTranslations, useLocale } from "next-intl";
 import { client } from "@/lib/api";
+import {
+  GraphParams,
+  cachedGraph,
+  fetchGraph,
+  isFresh,
+  prefetchGraph,
+  sameGraph,
+  storeGraph,
+} from "@/lib/graph-cache";
 import { useBank } from "@/lib/bank-context";
+import { formatLocalDate } from "@/lib/relative-time";
 import {
   AppliedMemoryFilters,
   hasActiveMemoryFilters,
@@ -15,6 +25,8 @@ import { Input } from "@/components/ui/input";
 import {
   Calendar,
   ZoomIn,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   ZoomOut,
   ChevronLeft,
   ChevronRight,
@@ -25,9 +37,7 @@ import {
   RefreshCw,
   CheckCircle,
   Clock,
-  List,
   Search,
-  Layers,
 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -51,10 +61,25 @@ import { convertHindsightGraphData, GraphNode } from "./graph-data";
 import { Constellation } from "./constellation";
 import { TagFilterInput } from "./tag-filter-input";
 import { ObservationScopeFilter, ObservationScope } from "./observation-scope-filter";
-import { ScatterChart, Plus, FileText } from "lucide-react";
+import { Plus } from "lucide-react";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 type FactType = "world" | "experience" | "observation";
 type ViewMode = "table" | "timeline" | "constellation";
+const DEFAULT_FETCH_LIMIT = 1000;
+
+// Constellation, table or timeline: kept across tabs and visits, so someone who
+// works in the table doesn't land back on the constellation every time.
+const VIEW_MODE_KEY = "hindsight.memories.viewMode";
+function readViewMode(): ViewMode {
+  try {
+    const v = localStorage.getItem(VIEW_MODE_KEY);
+    if (v === "table" || v === "timeline" || v === "constellation") return v;
+  } catch {
+    // No storage (server render, blocked): use the default.
+  }
+  return "constellation";
+}
 
 // Categorical palette for coloring observation scopes (exact tag sets) when
 // "Group by scope" clusters the constellation. Distinct, reasonably separable hues.
@@ -83,6 +108,8 @@ interface DataViewProps {
   chunkId?: string;
   compact?: boolean;
   onExpandToggle?: () => void;
+  /** Sibling tabs to warm in the background once this one has loaded. */
+  prefetchTypes?: FactType[];
 }
 
 export function DataView({
@@ -91,13 +118,34 @@ export function DataView({
   chunkId,
   compact = false,
   onExpandToggle,
+  prefetchTypes,
 }: DataViewProps) {
   const t = useTranslations("dataView");
   const tAddDoc = useTranslations("addDocument");
   const { currentBank } = useBank();
-  const [viewMode, setViewMode] = useState<ViewMode>("constellation");
+  const [viewMode, setViewMode] = useState<ViewMode>(readViewMode);
+  const chooseViewMode = (mode: ViewMode) => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem(VIEW_MODE_KEY, mode);
+    } catch {
+      // Storage blocked: the choice just won't outlive this view.
+    }
+  };
   const [compactMode, setCompactMode] = useState(compact);
-  const [data, setData] = useState<any>(null);
+  // Open on whatever this tab showed last (if anything), not on a spinner.
+  const [data, setData] = useState<any>(
+    () =>
+      (currentBank &&
+        cachedGraph({
+          bank_id: currentBank,
+          type: factType,
+          limit: DEFAULT_FETCH_LIMIT,
+          document_id: documentId,
+          chunk_id: chunkId,
+        })?.data) ??
+      null
+  );
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [tagFilters, setTagFilters] = useState<string[]>([]);
@@ -121,7 +169,7 @@ export function DataView({
   const itemsPerPage = 100;
 
   // Fetch limit state - how many memories to load from the API
-  const [fetchLimit, setFetchLimit] = useState(1000);
+  const [fetchLimit, setFetchLimit] = useState(DEFAULT_FETCH_LIMIT);
 
   // Which timestamp drives the constellation recency color
   type RecencyBasis = "mentioned_at" | "occurred_start" | "occurred_end";
@@ -157,44 +205,103 @@ export function DataView({
     });
   };
 
+  const loadConsolidationStatus = async () => {
+    if (!currentBank || factType !== "observation") return;
+    try {
+      const stats: any = await client.getBankStats(currentBank);
+      setConsolidationStatus({
+        pending_consolidation: stats.pending_consolidation || 0,
+        last_consolidated_at: stats.last_consolidated_at || null,
+      });
+    } catch {
+      // Error toast is shown automatically by the API client interceptor
+    }
+  };
+
+  // The read this view is waiting on. A newer read, or leaving the tab,
+  // cancels it so it stops competing with the one the user is looking at.
+  const readRef = useRef<AbortController | null>(null);
+  useEffect(
+    () => () => {
+      readRef.current?.abort();
+      // A remount (StrictMode does one in dev) must load again, not be
+      // collapsed into the read this cleanup just cancelled.
+      lastAutoLoadSig.current = null;
+    },
+    []
+  );
+
   // `silent` skips the loading spinner — used by the background consolidation
-  // poll so the view refreshes in place without flashing.
+  // poll so the view refreshes in place without flashing; a silent read never
+  // cancels one the user started. `force` skips the cache (refresh, poll).
   const loadData = async (
     limit?: number,
     q?: string,
     tags?: string[],
     tagsMatch?: string,
-    silent = false
+    silent = false,
+    force = false
   ) => {
     if (!currentBank) return;
+    if (silent && readRef.current) return;
 
+    const params: GraphParams = {
+      bank_id: currentBank,
+      type: factType,
+      limit: limit ?? fetchLimit,
+      q,
+      tags,
+      tags_match: tagsMatch,
+      document_id: documentId,
+      chunk_id: chunkId,
+    };
+    const applied = { q: q ?? "", tags: tags ?? [], tagsMatch };
+
+    const hit = force ? undefined : cachedGraph(params);
+    if (hit) {
+      setData(hit.data);
+      setAppliedFilters(applied);
+      if (isFresh(hit)) {
+        readRef.current?.abort();
+        readRef.current = null;
+        setLoading(false);
+        loadConsolidationStatus();
+        return;
+      }
+      silent = true;
+    }
+
+    readRef.current?.abort();
+    const read = new AbortController();
+    readRef.current = read;
     if (!silent) setLoading(true);
     try {
-      const graphData: any = await client.getGraph({
-        bank_id: currentBank,
-        type: factType,
-        limit: limit ?? fetchLimit,
-        q,
-        tags,
-        tags_match: tagsMatch,
-        document_id: documentId,
-        chunk_id: chunkId,
-      });
-      setData(graphData);
-      setAppliedFilters({ q: q ?? "", tags: tags ?? [], tagsMatch });
-
-      // Fetch consolidation status for observations
-      if (factType === "observation") {
-        const stats: any = await client.getBankStats(currentBank);
-        setConsolidationStatus({
-          pending_consolidation: stats.pending_consolidation || 0,
-          last_consolidated_at: stats.last_consolidated_at || null,
-        });
+      const graphData: any = await fetchGraph(params, read.signal);
+      if (read.signal.aborted) return;
+      storeGraph(params, graphData);
+      // A background refresh that found nothing new keeps the old object, so the
+      // constellation doesn't lay itself out again for the same memories.
+      setData((prev: unknown) => (sameGraph(prev, graphData) ? prev : graphData));
+      setAppliedFilters(applied);
+      loadConsolidationStatus();
+      // The sibling tabs are one click away and each read is slow on a big
+      // bank: warm them now, one after another, behind the visible one.
+      if (prefetchTypes && !q && !tags) {
+        prefetchTypes.reduce(
+          (chain, ft) =>
+            chain.then(() =>
+              prefetchGraph({ bank_id: currentBank, type: ft, limit: DEFAULT_FETCH_LIMIT })
+            ),
+          Promise.resolve()
+        );
       }
     } catch (error) {
       // Error toast is shown automatically by the API client interceptor
     } finally {
-      if (!silent) setLoading(false);
+      if (readRef.current === read) {
+        readRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -474,7 +581,7 @@ export function DataView({
   useEffect(() => {
     pollTickRef.current = () => {
       const { tags, match } = resolveTagQuery();
-      loadData(undefined, searchQuery || undefined, tags, match, true);
+      loadData(undefined, searchQuery || undefined, tags, match, true, true);
       loadScopes();
     };
   });
@@ -493,7 +600,7 @@ export function DataView({
         </div>
       ) : data && shouldShowEmptyBankState(data.total_units, appliedFilters) ? (
         <div className="text-center py-20">
-          <FileText className="w-10 h-10 mx-auto mb-4 text-muted-foreground/50" />
+          <FEATURE_ICONS.memories className="w-10 h-10 mx-auto mb-4 text-muted-foreground/50" />
           <h3 className="text-base font-medium text-foreground mb-1">{t("noMemoriesYet")}</h3>
           {!documentId && !chunkId && (
             <>
@@ -600,8 +707,8 @@ export function DataView({
               </Button>
             </div>
           ) : (
-            <div className="flex items-center justify-between mb-6">
-              <div className="flex items-center gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 {compact && (
                   <Button
                     variant="ghost"
@@ -680,7 +787,14 @@ export function DataView({
                           onClick={() =>
                             (() => {
                               const { tags, match } = resolveTagQuery();
-                              loadData(fetchLimit, searchQuery || undefined, tags, match);
+                              loadData(
+                                fetchLimit,
+                                searchQuery || undefined,
+                                tags,
+                                match,
+                                false,
+                                true
+                              );
                             })()
                           }
                           disabled={loading}
@@ -694,38 +808,38 @@ export function DataView({
                   </span>
                 )}
               </div>
-              <div className="flex items-center gap-2 bg-muted rounded-lg p-1">
+              <div className="flex max-w-full items-center gap-2 overflow-x-auto bg-muted rounded-lg p-1">
                 <button
-                  onClick={() => setViewMode("constellation")}
+                  onClick={() => chooseViewMode("constellation")}
                   className={`px-3 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${
                     viewMode === "constellation"
                       ? "bg-background text-foreground shadow-sm"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  <ScatterChart className="w-4 h-4" />
+                  <FEATURE_ICONS.constellation className="w-4 h-4" />
                   {t("constellation")}
                 </button>
                 <button
-                  onClick={() => setViewMode("table")}
+                  onClick={() => chooseViewMode("table")}
                   className={`px-3 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${
                     viewMode === "table"
                       ? "bg-background text-foreground shadow-sm"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  <List className="w-4 h-4" />
+                  <FEATURE_ICONS.table className="w-4 h-4" />
                   {t("table")}
                 </button>
                 <button
-                  onClick={() => setViewMode("timeline")}
+                  onClick={() => chooseViewMode("timeline")}
                   className={`px-3 py-1.5 rounded-md text-sm font-medium transition-all flex items-center gap-1.5 ${
                     viewMode === "timeline"
                       ? "bg-background text-foreground shadow-sm"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  <Calendar className="w-4 h-4" />
+                  <FEATURE_ICONS.timeline className="w-4 h-4" />
                   {t("timeline")}
                 </button>
               </div>
@@ -740,7 +854,7 @@ export function DataView({
                 <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
                   {factType === "observation" && (
                     <div className="flex items-center gap-2">
-                      <Layers className="w-3.5 h-3.5 text-muted-foreground" />
+                      <FEATURE_ICONS.observationScopes className="w-3.5 h-3.5 text-muted-foreground" />
                       <span className="text-xs font-medium text-muted-foreground">
                         {t("groupByScope")}
                       </span>
@@ -834,10 +948,7 @@ export function DataView({
                   }
                   heatLegendEndpoints={
                     !(factType === "observation" && groupByScope) && recencyLookup
-                      ? [
-                          new Date(recencyLookup.minT).toISOString().slice(0, 10),
-                          new Date(recencyLookup.maxT).toISOString().slice(0, 10),
-                        ]
+                      ? [formatLocalDate(recencyLookup.minT), formatLocalDate(recencyLookup.maxT)]
                       : undefined
                   }
                 />
@@ -1086,7 +1197,7 @@ export function DataView({
       ) : (
         <div className="flex items-center justify-center py-20">
           <div className="text-center">
-            <ScatterChart className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
+            <FEATURE_ICONS.constellation className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
             <div className="text-sm text-muted-foreground">{t("noDataAvailable")}</div>
           </div>
         </div>
@@ -1122,27 +1233,34 @@ export function TimelineView({
   onMemoryClick: (id: string) => void;
 }) {
   const t = useTranslations("dataView");
+  const locale = useLocale();
   const [granularity, setGranularity] = useState<Granularity>("month");
+  // Newest first by default, like `memories/list?order=desc`: the timeline used to be
+  // oldest-first only, which put today's memories on the last page (#5475).
+  const [newestFirst, setNewestFirst] = useState(true);
+  // Which date places a row. `mentioned_at` is set on almost every memory; `occurred_start`
+  // only when the content names an event time, so plotting by it alone hid most rows (#7248).
+  const [basis, setBasis] = useState<"mentioned_at" | "occurred_start">("mentioned_at");
   const [currentIndex, setCurrentIndex] = useState(0);
   const timelineRef = useRef<HTMLDivElement>(null);
 
-  // Filter and sort items that have occurred_start dates (using filtered data)
+  // Filter and sort items that have a date on the chosen basis (using filtered data)
   const { sortedItems, itemsWithoutDates } = useMemo(() => {
     if (!filteredRows || filteredRows.length === 0)
       return { sortedItems: [], itemsWithoutDates: [] };
 
     const withDates = filteredRows
-      .filter((row: any) => row.occurred_start)
+      .filter((row: any) => row[basis])
       .sort((a: any, b: any) => {
-        const dateA = new Date(a.occurred_start).getTime();
-        const dateB = new Date(b.occurred_start).getTime();
-        return dateA - dateB;
+        const dateA = new Date(a[basis]).getTime();
+        const dateB = new Date(b[basis]).getTime();
+        return newestFirst ? dateB - dateA : dateA - dateB;
       });
 
-    const withoutDates = filteredRows.filter((row: any) => !row.occurred_start);
+    const withoutDates = filteredRows.filter((row: any) => !row[basis]);
 
     return { sortedItems: withDates, itemsWithoutDates: withoutDates };
-  }, [filteredRows]);
+  }, [filteredRows, newestFirst, basis]);
 
   // Group items by granularity
   const timelineGroups = useMemo(() => {
@@ -1172,13 +1290,13 @@ export function TimelineView({
         case "year":
           return key;
         case "month":
-          return date.toLocaleDateString("en-US", { year: "numeric", month: "short" });
+          return date.toLocaleDateString(locale, { year: "numeric", month: "short" });
         case "week":
           const endOfWeek = new Date(date);
           endOfWeek.setDate(date.getDate() + 6);
-          return `${date.toLocaleDateString("en-US", { month: "short", day: "numeric" })} - ${endOfWeek.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}`;
+          return `${date.toLocaleDateString(locale, { month: "short", day: "numeric" })} - ${endOfWeek.toLocaleDateString(locale, { month: "short", day: "numeric", year: "numeric" })}`;
         case "day":
-          return date.toLocaleDateString("en-US", {
+          return date.toLocaleDateString(locale, {
             weekday: "short",
             month: "short",
             day: "numeric",
@@ -1189,7 +1307,7 @@ export function TimelineView({
 
     const groups: { [key: string]: { items: any[]; date: Date } } = {};
     sortedItems.forEach((row: any) => {
-      const date = new Date(row.occurred_start);
+      const date = new Date(row[basis]);
       const key = getGroupKey(date);
       if (!groups[key]) {
         // For week, parse the start date from key
@@ -1204,22 +1322,24 @@ export function TimelineView({
     });
 
     return Object.entries(groups)
-      .sort(([, a], [, b]) => a.date.getTime() - b.date.getTime())
+      .sort(([, a], [, b]) =>
+        newestFirst ? b.date.getTime() - a.date.getTime() : a.date.getTime() - b.date.getTime()
+      )
       .map(([key, { items, date }]) => ({
         key,
         label: getGroupLabel(key, date),
         items,
         date,
       }));
-  }, [sortedItems, granularity]);
+  }, [sortedItems, granularity, basis]);
 
   // Get date range info
   const dateRange = useMemo(() => {
     if (sortedItems.length === 0) return null;
-    const first = new Date(sortedItems[0].occurred_start);
-    const last = new Date(sortedItems[sortedItems.length - 1].occurred_start);
+    const first = new Date(sortedItems[0][basis]);
+    const last = new Date(sortedItems[sortedItems.length - 1][basis]);
     return { first, last };
-  }, [sortedItems]);
+  }, [sortedItems, basis]);
 
   // Navigation
   const scrollToGroup = (index: number) => {
@@ -1245,27 +1365,48 @@ export function TimelineView({
     }
   };
 
+  const basisSelect = (
+    <Select
+      value={basis}
+      onValueChange={(v) => {
+        setBasis(v as typeof basis);
+        setCurrentIndex(0);
+      }}
+    >
+      <SelectTrigger className="h-7 w-36 mr-2 text-[10px]" aria-label={t("timelineDateBasis")}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="mentioned_at">{t("mentioned")}</SelectItem>
+        <SelectItem value="occurred_start">{t("occurredStart")}</SelectItem>
+      </SelectContent>
+    </Select>
+  );
+  const basisLabel =
+    basis === "mentioned_at" ? t("recencyBasisMentioned") : t("recencyBasisOccurredStart");
+
   if (sortedItems.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-12">
-        <Calendar className="w-12 h-12 text-muted-foreground mb-3" />
+        <FEATURE_ICONS.timeline className="w-12 h-12 text-muted-foreground mb-3" />
         <div className="text-base font-medium text-foreground mb-1">{t("noTimelineData")}</div>
-        <div className="text-xs text-muted-foreground text-center max-w-md">
-          {t("noTimelineDataDescription")}
+        <div className="text-xs text-muted-foreground text-center max-w-md mb-3">
+          {t("noTimelineDataDescription", { basis: basisLabel })}
           {itemsWithoutDates.length > 0 && (
             <span className="block mt-1">
               {t("memoriesWithoutDatesInTable", { count: itemsWithoutDates.length })}
             </span>
           )}
         </div>
+        {basisSelect}
       </div>
     );
   }
 
   const formatDateTime = (dateStr: string) => {
     const date = new Date(dateStr);
-    const dateFormatted = date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-    const timeFormatted = date.toLocaleTimeString("en-US", {
+    const dateFormatted = date.toLocaleDateString(locale, { month: "short", day: "numeric" });
+    const timeFormatted = date.toLocaleTimeString(locale, {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
@@ -1285,20 +1426,40 @@ export function TimelineView({
       {/* Timeline */}
       <div>
         {/* Controls */}
-        <div className="flex items-center justify-between mb-3 gap-4">
+        <div className="flex items-center justify-between flex-wrap mb-3 gap-x-4 gap-y-2">
           <div className="text-xs text-muted-foreground">
-            {t("timelineMemoriesCount", { count: sortedItems.length })}
-            {itemsWithoutDates.length > 0 &&
-              ` ${t("timelineWithoutDates", { count: itemsWithoutDates.length })}`}
+            <span>{t("timelineMemoriesCount", { count: sortedItems.length })}</span>
             {dateRange && (
-              <span className="ml-2 text-foreground">
-                ({dateRange.first.toLocaleDateString("en-US", { month: "short", year: "numeric" })}{" "}
-                → {dateRange.last.toLocaleDateString("en-US", { month: "short", year: "numeric" })})
+              <span className="ml-1.5 text-foreground">
+                ({dateRange.first.toLocaleDateString(locale, { month: "short", year: "numeric" })} →{" "}
+                {dateRange.last.toLocaleDateString(locale, { month: "short", year: "numeric" })})
               </span>
             )}
+            {itemsWithoutDates.length > 0 &&
+              ` ${t("timelineWithoutDates", { count: itemsWithoutDates.length })}`}
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
+            {basisSelect}
+            {/* Sort order */}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setNewestFirst((v) => !v);
+                setCurrentIndex(0);
+              }}
+              className="h-7 px-2 mr-2 text-[10px] gap-1"
+              title={newestFirst ? t("sortNewestFirst") : t("sortOldestFirst")}
+            >
+              {newestFirst ? (
+                <ArrowDownWideNarrow className="h-3 w-3" />
+              ) : (
+                <ArrowUpNarrowWide className="h-3 w-3" />
+              )}
+              {newestFirst ? t("sortNewestFirst") : t("sortOldestFirst")}
+            </Button>
+
             {/* Zoom controls */}
             <div className="flex items-center border border-border rounded mr-2">
               <Button
@@ -1407,10 +1568,10 @@ export function TimelineView({
                     {/* Date & Time */}
                     <div className="w-[60px] text-right pr-3 pt-1 flex-shrink-0">
                       <div className="text-[10px] text-muted-foreground">
-                        {formatDateTime(item.occurred_start).date}
+                        {formatDateTime(item[basis]).date}
                       </div>
                       <div className="text-[9px] text-muted-foreground/70">
-                        {formatDateTime(item.occurred_start).time}
+                        {formatDateTime(item[basis]).time}
                       </div>
                     </div>
 

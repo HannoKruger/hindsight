@@ -32,7 +32,7 @@ The effect is cumulative. After a week, you stop noticing the things you don't h
 
 ## How the shared memory stack is wired together
 
-If you're using [Hindsight Cloud](https://ui.hindsight.vectorize.io/signup), none of the OAuth complexity below applies — it already speaks OAuth 2.1, so all cloud clients connect directly. The proxy setup is only needed if you're self-hosting.
+If you're using [Hindsight Cloud](https://ui.hindsight.ai), none of the OAuth complexity below applies — it already speaks OAuth 2.1, so all cloud clients connect directly. The proxy setup is only needed if you're self-hosting.
 
 My [Hindsight](/developer/api/quickstart) bank runs in Docker on an M4 Mac Mini (same as my OpenClaw). All clients connect to the same bank, but each one connects differently.
 
@@ -49,7 +49,7 @@ I built the Worker with `@cloudflare/workers-oauth-provider`, which handles most
 
 ## Getting them to store memories
 
-Both OpenClaw and Claude Code's CLI already have native hook systems that Hindsight can latch onto. The [hindsight-openclaw plugin](/sdks/integrations/openclaw) auto-retains after each turn and auto-recalls before each response. The [hindsight-memory plugin for Claude Code](/sdks/integrations/claude-code) does the same thing using Claude Code's hook architecture: `SessionStart` for health checks, `UserPromptSubmit` for auto-recall, and `Stop` for auto-retain. No prompting needed. Memory just happens.
+Both OpenClaw and Claude Code's CLI already have native hook systems that Hindsight can latch onto. The [hindsight-openclaw plugin](/sdks/integrations/openclaw) auto-retains after each turn and auto-recalls before each response. The [hindsight-memory plugin for Claude Code](/sdks/integrations/coding-agents) does the same thing using Claude Code's hook architecture: `SessionStart` for health checks, `UserPromptSubmit` for auto-recall, and `Stop` for auto-retain. No prompting needed. Memory just happens.
 
 But for Claude outside of the Claude Code CLI, I can't benefit from those hooks directly. Instead, I use instructions. For Claude Code and the VS Code extension, a user-level `CLAUDE.md` file tells them how and when to use recall, retain, and reflect. For the Claude desktop and mobile apps and browser, the same instructions go into "user preferences" in the app settings.
 
@@ -63,10 +63,10 @@ I'm working with the Hindsight team to contribute the Worker as a reference OAut
 
 The multi-client, single-bank pattern is where Hindsight has a real edge. Hindsight's architecture already supports sharing across all of them, with just a small gap to close on the OAuth front. One thing would further improve this pattern: MCP lifecycle hooks in the Claude apps. Claude Code's CLI already has them, and Hindsight's plugin uses them for automatic memory. Bringing the same capability to the desktop and mobile apps would close the last gap.
 
-The easiest way to try this pattern is [Hindsight Cloud](https://ui.hindsight.vectorize.io/signup) — no infrastructure, no OAuth proxy, connects directly to all cloud clients. Self-hosters can use the Worker reference once it's published.
+The easiest way to try this pattern is [Hindsight Cloud](https://ui.hindsight.ai) — no infrastructure, no OAuth proxy, connects directly to all cloud clients. Self-hosters can use the Worker reference once it's published.
 
-- **Get started with Hindsight Cloud**: [ui.hindsight.vectorize.io/signup](https://ui.hindsight.vectorize.io/signup)
-- **Claude Code integration**: [/sdks/integrations/claude-code](/sdks/integrations/claude-code)
+- **Get started with Hindsight Cloud**: [ui.hindsight.ai](https://ui.hindsight.ai)
+- **Claude Code integration**: [/sdks/integrations/coding-agents](/sdks/integrations/coding-agents)
 - **OpenClaw integration**: [/sdks/integrations/openclaw](/sdks/integrations/openclaw)
 - **Self-hosting quickstart**: [/developer/api/quickstart](/developer/api/quickstart)
 

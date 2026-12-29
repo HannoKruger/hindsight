@@ -1,63 +1,48 @@
 """
 Daemon mode support for Hindsight API.
 
-Provides idle timeout for running as a background daemon.
+Provides process detachment for running as a background daemon.
+
+The daemon used to auto-exit after a configurable idle period.  That was
+removed: idleness was measured as "time since the last request *started*", so a
+long retain/reflect/consolidation call that outlived the timeout got SIGTERM'd
+mid-flight (#3903).  A daemon now runs until it is stopped.  ``--idle-timeout``
+is still accepted so existing launchers keep working, but it does nothing.
 """
 
 from __future__ import annotations
 
-import asyncio
-import logging
 import os
 import platform
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import IO
 
-logger = logging.getLogger(__name__)
+from .config import ENV_DAEMON_LOG, get_config
 
 # Default daemon configuration
 DEFAULT_DAEMON_PORT = 8888
-DEFAULT_IDLE_TIMEOUT = 0  # 0 = no auto-exit (hindsight-embed passes its own timeout)
 
-# Allow override via environment variable for profile-specific logs
-DAEMON_LOG_PATH = Path(os.getenv("HINDSIGHT_API_DAEMON_LOG", str(Path.home() / ".hindsight" / "daemon.log")))
+
+def daemon_log_path() -> Path:
+    """Where the daemon redirects its stdio (HINDSIGHT_API_DAEMON_LOG).
+
+    Resolved per call, not once at import: this module is imported by ``main`` at
+    module scope, which is *before* ``main()`` runs ``load_dotenv_for_entrypoint()``.
+    Reading the config here at import time would build and cache it from an
+    environment that has not yet had the discovered ``.env`` applied — and since that
+    config is then cached for the process, every later reader would see the wrong
+    values too (a whole `.env` silently ignored).
+    """
+    return Path(get_config().daemon_log or Path.home() / ".hindsight" / "daemon.log")
+
 
 # Internal env var: set by daemonize() in the re-exec'd child so the child
 # skips re-exec and just redirects stdio.  Also set by hindsight-embed's
 # DaemonEmbedManager so the daemon launched via Popen skips re-exec entirely
 # (hindsight-embed's Popen already provides a clean, detached process).
 ENV_DAEMON_CHILD = "_HINDSIGHT_DAEMON_CHILD"
-
-
-class IdleTimeoutMiddleware:
-    """ASGI middleware that tracks activity and exits after idle timeout."""
-
-    def __init__(self, app, idle_timeout: int = DEFAULT_IDLE_TIMEOUT):
-        self.app = app
-        self.idle_timeout = idle_timeout
-        self.last_activity = time.time()
-
-    async def __call__(self, scope, receive, send):
-        self.last_activity = time.time()
-        await self.app(scope, receive, send)
-
-    async def _check_idle(self):
-        """Exit the daemon after the configured period without requests."""
-        if self.idle_timeout <= 0:
-            return
-
-        while True:
-            await asyncio.sleep(30)
-            idle_time = time.time() - self.last_activity
-            if idle_time > self.idle_timeout:
-                logger.info(f"Idle timeout reached ({self.idle_timeout}s), shutting down daemon")
-                await asyncio.sleep(1)
-                import signal
-
-                os.kill(os.getpid(), signal.SIGTERM)
 
 
 def _detach_popen_kwargs(log_handle: IO[bytes]) -> dict:
@@ -93,7 +78,7 @@ def _redirect_stdio_to_log() -> None:
 
     Called in the daemon child process after re-exec.
     """
-    DAEMON_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    daemon_log_path().parent.mkdir(parents=True, exist_ok=True)
 
     sys.stdout.flush()
     sys.stderr.flush()
@@ -101,7 +86,7 @@ def _redirect_stdio_to_log() -> None:
     with open(os.devnull, "r") as devnull:
         os.dup2(devnull.fileno(), sys.stdin.fileno())
 
-    log_fd = open(DAEMON_LOG_PATH, "a")
+    log_fd = open(daemon_log_path(), "a")
     os.dup2(log_fd.fileno(), sys.stdout.fileno())
     os.dup2(log_fd.fileno(), sys.stderr.fileno())
 
@@ -125,12 +110,14 @@ def daemonize():
       No fork, no re-exec.
 
     On Windows there is no fork model: the spawning parent is expected to
-    detach us via ``CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`` and to
+    background us via ``CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`` and to
     redirect stdout/stderr to ``HINDSIGHT_API_DAEMON_LOG`` before exec.
+    (hindsight-embed used ``DETACHED_PROCESS`` until #4562: leaving the launcher
+    with no console let its children allocate a visible one.)
     We still ensure the log directory exists.
     """
     if sys.platform == "win32":
-        DAEMON_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        daemon_log_path().parent.mkdir(parents=True, exist_ok=True)
         return
 
     # If we are already the daemon child (re-exec'd by a previous daemonize()
@@ -149,11 +136,11 @@ def daemonize():
 
     env = os.environ.copy()
     env[ENV_DAEMON_CHILD] = "1"
-    env["HINDSIGHT_API_DAEMON_LOG"] = str(DAEMON_LOG_PATH)
+    env[ENV_DAEMON_LOG] = str(daemon_log_path())
 
-    DAEMON_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    daemon_log_path().parent.mkdir(parents=True, exist_ok=True)
 
-    with open(DAEMON_LOG_PATH, "ab") as log_handle:
+    with open(daemon_log_path(), "ab") as log_handle:
         subprocess.Popen(cmd, env=env, **_detach_popen_kwargs(log_handle))
 
     sys.exit(0)

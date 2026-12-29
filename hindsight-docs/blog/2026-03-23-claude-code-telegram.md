@@ -1,5 +1,6 @@
 ---
 title: "OpenClaude: Build a Claude Code Agent with Long-Term Memory — and Take It Everywhere"
+description: "Run Claude Code on Telegram and connect it to Hindsight, so the agent you talk to from your phone remembers your past conversations."
 authors: [fabioscarsi, nicoloboschi]
 date: 2026-03-23T12:00
 tags: [claude-code, telegram, hindsight, memory, mcp, agents, tutorial]
@@ -159,8 +160,7 @@ This is completely automatic. Once installed, every conversation builds your age
 ### Step 7: Install the Hindsight Plugin
 
 ```bash
-claude plugin marketplace add vectorize-io/hindsight
-claude plugin install hindsight-memory
+npx @vectorize-io/hindsight-coding-agents install claude-code
 ```
 
 ### Step 8: Configure Your LLM Provider
@@ -315,11 +315,11 @@ The Hindsight plugin for Claude Code is [open source][12] and works with any Cla
 
 Set it up, use it for a week, and see the difference.
 
-[1]:	https://vectorize.io/hindsight
+[1]:	https://hindsight.ai
 [2]:	https://openclaw.ai
 [3]:	https://t.me/botfather
 [4]:	https://t.me/userinfobot
-[5]:	https://vectorize.io/hindsight
+[5]:	https://hindsight.ai
 [6]:	https://github.com/vectorize-io/hindsight/tree/main/hindsight-integrations/openclaw
 [7]:	https://github.com/vectorize-io/hindsight/tree/main/hindsight-integrations/claude-code
 [9]:	https://github.com/vectorize-io/hindsight/tree/main/hindsight-integrations/claude-code

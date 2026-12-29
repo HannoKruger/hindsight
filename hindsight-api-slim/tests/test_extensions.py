@@ -7,7 +7,6 @@ from fastapi import APIRouter
 from fastapi.testclient import TestClient
 
 from hindsight_api.extensions import (
-    ApiKeyTenantExtension,
     AuthenticationError,
     BankReadContext,
     BankReadOperation,
@@ -33,6 +32,7 @@ from hindsight_api.extensions import (
     ValidationResult,
     load_extension,
 )
+from hindsight_api.extensions.builtin.tenant import ApiKeyTenantExtension
 
 
 class TestExtensionLoader:
@@ -280,6 +280,8 @@ class TestMemoryEngineValidation:
         memory = memory_with_validator
         bank_id = "test-recall-validation"
         ctx = RequestContext()
+        # Recall 404s for a bank nobody created (#4442), so create it first.
+        await memory.ensure_bank_profile(bank_id, request_context=ctx)
 
         # First recall should pass validation
         await memory.recall_async(bank_id, "test query", fact_type=["world"], request_context=ctx)
@@ -340,7 +342,7 @@ class TestMemoryEngineValidation:
         assert "bank creation not allowed" in str(exc_info.value)
         assert len(validator.create_bank_calls) == 1
         assert validator.create_bank_calls[0].bank_id == bank_id
-        assert await memory.get_bank_profile(bank_id, request_context=ctx, create_if_missing=False) is None
+        assert await memory.get_bank_profile(bank_id, request_context=ctx) is None
 
     @pytest.mark.asyncio
     async def test_async_retain_validates_create_bank_for_missing_bank(self, memory):
@@ -360,14 +362,14 @@ class TestMemoryEngineValidation:
         assert "bank creation not allowed" in str(exc_info.value)
         assert len(validator.create_bank_calls) == 1
         assert validator.create_bank_calls[0].bank_id == bank_id
-        assert await memory.get_bank_profile(bank_id, request_context=ctx, create_if_missing=False) is None
+        assert await memory.get_bank_profile(bank_id, request_context=ctx) is None
 
     @pytest.mark.asyncio
     async def test_create_bank_validation_skips_existing_bank(self, memory):
         """Existing banks do not require create_bank validation."""
         bank_id = "test-create-bank-existing"
         ctx = RequestContext()
-        await memory.get_bank_profile(bank_id, request_context=ctx)
+        await memory.ensure_bank_profile(bank_id, request_context=ctx)
 
         validator = CreateBankRejectingValidator()
         memory._operation_validator = validator
@@ -386,12 +388,12 @@ class TestMemoryEngineValidation:
         memory._operation_validator = validator
 
         with pytest.raises(OperationValidationError) as exc_info:
-            await memory.get_bank_profile(bank_id, request_context=ctx)
+            await memory.ensure_bank_profile(bank_id, request_context=ctx)
 
         assert "bank creation not allowed" in str(exc_info.value)
         assert len(validator.create_bank_calls) == 1
         assert validator.create_bank_calls[0].bank_id == bank_id
-        assert await memory.get_bank_profile(bank_id, request_context=ctx, create_if_missing=False) is None
+        assert await memory.get_bank_profile(bank_id, request_context=ctx) is None
 
     @pytest.mark.asyncio
     async def test_http_create_or_update_validates_create_bank(self, api_client, memory):
@@ -518,11 +520,13 @@ class TestOperationHooksParameters:
         """Pre-recall hook receives all user-provided parameters."""
         from datetime import datetime, timezone
 
-        from hindsight_api.engine.memory_engine import Budget
+        from hindsight_api.engine.response_models import Budget
 
         memory, validator = memory_with_tracking_validator
         bank_id = "test-recall-params"
         ctx = RequestContext(api_key="test-key")
+        # Recall 404s for a bank nobody created (#4442), so create it first.
+        await memory.ensure_bank_profile(bank_id, request_context=ctx)
         query = "test query"
         question_date = datetime(2024, 1, 15, tzinfo=timezone.utc)
 
@@ -561,11 +565,13 @@ class TestOperationHooksParameters:
     @pytest.mark.asyncio
     async def test_recall_post_hook_receives_all_parameters_and_result(self, memory_with_tracking_validator):
         """Post-recall hook receives all parameters plus the result."""
-        from hindsight_api.engine.memory_engine import Budget
+        from hindsight_api.engine.response_models import Budget
 
         memory, validator = memory_with_tracking_validator
         bank_id = "test-recall-post"
         ctx = RequestContext(api_key="test-key")
+        # Recall 404s for a bank nobody created (#4442), so create it first.
+        await memory.ensure_bank_profile(bank_id, request_context=ctx)
 
         result = await memory.recall_async(
             bank_id=bank_id,
@@ -595,7 +601,7 @@ class TestOperationHooksParameters:
     @pytest.mark.asyncio
     async def test_reflect_pre_hook_receives_all_parameters(self, memory_with_tracking_validator):
         """Pre-reflect hook receives all user-provided parameters."""
-        from hindsight_api.engine.memory_engine import Budget
+        from hindsight_api.engine.response_models import Budget
 
         memory, validator = memory_with_tracking_validator
         bank_id = "test-reflect-params"
@@ -621,11 +627,30 @@ class TestOperationHooksParameters:
         assert pre_ctx.budget == Budget.MID
         assert pre_ctx.context == "additional context"
         assert pre_ctx.request_context == ctx
+        assert pre_ctx.operation == "reflect"
+
+    @pytest.mark.asyncio
+    async def test_reflect_hooks_see_the_operation_a_caller_names(self, memory_with_tracking_validator):
+        """An internal caller (a session's check) names its operation for the validator: both hooks
+        see it, so a deployment can gate and meter it apart from a caller's reflect."""
+        memory, validator = memory_with_tracking_validator
+        bank_id = "test-reflect-operation"
+        ctx = RequestContext(api_key="test-key")
+        await memory.retain_batch_async(
+            bank_id=bank_id, contents=[{"content": "Alice is a software engineer."}], request_context=ctx
+        )
+
+        await memory.reflect_async(
+            bank_id=bank_id, query="What does Alice do?", request_context=ctx, _validator_operation="session_check"
+        )
+
+        assert [c.operation for c in validator.pre_reflect_calls] == ["session_check"]
+        assert [r.operation for r in validator.post_reflect_calls] == ["session_check"]
 
     @pytest.mark.asyncio
     async def test_reflect_post_hook_receives_all_parameters_and_result(self, memory_with_tracking_validator):
         """Post-reflect hook receives all parameters plus the result on success."""
-        from hindsight_api.engine.memory_engine import Budget
+        from hindsight_api.engine.response_models import Budget
 
         memory, validator = memory_with_tracking_validator
         bank_id = "test-reflect-post"

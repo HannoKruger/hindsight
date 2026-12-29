@@ -90,21 +90,28 @@ def name_ends_with(name: str, suffix: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-async def _get_bank_vector_indexes(pool, bank_id: str) -> list[str]:
-    """Return index names for memory_units that match the per-bank pattern."""
+async def _bank_internal_id(pool, bank_id: str) -> str:
+    async with pool.acquire() as conn:
+        return str(await conn.fetchval("SELECT internal_id FROM banks WHERE bank_id = $1", bank_id))
+
+
+async def _get_bank_vector_indexes(pool, internal_id: str) -> list[str]:
+    """Return which of the bank's three per-bank index names exist.
+
+    Looks up only this bank's own names. The previous version filtered
+    ``pg_indexes.indexdef``, which runs ``pg_get_indexdef()`` on every index on
+    memory_units — including other xdist workers' per-bank indexes — and failed
+    with "cache lookup failed for attribute 1 of relation N" when one of those was
+    dropped mid-scan (#6748). The names come from internal_id, unique per bank, so
+    they cannot match another bank's index.
+    """
+    names = [_bank_index_name(ft, internal_id) for ft in _BANK_INDEX_FACT_TYPES]
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """
-            SELECT indexname
-            FROM pg_indexes
-            WHERE tablename = 'memory_units'
-              AND indexname LIKE 'idx_mu_emb_%'
-              AND indexdef LIKE $1
-            ORDER BY indexname
-            """,
-            f"%bank_id = '{bank_id}'%",
+            "SELECT name FROM unnest($1::text[]) AS name WHERE to_regclass(name) IS NOT NULL ORDER BY name",
+            names,
         )
-    return [row["indexname"] for row in rows]
+    return [row["name"] for row in rows]
 
 
 async def _build_bank_vector_indexes(pool, bank_id: str) -> list[str]:
@@ -135,6 +142,7 @@ async def _build_bank_vector_indexes(pool, bank_id: str) -> list[str]:
     return names
 
 
+@pytest.mark.memory_backend_incompatible
 @pytest.mark.asyncio
 async def test_retain_still_ends_up_with_per_bank_indexes(memory, request_context):
     """At the shipped default a retained bank has the coverage it always had.
@@ -151,7 +159,7 @@ async def test_retain_still_ends_up_with_per_bank_indexes(memory, request_contex
             content="Alice is a software engineer.",
             request_context=request_context,
         )
-        indexes = await _get_bank_vector_indexes(memory._pool, bank_id)
+        indexes = await _get_bank_vector_indexes(memory._pool, await _bank_internal_id(memory._pool, bank_id))
         assert indexes, "a retained bank should end up with per-bank vector indexes at the default threshold"
         for name in indexes:
             assert "_" in name
@@ -171,9 +179,9 @@ async def test_bank_creation_alone_creates_no_vector_indexes(memory, request_con
     """
     bank_id = f"test_hnsw_empty_{uuid.uuid4().hex[:8]}"
     try:
-        await memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+        await memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
-        indexes = await _get_bank_vector_indexes(memory._pool, bank_id)
+        indexes = await _get_bank_vector_indexes(memory._pool, await _bank_internal_id(memory._pool, bank_id))
         assert indexes == [], f"bank creation must not create vector indexes, got: {indexes}"
     finally:
         await memory.delete_bank(bank_id, request_context=request_context)
@@ -195,12 +203,14 @@ async def test_delete_bank_drops_vector_indexes(memory, request_context):
         request_context=request_context,
     )
     await _build_bank_vector_indexes(memory._pool, bank_id)
-    indexes_before = await _get_bank_vector_indexes(memory._pool, bank_id)
+    # Read before delete: the bank row, and with it internal_id, is gone after.
+    internal_id = await _bank_internal_id(memory._pool, bank_id)
+    indexes_before = await _get_bank_vector_indexes(memory._pool, internal_id)
     assert len(indexes_before) == 3, "setup: the bank should have indexes to drop"
 
     await memory.delete_bank(bank_id, request_context=request_context)
 
-    indexes_after = await _get_bank_vector_indexes(memory._pool, bank_id)
+    indexes_after = await _get_bank_vector_indexes(memory._pool, internal_id)
     assert indexes_after == [], f"Indexes should be dropped after bank deletion, got: {indexes_after}"
 
 
@@ -218,7 +228,8 @@ async def test_retain_idempotent_bank_creation(memory, request_context):
             content="Carol is a product manager.",
             request_context=request_context,
         )
-        after_first = await _get_bank_vector_indexes(memory._pool, bank_id)
+        internal_id = await _bank_internal_id(memory._pool, bank_id)
+        after_first = await _get_bank_vector_indexes(memory._pool, internal_id)
 
         await memory.retain_async(
             bank_id=bank_id,
@@ -226,7 +237,7 @@ async def test_retain_idempotent_bank_creation(memory, request_context):
             request_context=request_context,
         )
 
-        assert await _get_bank_vector_indexes(memory._pool, bank_id) == after_first
+        assert await _get_bank_vector_indexes(memory._pool, internal_id) == after_first
         submitted = await memory.submit_async_vector_index_maintenance(
             bank_id=bank_id, request_context=request_context, trigger=CoverageTrigger.GREW
         )
@@ -238,7 +249,7 @@ async def test_retain_idempotent_bank_creation(memory, request_context):
 @pytest.mark.asyncio
 async def test_retrieve_semantic_bm25_grouped_by_fact_type(memory, request_context):
     """Combined retrieval groups typed semantic and BM25 candidates by fact type."""
-    from hindsight_api.engine.search.retrieval import retrieve_semantic_bm25_combined_sql
+    from hindsight_api.engine.memories.pg.recall import retrieve_semantic_bm25_combined_sql
 
     bank_id = f"test_retrieval_{uuid.uuid4().hex[:8]}"
     try:
@@ -250,7 +261,7 @@ async def test_retrieve_semantic_bm25_grouped_by_fact_type(memory, request_conte
             request_context=request_context,
         )
 
-        query_emb = memory.embeddings.encode(["software engineer Alice"])
+        query_emb = await memory.embeddings.encode(["software engineer Alice"])
         query_emb_str = str(query_emb[0])
 
         fact_types = ["world", "experience"]
@@ -315,7 +326,7 @@ async def test_fetch_unit_dates_ignores_noncanonical_uuid_inputs(memory, request
 @pytest.mark.asyncio
 async def test_recall_reuses_semantic_pool_for_graph_seeds(memory, request_context, monkeypatch):
     """Default recall must not issue a second ANN query for graph entry points."""
-    from hindsight_api.engine.search import link_expansion_retrieval
+    from hindsight_api.engine.memories.pg import link_expansion
 
     async def fail_find_semantic_seeds(*args, **kwargs):
         raise AssertionError("default recall should reuse the combined semantic candidate pool")
@@ -327,7 +338,7 @@ async def test_recall_reuses_semantic_pool_for_graph_seeds(memory, request_conte
             content="Alice is a software engineer at TechCorp.",
             request_context=request_context,
         )
-        monkeypatch.setattr(link_expansion_retrieval, "_find_semantic_seeds", fail_find_semantic_seeds)
+        monkeypatch.setattr(link_expansion, "_find_semantic_seeds", fail_find_semantic_seeds)
 
         result = await memory.recall_async(
             bank_id=bank_id,
@@ -342,7 +353,7 @@ async def test_recall_reuses_semantic_pool_for_graph_seeds(memory, request_conte
 
 
 @pytest.mark.asyncio
-# Asserts *how* the graph arm seeds — that recall calls link_expansion_retrieval's
+# Asserts *how* the graph arm seeds — that recall calls link_expansion's
 # _find_semantic_seeds — rather than what it returns. A store with its own graph
 # retrieval never goes through that function, so the assertion is specific to the
 # SQL retrieval path.
@@ -350,9 +361,9 @@ async def test_recall_reuses_semantic_pool_for_graph_seeds(memory, request_conte
 async def test_recall_keeps_graph_seed_query_for_stricter_semantic_floor(memory, request_context, monkeypatch):
     """A semantic floor above the graph floor must retain the dedicated seed query."""
     from hindsight_api.engine.response_models import MinScores
-    from hindsight_api.engine.search import link_expansion_retrieval
+    from hindsight_api.engine.memories.pg import link_expansion
 
-    original_find_semantic_seeds = link_expansion_retrieval._find_semantic_seeds
+    original_find_semantic_seeds = link_expansion._find_semantic_seeds
     graph_seed_fact_types: list[str] = []
 
     async def record_find_semantic_seeds(*args, **kwargs):
@@ -366,7 +377,7 @@ async def test_recall_keeps_graph_seed_query_for_stricter_semantic_floor(memory,
             content="Alice is a software engineer at TechCorp.",
             request_context=request_context,
         )
-        monkeypatch.setattr(link_expansion_retrieval, "_find_semantic_seeds", record_find_semantic_seeds)
+        monkeypatch.setattr(link_expansion, "_find_semantic_seeds", record_find_semantic_seeds)
 
         await memory.recall_async(
             bank_id=bank_id,

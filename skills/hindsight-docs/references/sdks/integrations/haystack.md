@@ -6,6 +6,8 @@ Persistent long-term memory for [Haystack](https://haystack.deepset.ai/) agents 
 - **`create_hindsight_tools(...)`** — Returns a list of Haystack `Tool`s (`retain_memory`, `recall_memory`, `reflect_on_memory`) the model can call directly inside a turn.
 - **`HindsightMemoryWrapper`** — A Haystack `Toolset` that bundles the same tools and adds optional **auto-recall** (inject relevant memories into the system prompt before each turn) and **auto-retain** (store user + assistant messages after each turn).
 
+[View Changelog →](../../changelog/integrations/haystack.md)
+
 ## Installation
 
 ```bash
@@ -30,7 +32,7 @@ tools = create_hindsight_tools(
 )
 
 agent = Agent(
-    chat_generator=OpenAIChatGenerator(model="gpt-4o-mini"),
+    chat_generator=OpenAIChatGenerator(model="gpt-6-luna"),
     tools=tools,
     system_prompt=(
         "You are a helpful assistant with long-term memory. "
@@ -59,7 +61,7 @@ toolset = HindsightMemoryWrapper(
 )
 
 agent = Agent(
-    chat_generator=OpenAIChatGenerator(model="gpt-4o-mini"),
+    chat_generator=OpenAIChatGenerator(model="gpt-6-luna"),
     tools=toolset,
     system_prompt="You are a helpful assistant with long-term memory.",
 )
@@ -98,7 +100,7 @@ configure(
 tools = create_hindsight_tools(bank_id="user-123")
 ```
 
-The API URL defaults to Hindsight Cloud (`https://api.hindsight.vectorize.io`), and the API key falls back to the `HINDSIGHT_API_KEY` environment variable.
+The API URL defaults to Hindsight Cloud (`https://api.hindsight.ai`), and the API key falls back to the `HINDSIGHT_API_KEY` environment variable.
 
 ## Requirements
 
@@ -110,7 +112,7 @@ The API URL defaults to Hindsight Cloud (`https://api.hindsight.vectorize.io`), 
 
 A running Hindsight instance:
 
-**Hindsight Cloud (recommended):** [Sign up](https://ui.hindsight.vectorize.io/signup) — no self-hosting required.
+**Hindsight Cloud (recommended):** [Sign up](https://ui.hindsight.ai) — no self-hosting required.
 
 **Self-hosted:**
 

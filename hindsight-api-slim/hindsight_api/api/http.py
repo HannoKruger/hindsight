@@ -6,32 +6,69 @@ the FastAPI application with all API endpoints.
 """
 
 import asyncio
+import gc
 import json
 import logging
 import os
 import re
+import signal
+import threading
+import time
+import traceback
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime
-from typing import Any, Literal, TypeVar
+from datetime import datetime, timezone
+from enum import StrEnum
+from types import FrameType
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
+from urllib.parse import quote, unquote
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+import orjson
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Path as FastAPIPath
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from hindsight_api.api import page_markdown
+from hindsight_api.api.admission import admit_for, build_controller_from_config
+from hindsight_api.api.content_disposition import content_disposition
 from hindsight_api.api.disconnect import ClientDisconnectCancellationMiddleware, get_scope_cancellation_token
+from hindsight_api.api.gzip_offload import OffloadingGZipMiddleware
+from hindsight_api.api.observability import HttpObservabilityMiddleware
 from hindsight_api.api.passthrough_headers import collect_passthrough_headers
+from hindsight_api.api.unknown_params import UnknownParamsRoute, use_unknown_params_routes
 from hindsight_api.cancellation import OperationCancelledError
+from hindsight_api.engine import page_markdown
 from hindsight_api.engine.audit import (
     AuditEntry,
+    AuditLogEntry,
     AuditLogger,
     AuditLogListResponse,
     AuditLogStatsResponse,
 )
-from hindsight_api.engine.llm_trace import LLMRequestListResponse, LLMRequestStatsResponse
-from hindsight_api.extensions import AuthenticationError, BankWriteOperation, PrecheckOperation
+from hindsight_api.engine.document_history import DocumentHistoryResponse
+from hindsight_api.engine.llm_trace import (
+    LLMCallType,
+    LLMRequestEntry,
+    LLMRequestListResponse,
+    LLMRequestStatsResponse,
+    LLMStatsSplit,
+)
+from hindsight_api.engine.observation_tree import TreeFolder
+from hindsight_api.engine.sessions import SessionNotFoundError
+from hindsight_api.engine.sessions.models import (
+    SessionActivity,
+    SessionAppendRequest,
+    SessionAppendResponse,
+    SessionDetail,
+    SessionListResponse,
+    SessionSearchResponse,
+    SessionSummary,
+    SessionTurnsResponse,
+    SessionUpdateRequest,
+)
+from hindsight_api.engine.sessions.turns import TurnSearch
+from hindsight_api.extensions import AuthenticationError, PrecheckContext, PrecheckOperation
+from hindsight_api.pagination import TRIM_TO_GRAPH, TRIM_TO_PAGE, trim_to
 
 
 def _parse_metadata(metadata: Any) -> dict[str, Any]:
@@ -52,25 +89,55 @@ from collections.abc import Iterable
 from types import UnionType
 from typing import Callable, Union, get_args, get_origin
 
+if TYPE_CHECKING:
+    from opentelemetry.trace import Span
+
+    from hindsight_api.worker import WorkerPoller
+
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from hindsight_api import MemoryEngine
-from hindsight_api.config import RETAIN_EXTRACTION_MODES
 from hindsight_api.config_resolver import BankConfigPersistenceConflictError
-from hindsight_api.engine.retain.entity_labels import LabelGroup, _migrate_label_group
+from hindsight_api.engine.retain.embedding_utils import EmbeddingsUnavailableError
+from hindsight_api.engine.retain.entity_labels import LabelGroup, migrate_entity_labels_input
 
 
-def _migrate_entity_labels_input(value: Any) -> Any:
-    """Pydantic ``mode='before'`` hook: migrate legacy entity-label dicts before ``LabelGroup`` validation.
+def _drop_additional_properties(schema: dict[str, Any]) -> None:
+    """Strip the ``additionalProperties: true`` that ``extra="allow"`` publishes.
 
-    Keeps the request boundary accepting the legacy ``free_values``/``multi_value`` shape (translated to
-    the ``type`` field) that ``parse_entity_labels`` already tolerates on the storage-read side, so typing
-    the field as ``list[LabelGroup]`` (which publishes the schema in OpenAPI) does not drop those keys.
+    The passthrough is a runtime property of the row models (see ``OpenRowModel``); it does
+    not belong in the spec, and openapi-generator 7.10.0's Python generator crashes on a
+    schema that pairs ``additionalProperties`` with a nullable ``anyOf`` property
+    ("Codegen Property not yet supported in getPydanticType"), which every row here has.
     """
-    if isinstance(value, list):
-        return [_migrate_label_group(item) if isinstance(item, dict) else item for item in value]
-    return value
+    schema.pop("additionalProperties", None)
+
+
+class OpenRowModel(BaseModel):
+    """Base for the typed list/graph rows: named fields, but nothing is lost or dropped.
+
+    The rows these describe used to be ``dict[str, Any]`` (#4218), so every generated SDK
+    handed callers untyped dicts. Typing them must not change a single byte of the wire, so
+    a row model is *open* in both directions:
+
+    - ``extra="allow"`` carries through a key the server emits and the model does not
+      declare — a memories store that owns its own document or entity registry builds these
+      rows itself, and its extra columns must survive.
+    - ``ExcludeNoneRoute`` leaves these routes' nulls alone (see ``_model_must_keep_nulls``).
+      A ``dict`` row's null values were always emitted, and a caller indexing a row would
+      get a ``KeyError`` if typing the rows started omitting them.
+    """
+
+    model_config = ConfigDict(extra="allow", json_schema_extra=_drop_additional_properties)
 
 
 def _annotation_is_nullable(annotation: Any) -> bool:
@@ -89,39 +156,45 @@ def _iter_models(annotation: Any) -> Iterable[type[BaseModel]]:
         yield from _iter_models(arg)
 
 
-def _model_has_required_nullable(model: type[BaseModel], seen: set[type[BaseModel]]) -> bool:
-    """True if the model (or any nested model) declares a required *and* nullable field.
+def _model_must_keep_nulls(model: type[BaseModel], seen: set[type[BaseModel]]) -> bool:
+    """True if dropping nulls from this model (or a nested one) would break clients.
 
-    Such a field is in the OpenAPI ``required`` set but may serialize to null, so dropping
-    it (via ``exclude_none``) would omit a key that strict generated clients expect to be
-    present. Routes whose response model contains one of these must keep emitting nulls to
-    stay wire-compatible with already-generated clients.
+    Two cases:
+
+    - A required *and* nullable field is in the OpenAPI ``required`` set but may serialize
+      to null, so dropping it (via ``exclude_none``) would omit a key strict generated
+      clients expect to be present.
+    - An ``OpenRowModel`` describes rows that shipped as bare dicts before #4218, whose
+      nulls were always on the wire because ``exclude_none`` does not reach inside a
+      ``dict[str, Any]`` value. Typing the rows must not start omitting those keys.
     """
     if model in seen:
         return False
     seen.add(model)
+    if issubclass(model, OpenRowModel):
+        return True
     for field in model.model_fields.values():
         annotation = field.annotation
         if field.is_required() and _annotation_is_nullable(annotation):
             return True
         for nested in _iter_models(annotation):
-            if _model_has_required_nullable(nested, seen):
+            if _model_must_keep_nulls(nested, seen):
                 return True
     return False
 
 
-def _response_model_has_required_nullable(response_model: Any) -> bool:
+def _response_model_must_keep_nulls(response_model: Any) -> bool:
     seen: set[type[BaseModel]] = set()
-    return any(_model_has_required_nullable(model, seen) for model in _iter_models(response_model))
+    return any(_model_must_keep_nulls(model, seen) for model in _iter_models(response_model))
 
 
 class ExcludeNoneRoute(APIRoute):
     """Route class that drops null fields from responses, preserving wire compatibility.
 
     ``response_model_exclude_none`` is enabled automatically for every route whose response
-    model has no required-and-nullable field. Routes that *do* have such a field (where an
-    omitted key would break strict clients) are left untouched and keep emitting nulls.
-    An explicit ``response_model_exclude_none`` passed to the route decorator is respected.
+    model can afford it. Routes whose model must keep its nulls (see
+    ``_model_must_keep_nulls``) are left untouched and keep emitting them. An explicit
+    ``response_model_exclude_none`` passed to the route decorator is respected.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -129,82 +202,307 @@ class ExcludeNoneRoute(APIRoute):
         if (
             not kwargs.get("response_model_exclude_none")
             and response_model is not None
-            and not _response_model_has_required_nullable(response_model)
+            and not _response_model_must_keep_nulls(response_model)
         ):
             kwargs["response_model_exclude_none"] = True
         super().__init__(*args, **kwargs)
 
 
-def FieldWithDefault(default_factory: Callable, **kwargs) -> Any:
-    """
-    Field wrapper that ensures default_factory values appear in OpenAPI schema.
-
-    Pydantic doesn't include default_factory in OpenAPI schemas, causing OpenAPI
-    Generator to make fields Optional with default=None instead of non-optional
-    with the correct default value.
-
-    This wrapper adds json_schema_extra to include the default in the schema.
-    """
-    # Determine the default value for the schema based on the factory
-    if default_factory is list:
-        schema_default = []
-    elif default_factory is dict:
-        schema_default = {}
-    else:
-        # For custom factories (like IncludeOptions), use empty dict as placeholder
-        schema_default = {}
-
-    # Add or merge json_schema_extra
-    json_extra = kwargs.pop("json_schema_extra", {})
-    if isinstance(json_extra, dict):
-        json_extra["default"] = schema_default
-    else:
-        # If json_schema_extra was a function, we can't merge easily
-        # Fall back to just setting default
-        json_extra = {"default": schema_default}
-
-    return Field(default_factory=default_factory, json_schema_extra=json_extra, **kwargs)
-
-
-from hindsight_api.config import HindsightConfig, StaticConfigProxy, get_config
-from hindsight_api.engine.interface import BankTemplateImportWrite
+from hindsight_api.config import ConfigLike, HindsightConfig, StaticConfigProxy, get_config
+from hindsight_api.engine.bank_templates import (
+    BANK_TEMPLATE_CURRENT_VERSION,
+    BankTemplateConfig,
+    BankTemplateDirective,
+    BankTemplateImportResponse,
+    BankTemplateManifest,
+    BankTemplateMentalModel,
+    apply_bank_template_manifest,
+    validate_bank_template,
+)
+from hindsight_api.engine.embeddings import is_embedding_model_mismatch
+from hindsight_api.engine.llm_interface import ProviderContentPolicyError
+from hindsight_api.engine.memories.base import DocumentSelector, StoreWriteUnavailable
 from hindsight_api.engine.memory_engine import (
-    Budget,
+    KEEP_PARENT,
+    PageTagFilter,
     RetainOperationConflictError,
-    _current_schema,
-    _get_tiktoken_encoding,
+    VisionNotSupportedError,
 )
 from hindsight_api.engine.mental_model_refresh import (
     MentalModelDryRunRefreshResult,
     RefreshMentalModelOperationDetails,
 )
 from hindsight_api.engine.providers.none_llm import LLMNotAvailableError
-from hindsight_api.engine.reflect import ReflectToolCallError
+from hindsight_api.engine.reflect import ReflectNoAnswerError, ReflectToolCallError, ReflectToolExecutionError
 from hindsight_api.engine.response_models import (
+    DIRECTIVE_PRIORITY_MAX,
+    DIRECTIVE_PRIORITY_MIN,
+    MAX_MEMORY_IDS_PER_INVALIDATE,
     VALID_RECALL_FACT_TYPES,
+    Budget,
+    ConsolidationStrategiesPreview,
+    ConsolidationStrategySpec,
+    DocumentDeleteCounts,
     DryRunExtractionResult,
+    FieldWithDefault,
     MemoryFact,
+    MemoryInvalidateResult,
+    MentalModelTrigger,
     MinScores,
+    PageSearchScores,
     RecallScores,
+    ReflectDefaultOptions,
+    RerankOptions,
     TemporalWindow,
     TokenUsage,
+    check_mental_model_id,
 )
+from hindsight_api.engine.retain.attachment_content import (
+    CanonicalContent,
+    Content,
+    ContentValidationError,
+    TextContentBlock,
+    contains_placeholder_like,
+    iter_placeholder_ids,
+    short_attachment_id,
+    validate_and_canonicalize_content,
+)
+from hindsight_api.engine.retain.attachment_store import StoredAttachment
 from hindsight_api.engine.search.tags import TagGroup, TagsMatch
+
+_TAG_GROUPS_ADAPTER: TypeAdapter[list[TagGroup]] = TypeAdapter(list[TagGroup])
+
+_TAG_GROUPS_QUERY_DESCRIPTION = (
+    "Compound tag filter as a JSON-encoded list of tag groups — the same shape `tag_groups` takes in a "
+    "recall body (leaves {tags, match, resolve} and {and: [...]}, {or: [...]}, {not: ...}; groups are "
+    "AND-ed). Mutually exclusive with `tags`."
+)
+
+
+def _decode_tag_groups_query(raw: str | None) -> list[TagGroup] | None:
+    """Decode a ``tag_groups`` query parameter — the one parser every GET route uses.
+
+    A GET cannot carry a body, so the tree that recall takes as JSON arrives as a
+    JSON-encoded string. Absent or blank is no filter; invalid JSON or an invalid tree
+    is a 400.
+    """
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return _TAG_GROUPS_ADAPTER.validate_json(raw)
+    except ValidationError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid tag_groups: {e.errors(include_url=False)}")
+
+
+def _parse_tag_groups_query(raw: str | None, tags: list[str] | None) -> list[TagGroup] | None:
+    """:func:`_decode_tag_groups_query`, refusing ``tags`` alongside it (400) — the same
+    rule recall enforces on its body."""
+    groups = _decode_tag_groups_query(raw)
+    if groups is not None and tags:
+        raise HTTPException(
+            status_code=400,
+            detail="'tags' and 'tag_groups' are mutually exclusive. Use 'tag_groups' for compound filtering.",
+        )
+    return groups
+
+
+from hindsight_api.engine.stored_dates import is_placeholder_date
 from hindsight_api.engine.structured_output import validate_response_schema
+from hindsight_api.engine.time_filter import DocumentTimeField, MemoryTimeField
 from hindsight_api.extensions import HttpExtension, OperationValidationError, load_extension
 from hindsight_api.liveness import LivenessResponse, liveness_response
 from hindsight_api.metrics import (
     create_metrics_collector,
     get_metrics_collector,
     initialize_metrics,
-    normalize_http_endpoint,
+    reset_metrics_collector,
 )
 from hindsight_api.models import RequestContext
+from hindsight_api.schema_context import _current_schema
 
 logger = logging.getLogger(__name__)
 
+
+def _require_sessions() -> None:
+    """Live sessions' routes answer 404 when HINDSIGHT_API_ENABLE_SESSIONS is off (clients then fall back
+    to retaining per turn). Read per request, as the knowledge-bank routes do, so the flag can flip
+    without a restart."""
+    if not get_config().enable_sessions:
+        raise HTTPException(status_code=404, detail="Sessions are not enabled on this server")
+
+
+def _internal_error(exc: Exception, where: str) -> HTTPException:
+    """Log an unhandled handler exception with its traceback, and map it to a 500.
+
+    Four failures keep their own status instead: a validator rejection (the
+    validator's code — routes that forgot to catch it used to answer 500, #5448),
+    a store that shed the request (503), client text the database cannot
+    store, such as a NUL byte (400 — every route answered 500 for it, #6231),
+    and content the LLM provider refused on policy grounds (422, logged as a
+    warning: the caller's content, not a server fault).
+
+    Every route's catch-all used to do this inline — 72 byte-identical copies of
+    the same four lines, plus seven near-copies that logged the traceback without
+    the message. The duplication is why the policy had already drifted: what gets
+    logged, and the fact that the client sees ``detail=str(exc)`` rather than a
+    traceback, was re-decided per route instead of once.
+
+    ``traceback.format_exc()`` reads the *currently handled* exception, so this
+    must be called from inside an ``except`` block — which is where every call
+    site is.
+
+    Returns the exception rather than raising it, so call sites read
+    ``raise _internal_error(e, ...)`` and keep the ``raise`` visible at the
+    handler instead of hidden behind a call.
+    """
+    if isinstance(exc, OperationValidationError):
+        return HTTPException(status_code=exc.status_code, detail=exc.reason)
+    unavailable = _store_unavailable(exc)
+    if unavailable is not None:
+        logger.warning(f"Store unavailable in {where}, answering 503: {exc}")
+        return unavailable
+    unstorable = _unstorable_text(exc)
+    if unstorable is not None:
+        return unstorable
+    refused = _content_refused(exc)
+    if refused is not None:
+        logger.warning(f"Content refused by the LLM provider in {where}, answering 422: {exc}")
+        return refused
+    logger.error(f"Error in {where}: {exc}\n\nTraceback:\n{traceback.format_exc()}")
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """``exc`` and every exception it was raised from or while handling, once each."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ or cur.__context__
+
+
+# Postgres rejects text it cannot store: a NUL byte (22021) or a character the
+# database encoding lacks (22P05). Every such string came from the client.
+_UNSTORABLE_TEXT_SQLSTATES = {"22021", "22P05"}
+
+
+def _unstorable_text(exc: BaseException) -> HTTPException | None:
+    """The 400 for client text the database cannot store, or None if that is not what failed.
+
+    Covers a NUL byte, a character outside the database encoding, and a lone surrogate
+    (which asyncpg fails to encode before the query is sent, so it carries no SQLSTATE).
+    """
+    for cur in _exception_chain(exc):
+        if getattr(cur, "sqlstate", None) in _UNSTORABLE_TEXT_SQLSTATES or (
+            isinstance(cur, UnicodeEncodeError) and cur.reason == "surrogates not allowed"
+        ):
+            return HTTPException(status_code=400, detail=f"Input contains text that cannot be stored: {cur}")
+    return None
+
+
+def _content_refused(exc: BaseException) -> HTTPException | None:
+    """The 422 for content the LLM provider refused on policy grounds, or None if that is not what failed.
+
+    A refusal is a deterministic verdict on the content the caller sent: the same input earns the same
+    refusal on every attempt (#3690). Answering it with a 500 tells a client the server is broken and
+    invites a retry that can only fail again, and it counts toward 5xx error-rate alerting, so one
+    caller sending refused content looks like an outage.
+
+    Walks the cause/context chain because the engine wraps the provider's error before a route sees it.
+    """
+    for cur in _exception_chain(exc):
+        if isinstance(cur, ProviderContentPolicyError):
+            return HTTPException(status_code=422, detail=str(cur))
+    return None
+
+
+def _expected_failure(exc: BaseException) -> HTTPException | None:
+    """The 503, 400 or 422 for a failure that is not a server bug, for catch-alls that build their own 500."""
+    return _store_unavailable(exc) or _unstorable_text(exc) or _content_refused(exc)
+
+
+def _store_unavailable(exc: BaseException) -> HTTPException | None:
+    """The 503 for a store that shed this request, or None if it did not.
+
+    A store that cannot take a request *right now* — a bank briefly closed to writes, or indexing
+    that has fallen behind its writers — raises :class:`StoreWriteUnavailable`. The app-level
+    handler turns it into 503 + ``Retry-After``, but only when it escapes the route; every route's
+    catch-all caught it first and answered 500, which tells a client the request is broken. A bulk
+    ingest that stops on a 500 silently loses the rest of what it was writing.
+
+    Walks the cause/context chain because the engine usually wraps the store's error before a route
+    sees it.
+    """
+    for cur in _exception_chain(exc):
+        if isinstance(cur, StoreWriteUnavailable):
+            return HTTPException(
+                status_code=503,
+                detail=str(cur),
+                headers={"Retry-After": str(cur.retry_after)},
+            )
+        # This server is still on the embedding model a `hindsight-admin reembed` just replaced.
+        if is_embedding_model_mismatch(cur):
+            return HTTPException(status_code=503, detail=str(cur), headers={"Retry-After": "30"})
+    return None
+
+
+def _parse_iso_datetime(value: str | None, param: str) -> datetime | None:
+    """Parse an ISO-8601 query parameter into a tz-aware datetime, or 400.
+
+    Replaces the bare ``datetime.fromisoformat(...)`` the four date-windowed list
+    routes used to inline, which had two failure modes. A typo'd date raised ``ValueError`` out of the
+    handler and became a 500 — "the server broke" rather than "you sent nonsense".
+    And a value with no offset stayed naive, which is worse than it looks: two
+    naive bounds compare fine but reach a ``timestamptz`` column meaning whatever
+    zone the server assumes, while a naive bound next to an aware one raises
+    ``TypeError`` on comparison — not ``ValueError``, so it escaped the 400 path
+    and became a 500 as well.
+
+    A value with no offset is therefore read as UTC, which is what the repo does
+    everywhere else it parses a caller's timestamp.
+
+    The trailing ``Z`` is rewritten rather than passed through: every interpreter
+    this package supports (3.11+) parses it, but the rewrite keeps the accepted
+    syntax pinned to this function rather than to the interpreter under it.
+    """
+    if value is None:
+        return None
+    try:
+        # Only a trailing Z is an offset; stripping every "Z" would corrupt a
+        # string that legitimately contained one elsewhere.
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid {param}: '{value}' is not an ISO-8601 datetime."
+        ) from None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+# The shared prose for the two list endpoints' time window (#4349). One copy so the
+# generated clients cannot document the same parameter two different ways.
+_TIME_WINDOW_NOTE = (
+    "Filtering and ordering both follow `time_field`, and rows with no value on "
+    "that column are excluded — so `total` counts only rows carrying that "
+    "timestamp, and can be 0 on a bank that is not empty."
+)
+
+# The shared prose for the memory list and graph `q` filter (#5649). It is an unindexed
+# scan by design, so the docs say so instead of the store growing an index for it.
+_MEMORY_Q_DESCRIPTION = (
+    "Case-insensitive substring filter on memory text and context. Not indexed: it scans the "
+    "bank, so it slows as the bank grows. Meant for browsing and inspection, not for "
+    "high-volume or latency-sensitive workloads — use recall for that."
+)
+
 # 499 is the de facto reverse-proxy status for "client closed request".
 _CLIENT_CLOSED_REQUEST_STATUS_CODE = 499
+
+# Declared on every bank-scoped read so a generated client can tell "this bank
+# does not exist" apart from "this bank is empty" (#4175). Without it the spec
+# advertises only 200/422 and a consumer has no documented missing-bank case.
+_BANK_NOT_FOUND_RESPONSES: dict[int | str, dict[str, Any]] = {404: {"description": "The bank does not exist."}}
+
 
 _T = TypeVar("_T")
 
@@ -223,10 +521,19 @@ async def run_cancellable_on_disconnect(
     lives in ``ClientDisconnectCancellationMiddleware`` (a pure-ASGI middleware
     installed outside the ``BaseHTTPMiddleware`` layer), which attaches a
     :class:`CancellationToken` to the ASGI scope and trips it on
-    ``http.disconnect``. Here we simply hand that token to the engine via
-    ``RequestContext`` — the engine checks it at stage/iteration boundaries — and
-    translate the resulting ``OperationCancelledError`` into 499 so abandoned
-    work stops instead of running to completion (issue #2122).
+    ``http.disconnect`` (issue #2122).
+
+    The token stops the work two ways, because each covers what the other cannot:
+
+    - It is handed to the engine via ``RequestContext``, which checks it at
+      stage/iteration boundaries. That stops work running in worker threads
+      (recall's graph expansion and reranking), which task cancellation cannot
+      interrupt.
+    - The coroutine runs as a task that is cancelled outright when the token
+      fires. That stops work parked on a single await, which never reaches a
+      checkpoint: an abandoned reflect sat in its closing ``done`` call and the
+      provider's retries, then the standalone fallback and its retries, for ~270s
+      until the wall timeout (issue #5128).
 
     Note: ``Request.is_disconnected()`` is deliberately NOT used — it silently
     never fires behind ``BaseHTTPMiddleware``, which is why the original #2127
@@ -236,10 +543,62 @@ async def run_cancellable_on_disconnect(
     if token is not None:
         request_context.cancellation = token
     try:
-        return await coro
+        return await run_task_cancellable_on_disconnect(http_request, coro, operation=operation, bank_id=bank_id)
     except OperationCancelledError as e:
         logger.info(f"[{operation.upper()} CANCELLED] bank={bank_id} reason={e.reason}")
         raise HTTPException(status_code=_CLIENT_CLOSED_REQUEST_STATUS_CODE, detail=e.reason) from e
+
+
+async def run_task_cancellable_on_disconnect(
+    http_request: Request,
+    coro: Awaitable[_T],
+    *,
+    operation: str,
+    bank_id: str,
+) -> _T:
+    """Run a coroutine as a task and cancel it outright if the client disconnects.
+
+    Used directly by sync retain, and under the cooperative variant above by recall
+    and reflect. A synchronous retain is the clearest case: almost all of its wall time is spent
+    *awaiting* — queued on the LLM concurrency semaphore, then on the provider's
+    response — so a checkpoint between stages never gets a turn, and only real task
+    cancellation unblocks it. An abandoned sync retain measured 1880s, holding an LLM
+    slot the whole way and committing into a bank that had been deleted meanwhile
+    (issue #4526).
+
+    Cancelling retain mid-flight is a path the pipeline already handles: the worker
+    runs every retain under an absolute ``asyncio.timeout`` ceiling, and the
+    orchestrator's ``finally`` blocks commit what earlier sub-batches produced and
+    stop the in-flight extraction tasks.
+    """
+    token = get_scope_cancellation_token(http_request.scope)
+    if token is None:
+        return await coro
+    task = asyncio.ensure_future(coro)
+    waiter = asyncio.ensure_future(token.wait())
+    try:
+        done, _ = await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            return task.result()
+        task.cancel()
+        # Awaited, not abandoned: the unwinding task still commits partial work and
+        # tears down its own subtasks, and anything it raises on the way out is the
+        # cancellation, not a fault worth reporting over the 499.
+        await asyncio.gather(task, return_exceptions=True)
+        logger.info(f"[{operation.upper()} CANCELLED] bank={bank_id} reason={token.reason}")
+        # Chained to the typed cancellation so metrics count it as abandoned, not
+        # failed (#5946), the same as run_cancellable_on_disconnect above.
+        raise HTTPException(
+            status_code=_CLIENT_CLOSED_REQUEST_STATUS_CODE, detail=token.reason
+        ) from OperationCancelledError(token.reason)
+    finally:
+        waiter.cancel()
+        # This call can itself be cancelled from above (server shutdown, a deadline),
+        # and `asyncio.wait` does not propagate that to what it was waiting on —
+        # leaving the retain running with nobody to answer, the very thing this
+        # helper exists to stop. Already done on the disconnect path above.
+        if not task.done():
+            task.cancel()
 
 
 class EntityIncludeOptions(BaseModel):
@@ -306,14 +665,22 @@ class RecallRequest(BaseModel):
         default=None,
         description="List of fact types to recall: 'world', 'experience', 'observation'. Defaults to all fact types if not specified.",
     )
-    prefer_observations: bool = Field(
-        default=False,
+    prefer_observations: bool | None = Field(
+        default=None,
         description=(
             "When recalling raw facts ('world'/'experience') together with 'observation', drop any raw "
             "fact that an observation in the results was consolidated from, so the observation supersedes "
             "it and you don't get duplicate content. The freed slots are backfilled with the next results, "
-            "keeping the result count at the requested budget. Disabled by default; set to true to enable. "
-            "No effect unless 'observation' and at least one raw type are both requested."
+            "keeping the result count at the requested budget. When omitted, uses the bank/global "
+            "recall_prefer_observations config (false unless configured). No effect unless 'observation' and at least one raw type are both requested."
+        ),
+    )
+    rerank: RerankOptions | None = Field(
+        default=None,
+        description=(
+            "What the decision-model reranker does beyond ordering: drop results that do not help "
+            "(`prune`) or that repeat a better-ranked one (`dedup`). Each field left unset uses the "
+            "bank/global config. No effect unless a decision model is set up for recall."
         ),
     )
     budget: Budget = Budget.MID
@@ -346,16 +713,21 @@ class RecallRequest(BaseModel):
     tag_groups: list[TagGroup] | None = Field(
         default=None,
         description="Compound tag filter using boolean groups. Groups in the list are AND-ed. "
-        "Each group is a leaf {tags, match} or compound {and: [...]}, {or: [...]}, {not: ...}.",
+        "Each group is a leaf {tags, match} or compound {and: [...]}, {or: [...]}, {not: ...}. "
+        "A leaf may set resolve='fuzzy' to match its tags against the bank's tags by trigram similarity instead of literally, so a query that says 'typsecript' still reaches memories tagged 'typescript'.",
     )
     min_scores: MinScores | None = Field(
         default=None,
-        description="Optional per-stage score floors (all inclusive, AND-ed). `semantic` and `keyword` are "
-        "retrieval-level cutoffs pushed into the SQL arms (overriding the global similarity/BM25 minimums for "
-        "this request); `reranker` and `final` are post-ranking filters on the scored results. Any field left "
-        "unset imposes no floor; omitting `min_scores` entirely (the default) applies no score filtering. Use "
-        "with care — the reranker's absolute scores are not calibrated across queries (a clearly-relevant match "
-        "may score ~0.001 even though it is ranked first).",
+        description="Optional per-stage score floors, each inclusive (`>=`). `semantic` and `keyword` are "
+        "retrieval-level cutoffs pushed into the SQL arm they name (overriding the global similarity/BM25 "
+        "minimums for this request), and constrain only that arm: recall fuses four arms (semantic, keyword, "
+        "graph, temporal) and returns a result surfaced by any of them, so a returned result reports null for a "
+        "stage that did not surface it (a non-null score always clears its floor). Setting both therefore "
+        "does not restrict the response to results clearing both. `reranker` and `final` are post-ranking "
+        "filters applied to every scored result, so those floors *are* guaranteed by each result returned — "
+        "use them for query abstention. Any field left unset imposes no floor; omitting `min_scores` entirely "
+        "(the default) applies no score filtering. Use with care — the reranker's absolute scores are not "
+        "calibrated across queries (a clearly-relevant match may score ~0.001 even though it is ranked first).",
     )
     temporal_window: TemporalWindow | None = Field(
         default=None,
@@ -371,10 +743,12 @@ class RecallRequest(BaseModel):
     @field_validator("query")
     @classmethod
     def validate_query_not_empty(cls, v: str) -> str:
-        from ..engine.search.retrieval import tokenize_query
-
-        if not tokenize_query(v):
-            raise ValueError("query must contain at least one word character after normalization")
+        # Blank is a broken request. A query with no words ("?", "...", emoji) is a normal chat
+        # message, so the engine answers it with no results instead (#7274). This used to reject
+        # wordless queries too (#632), as a guard for a keyword-search crash #632 fixed in the
+        # engine; the guard outlived the crash and turned agents' "?" messages into HTTP 422.
+        if not v.strip():
+            raise ValueError("query must not be blank")
         return v
 
     @model_validator(mode="after")
@@ -422,7 +796,17 @@ class RecallResult(BaseModel):
     source_fact_ids: list[str] | None = (
         None  # IDs of source facts (observation type only, when source_facts is enabled)
     )
+    proof_count: int | None = None  # How many facts back this observation (observation type only)
     scores: RecallScores | None = None  # Per-stage recall scores (final/reranker/semantic/text)
+    attachments: list["ChunkAttachment"] | None = Field(
+        default=None,
+        description=(
+            "Attachments this fact was drawn from, as recorded per fact at extraction time — the "
+            "same edge the memory read endpoints return, not everything its chunk happened to "
+            "carry. A fact stated in prose reports none; an observation reports those of the facts "
+            "it was consolidated from. Omitted when there are none."
+        ),
+    )
 
 
 class EntityObservationResponse(BaseModel):
@@ -463,6 +847,62 @@ class EntityListItem(BaseModel):
     metadata: dict[str, Any] | None = None
 
 
+class ObservationTreeObservation(BaseModel):
+    """An observation as the observation tree lists it."""
+
+    id: str
+    text: str
+    proof_count: int = Field(description="How many source memories back it.")
+    occurred_start: datetime | None = None
+    occurred_end: datetime | None = None
+    mentioned_at: datetime | None = None
+    updated_at: datetime | None = None
+    tags: list[str]
+
+
+class ObservationTreeFileKind(StrEnum):
+    """What a observation-tree file is. A named enum, not a Literal: inline enums are named after
+    their field by the generated Rust client, and ``kind`` already names the page node enum
+    there (an inline ``kind`` here took the name and broke the CLI's ``Kind::Folder``)."""
+
+    INDEX = "index"
+    TOPIC = "topic"
+
+
+class ObservationTreeFile(BaseModel):
+    """A markdown file in the observation tree: a folder's index.md or one topic (an OKF concept)."""
+
+    path: str = Field(description="Path from the tree root, e.g. `gemma/vllm.md` or `gemma/index.md`.")
+    name: str
+    kind: ObservationTreeFileKind = Field(
+        description="`index`: a folder's overview (OKF's reserved `index.md`) and best-supported observations. `topic`: every observation in one topic."
+    )
+    title: str
+    observation_count: int = Field(description="Observations in the topic, or in the whole folder for an index.")
+    about: list[str] = Field(description="The entities that set this topic apart from its siblings.")
+    related: list[str] = Field(description="Paths of related topic files elsewhere in the tree.")
+    observations: list[ObservationTreeObservation] = Field(description="What the file lists, best-supported first.")
+    content: str = Field(description="The same file as markdown, with dates and source counts on every line.")
+
+
+class ObservationTreeFolder(BaseModel):
+    """A topic folder in the observation tree."""
+
+    path: str = Field(description="Path from the tree root; empty for the root.")
+    name: str
+    title: str = Field(description="Human-readable topic name.")
+    observation_count: int
+    folders: list["ObservationTreeFolder"]
+    files: list[ObservationTreeFile]
+
+
+def _observation_tree_json(tree: TreeFolder) -> str:
+    """The observation tree as the response body. Read straight off the engine's dataclasses: a
+    large bank's tree is megabytes of text, and ``dataclasses.asdict`` would deep-copy all of it
+    first."""
+    return ObservationTreeFolder.model_validate(tree, from_attributes=True).model_dump_json()
+
+
 class EntityListResponse(BaseModel):
     """Response model for entity list endpoint."""
 
@@ -489,6 +929,44 @@ class EntityListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class EntityGraphNodeData(OpenRowModel):
+    """The payload of one entity node in the co-occurrence graph.
+
+    Extra keys are allowed and passed through: the graph payload has always been an open
+    object, and typing it must not drop a field an older or newer server also returns.
+    """
+
+    id: str = Field(description="Entity ID")
+    label: str = Field(default="", description="Entity canonical name")
+    mentionCount: int = Field(default=0, description="How many times this entity was mentioned")
+    color: str | None = Field(default=None, description="Suggested node colour for rendering")
+
+
+class EntityGraphNode(OpenRowModel):
+    """An entity node, in the Cytoscape ``{"data": {...}}`` envelope the graph uses."""
+
+    data: EntityGraphNodeData
+
+
+class EntityGraphEdgeData(OpenRowModel):
+    """The payload of one co-occurrence edge."""
+
+    id: str = Field(description="Edge ID (``<source>-<target>``)")
+    source: str = Field(description="Source entity ID")
+    target: str = Field(description="Target entity ID")
+    linkType: str = Field(default="cooccurrence", description="Kind of relationship this edge represents")
+    weight: int = Field(default=0, description="Number of co-occurrences between the two entities")
+    color: str | None = Field(default=None, description="Suggested edge colour for rendering")
+    lineStyle: str | None = Field(default=None, description="Suggested edge line style for rendering")
+    lastCooccurred: str | None = Field(default=None, description="ISO 8601 timestamp of the most recent co-occurrence")
+
+
+class EntityGraphEdge(OpenRowModel):
+    """A co-occurrence edge, in the Cytoscape ``{"data": {...}}`` envelope the graph uses."""
+
+    data: EntityGraphEdgeData
 
 
 class EntityGraphResponse(BaseModel):
@@ -522,8 +1000,8 @@ class EntityGraphResponse(BaseModel):
         }
     )
 
-    nodes: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
+    nodes: list[EntityGraphNode]
+    edges: list[EntityGraphEdge]
     total_entities: int
     total_edges: int
     limit: int
@@ -554,6 +1032,18 @@ class EntityDetailResponse(BaseModel):
     observations: list[EntityObservationResponse]
 
 
+class ChunkAttachment(BaseModel):
+    """An attachment referenced by retained text, and where to fetch it."""
+
+    id: str = Field(description="The id inside the text's placeholder; a prefix of the bytes' sha256.")
+    hash: str = Field(description="Full sha256 of the attachment bytes.")
+    kind: str = Field(description="'image' or 'file', as the caller sent it.")
+    media_type: str = Field(description="MIME type of the attachment.")
+    byte_size: int = Field(description="Size of the attachment in bytes.")
+    filename: str | None = Field(default=None, description="Original filename, when the caller supplied one.")
+    url: str = Field(description="Bank-scoped API path serving the bytes. Requires the same authorization as the bank.")
+
+
 class ChunkData(BaseModel):
     """Chunk data for a single chunk."""
 
@@ -561,6 +1051,15 @@ class ChunkData(BaseModel):
     text: str
     chunk_index: int
     truncated: bool = Field(default=False, description="Whether the chunk text was truncated due to token limits")
+    attachments: list[ChunkAttachment] | None = Field(
+        default=None,
+        description=(
+            "Attachments this chunk's text references, in order of first appearance, when it was "
+            "retained with inline content. The text keeps each attachment's placeholder token "
+            "(⟦hs-att:...⟧) where it sat, so a multimodal agent can render or reason over the "
+            "original at the position it occupied in the source document. Omitted when there are none."
+        ),
+    )
 
 
 class RecallResponse(BaseModel):
@@ -632,6 +1131,204 @@ class EntityInput(BaseModel):
     type: str | None = Field(default=None, description="Optional entity type (e.g., 'PERSON', 'ORG', 'CONCEPT')")
 
 
+#: Image types the recall/UI path renders inline. Everything else is still stored
+#: and still sent to the model; this only decides what a browser is asked to draw.
+RENDERABLE_IMAGE_MEDIA_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+
+
+def bank_attachment_url(bank_id: str, attachment_id: str) -> str:
+    """The API path serving one of a bank's retained attachments, by its short id."""
+    return f"/v1/default/banks/{quote(bank_id, safe='')}/attachments/{attachment_id}"
+
+
+# OpenAPI content entry for a raw-bytes response body, so generated clients
+# return bytes instead of trying to decode the payload.
+_BINARY_SCHEMA: dict[str, Any] = {"schema": {"type": "string", "format": "binary"}}
+
+
+def chunk_attachments_of(
+    bank_id: str,
+    text: str,
+    records: "dict[str, StoredAttachment]",
+) -> list[ChunkAttachment] | None:
+    """The attachments ``text`` references, deduplicated, in first-appearance order.
+
+    Returns None rather than an empty list when there are none, so the field is
+    simply absent from a response instead of adding a null to every read.
+    """
+    seen: dict[str, ChunkAttachment] = {}
+    for attachment_id in iter_placeholder_ids(text):
+        if attachment_id in seen:
+            continue
+        record = records.get(attachment_id)
+        if record is None:
+            # The bytes are gone (reclaimed, or a storage backend swapped under an
+            # old document). The placeholder stays in the text, honestly saying an
+            # attachment was here; there is just nothing to fetch.
+            continue
+        seen[attachment_id] = ChunkAttachment(
+            id=attachment_id,
+            hash=record.attachment_hash,
+            kind=record.kind,
+            media_type=record.media_type,
+            byte_size=record.byte_size,
+            filename=record.filename,
+            url=bank_attachment_url(bank_id, attachment_id),
+        )
+    return list(seen.values()) or None
+
+
+def _attachment_model(bank_id: str, record: "StoredAttachment") -> ChunkAttachment:
+    """One attachment, in the shape every read surface returns."""
+    return ChunkAttachment(
+        id=record.short_id,
+        hash=record.attachment_hash,
+        kind=record.kind,
+        media_type=record.media_type,
+        byte_size=record.byte_size,
+        filename=record.filename,
+        url=bank_attachment_url(bank_id, record.short_id),
+    )
+
+
+def _attachment_payload(bank_id: str, record: "StoredAttachment") -> dict[str, Any]:
+    """The same attachment as a plain dict, for the endpoints that return one."""
+    return _attachment_model(bank_id, record).model_dump()
+
+
+async def _attach_to_memories(
+    memory_app: "MemoryEngine",
+    bank_id: str,
+    items: "list[dict[str, Any]]",
+    request_context: RequestContext,
+    read_uncarried: bool = False,
+) -> None:
+    """Add ``attachments`` to memory dicts, in place — the ones each fact came from.
+
+    A fact's own text carries no placeholder (it would surface a content hash as
+    knowledge), so the edge is the one the extractor attributed at retain time.
+    It is per fact, not per chunk: a chunk carrying a screenshot also carries the
+    prose around it, and showing the screenshot against every fact from that one
+    LLM call attributes the diagram to the paragraph that never mentioned it.
+    An observation shows the attachments of the facts it was consolidated from.
+
+    One lookup for the whole page, not one per memory.
+
+    A store that owns its rows renders them itself and puts each memory's ids on
+    the item as ``attachment_ids``. Those are taken off here — the key is an
+    internal carrier, and leaving it would make the payload differ by backend —
+    and handed to the engine, so the lookup resolves them instead of reading them
+    back from a table the store never wrote. ``read_uncarried`` is for items that are
+    bare stored ids rather than store rows: see ``attachments_for_memories``.
+    """
+    unit_ids: list[str] = []
+    observation_ids: list[str] = []
+    carried: dict[str, tuple[str | None, list[str]]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        ids = item.pop("attachment_ids", None)
+        if not item.get("id"):
+            continue
+        unit_ids.append(item["id"])
+        # The list view names the type `fact_type`, the detail view `type`.
+        if (item.get("fact_type") or item.get("type")) == "observation":
+            observation_ids.append(str(item["id"]))
+        if ids is not None:
+            carried[str(item["id"])] = (item.get("document_id"), list(ids))
+    if not unit_ids:
+        return
+    by_unit = await memory_app.attachments_for_memories(
+        bank_id,
+        unit_ids,
+        request_context,
+        carried=carried,
+        observation_ids=observation_ids,
+        read_uncarried=read_uncarried,
+    )
+    if not by_unit:
+        return
+    for item in items:
+        records = by_unit.get(str(item.get("id"))) if isinstance(item, dict) else None
+        if records:
+            item["attachments"] = [_attachment_payload(bank_id, record) for record in records]
+
+
+async def _attach_to_recall_results(
+    memory_app: "MemoryEngine",
+    bank_id: str,
+    results: "Sequence[RecallResult | ReflectFact]",
+    request_context: RequestContext,
+    carried: "dict[str, tuple[str | None, list[str]]] | None" = None,
+) -> None:
+    """Add ``attachments`` to recall results and reflect evidence — the per-fact edge of :func:`_attach_to_memories`.
+
+    Recall already reports the chunk each fact came from, and a chunk lists every
+    attachment its text references; that is strictly coarser. A chunk holding a
+    screenshot also holds the prose around it, so going through the chunk shows
+    the screenshot against the paragraph that never mentioned it. This reads the
+    edge the extractor recorded instead.
+
+    One lookup for the whole page. For a bank that has retained no attachments it
+    is a single indexed read of the ids column that returns nothing to resolve,
+    which is why this is unconditional rather than another `include` flag.
+
+    ``carried`` is unit id -> ``(document_id, attachment_ids)`` for results whose
+    ids the memories store returned on the row. For a store-owned bank that is the
+    only source: the engine resolves them and never reads ``memory_units``.
+    """
+    unit_ids = [result.id for result in results if result.id]
+    if not unit_ids:
+        return
+    by_unit = await memory_app.attachments_for_memories(
+        bank_id,
+        unit_ids,
+        request_context,
+        carried=carried,
+        observation_ids=[result.id for result in results if result.id and result.type == "observation"],
+    )
+    if not by_unit:
+        return
+    for result in results:
+        records = by_unit.get(str(result.id))
+        if records:
+            result.attachments = [_attachment_model(bank_id, record) for record in records]
+
+
+def canonicalize_item_content(
+    content: Content,
+    *,
+    item_index: int,
+    config: ConfigLike,
+    allowed_attachment_ids: "set[str] | None" = None,
+) -> CanonicalContent:
+    """Flatten a retain item's content to the canonical text the pipeline stores.
+
+    A plain string passes through untouched, so nothing about the text-only path
+    changes. A block list becomes one body with an atomic placeholder standing in
+    for each attachment, plus the decoded attachments themselves — which the
+    caller persists content-addressed before the retain is submitted.
+
+    Raises ``HTTPException(400)`` for anything wrong with the caller's
+    attachments: these are request errors, and the caller needs to know which item
+    and which block to fix. What the *model* can read is deliberately not checked
+    here — any well-formed media type is accepted and the provider's rejection is
+    what fails the retain.
+    """
+    try:
+        return validate_and_canonicalize_content(
+            content,
+            max_attachment_count=config.retain_attachment_max_count,
+            max_attachment_size_bytes=config.retain_attachment_max_size_bytes,
+            max_attachment_size_mb=config.retain_attachment_max_size_mb,
+            allowed_attachment_ids=allowed_attachment_ids,
+            path_prefix=f"items[{item_index}].content",
+            attachment_limit_path=f"items[{item_index}]",
+        )
+    except ContentValidationError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
 class MemoryItem(BaseModel):
     """Single memory item for retain."""
 
@@ -649,7 +1346,18 @@ class MemoryItem(BaseModel):
         },
     )
 
-    content: str
+    content: Content = Field(
+        description=(
+            "The raw content to retain. Either a plain string, or an ordered list of "
+            "content blocks so images sit inline where they actually appear:\n\n"
+            '  [{"type": "text", "text": "click the button shown:"},\n'
+            '   {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}},\n'
+            '   {"type": "text", "text": "...then reconnect."}]\n\n'
+            "The block form requires a vision-capable retain LLM; a retain carrying images "
+            "against a text-only model is rejected rather than silently dropping them. "
+            "A single text block is equivalent to the plain string form."
+        )
+    )
     timestamp: datetime | str | None = Field(
         default=None,
         description=(
@@ -664,7 +1372,9 @@ class MemoryItem(BaseModel):
     document_id: str | None = Field(
         default=None,
         description="Optional document ID for this memory item. Provide a distinct document_id per source "
-        "document — items sharing a document_id are grouped into the same document. Auto-generated when omitted.",
+        "document — items sharing a document_id are grouped into the same document. Auto-generated when omitted: "
+        "if no item in the request has one, they all share one generated document (a request split into "
+        "parts for size gets one per part); otherwise each item without one gets its own.",
     )
     entities: list[EntityInput] | None = Field(
         default=None,
@@ -685,13 +1395,6 @@ class MemoryItem(BaseModel):
         default=None,
         description="Optional tags for visibility scoping. Memories with tags can be filtered during recall.",
     )
-
-    @field_validator("content")
-    @classmethod
-    def validate_content(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("content cannot be empty")
-        return v
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -723,7 +1426,11 @@ class MemoryItem(BaseModel):
             "'shared' runs a single pass over one global, untagged scope, so memories consolidate together "
             "regardless of their tags — useful for deduplicating across volatile per-call provenance tags "
             "(e.g. per-session ids) while keeping those tags on the source facts. "
-            "A list of tag lists runs one pass per inner list, giving full control over which combinations to use."
+            "A list of tag lists runs one pass per inner list, giving full control over which combinations to use. "
+            "An entry containing '*' is a glob matched against the memory's own tags — e.g. [['topic:*', 'user:*']] "
+            "scopes by the memory's topic and user tags (including tags added by entity labels at retain) and ignores "
+            "the rest; a scope whose globs match nothing is skipped. "
+            "When omitted, the bank's default_observation_scopes applies ('combined' unless configured)."
         ),
     )
     strategy: str | None = Field(
@@ -743,18 +1450,22 @@ class MemoryItem(BaseModel):
     def validate_timestamp(cls, v):
         if v is None or v == "":
             return None
-        if isinstance(v, datetime):
-            return v
         if isinstance(v, str):
             if v.lower() == "unset":
                 return "unset"
             try:
                 # Try parsing as ISO format
-                return datetime.fromisoformat(v.replace("Z", "+00:00"))
+                v = datetime.fromisoformat(v.replace("Z", "+00:00"))
             except ValueError as e:
                 raise ValueError(
                     f"Invalid timestamp/event_date format: '{v}'. Expected ISO format like '2024-01-15T10:30:00' or '2024-01-15T10:30:00Z', or the special value 'unset' to store without a timestamp."
                 ) from e
+        if isinstance(v, datetime):
+            if is_placeholder_date(v):
+                raise ValueError(
+                    f"timestamp year {v.year} is a placeholder, not a date; send a real date or 'unset' to store without one."
+                )
+            return v
         raise ValueError(f"timestamp must be a string or datetime, got {type(v).__name__}")
 
 
@@ -827,6 +1538,19 @@ class FileRetainMetadata(BaseModel):
         description="Named retain strategy for this file. Overrides the bank's default strategy. "
         "Strategies are defined in the bank config under 'retain_strategies'.",
     )
+
+    @field_validator("timestamp")
+    @classmethod
+    def _reject_placeholder_timestamp(cls, v: str | None) -> str | None:
+        # Fail at request time rather than mid-retain; the retain parser enforces it too (#5820).
+        if v:
+            try:
+                parsed = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            except ValueError:
+                return v  # format errors keep surfacing where they always have
+            if is_placeholder_date(parsed):
+                raise ValueError(f"timestamp year {parsed.year} is a placeholder, not a date.")
+        return v
 
 
 class FileRetainRequest(BaseModel):
@@ -960,7 +1684,7 @@ class ReflectIncludeOptions(BaseModel):
     )
 
 
-class ReflectRequest(BaseModel):
+class ReflectRequest(ReflectDefaultOptions):
     """Request model for reflect endpoint."""
 
     model_config = ConfigDict(
@@ -1017,7 +1741,8 @@ class ReflectRequest(BaseModel):
         default=None,
         description="Compound tag filter using boolean groups. Groups in the list are AND-ed. "
         "Each group is a leaf {tags, match} or compound {and: [...]}, {or: [...]}, {not: ...}. "
-        "Mutually exclusive with tags.",
+        "Mutually exclusive with tags. "
+        "A leaf may set resolve='fuzzy' to match its tags against the bank's tags by trigram similarity instead of literally, so a query that says 'typsecript' still reaches memories tagged 'typescript'.",
     )
     apply_all_directives: bool = Field(
         default=False,
@@ -1037,6 +1762,17 @@ class ReflectRequest(BaseModel):
         default=None,
         description="Exclude specific mental models by ID from the reflect loop.",
     )
+    abstain: bool = Field(
+        default=False,
+        description="Allow an empty answer. When memory holds nothing that answers the query, the response "
+        "has an empty `text` and `abstained: true`, instead of reflect searching on or failing. With a "
+        "decision model, it is asked the query itself about the `context` and the best memories found: "
+        "when it sees nothing the answer depends on, reflect returns with no LLM call; otherwise the answer "
+        'reads only the memories it picked. Word the query as the question to decide ("does my change go '
+        'against a recorded decision?"); `context` is what it is about. For callers that act on any text '
+        "they get back, such as a live session that should speak only when memory has "
+        "something to say.",
+    )
 
     @field_validator("fact_types")
     @classmethod
@@ -1051,6 +1787,15 @@ class ReflectRequest(BaseModel):
         if v is not None:
             validate_response_schema(v)
         return v
+
+    @model_validator(mode="after")
+    def validate_query_not_blank(self) -> "ReflectRequest":
+        # An empty/whitespace query used to reach the agent loop, where the provider
+        # rejects the empty user message with a 400 on every retry: ~8 wasted LLM
+        # calls and a misleading 200 (#4416). Reject it at the boundary instead.
+        if not self.query.strip() and not (self.context or "").strip():
+            raise ValueError("'query' must not be empty or whitespace-only.")
+        return self
 
     @model_validator(mode="after")
     def validate_tags_exclusive(self) -> "ReflectRequest":
@@ -1083,6 +1828,18 @@ class ReflectFact(BaseModel):
     context: str | None = None
     occurred_start: str | None = None
     occurred_end: str | None = None
+    mentioned_at: str | None = None
+    document_id: str | None = None
+    chunk_id: str | None = None
+    tags: list[str] | None = None
+    metadata: dict[str, str] | None = None
+    attachments: list[ChunkAttachment] | None = Field(
+        default=None,
+        description=(
+            "Attachments this memory was drawn from — the same per-fact edge recall reports. "
+            "An observation reports those of the facts it was consolidated from. Omitted when there are none."
+        ),
+    )
 
 
 class ReflectDirective(BaseModel):
@@ -1111,6 +1868,12 @@ class ReflectToolCall(BaseModel):
     )
     duration_ms: int = Field(description="Execution time in milliseconds")
     iteration: int = Field(default=0, description="Iteration number (1-based) when this tool was called")
+    # Epoch milliseconds overflow int32: without format int64 the Go client decodes into int32 and fails.
+    started_at_ms: int = Field(
+        default=0,
+        description="When the call started, in Unix epoch milliseconds",
+        json_schema_extra={"format": "int64"},
+    )
 
 
 class ReflectLLMCall(BaseModel):
@@ -1118,6 +1881,12 @@ class ReflectLLMCall(BaseModel):
 
     scope: str = Field(description="Call scope: agent_1, agent_2, final, etc.")
     duration_ms: int = Field(description="Execution time in milliseconds")
+    # Epoch milliseconds overflow int32: without format int64 the Go client decodes into int32 and fails.
+    started_at_ms: int = Field(
+        default=0,
+        description="When the call started, in Unix epoch milliseconds",
+        json_schema_extra={"format": "int64"},
+    )
 
 
 class ReflectBasedOn(BaseModel):
@@ -1172,6 +1941,10 @@ class ReflectResponse(BaseModel):
     text: str = Field(
         description="The reflect response as well-formatted markdown (headers, lists, bold/italic, code blocks, etc.)"
     )
+    abstained: bool = Field(
+        default=False,
+        description="True when the request set `abstain` and memory held nothing that answers it: `text` is empty.",
+    )
     based_on: ReflectBasedOn | None = Field(
         default=None,
         description="Evidence used to generate the response. Only present when include.facts is set.",
@@ -1179,6 +1952,15 @@ class ReflectResponse(BaseModel):
     structured_output: dict | None = Field(
         default=None,
         description="Structured output parsed according to the request's response_schema. Only present when response_schema was provided in the request.",
+    )
+    structured_output_error: str | None = Field(
+        default=None,
+        description=(
+            "Why structured output could not be produced. Present only when a response_schema was "
+            "given and the extraction call failed (provider error, timeout, unparseable output). "
+            "A missing structured_output *without* this field means the answer held nothing "
+            "matching the schema — the reflect itself still succeeded either way."
+        ),
     )
     usage: TokenUsage | None = Field(
         default=None,
@@ -1220,6 +2002,64 @@ class BankProfileResponse(BaseModel):
     mission: str = Field(description="The agent's mission - who they are and what they're trying to accomplish")
     # Deprecated: use mission instead. Kept for backwards compatibility.
     background: str | None = Field(default=None, description="Deprecated: use mission instead")
+
+
+class BankAliasEntry(BaseModel):
+    """One id a bank answers to."""
+
+    alias: str
+    primary: bool = Field(
+        default=False,
+        description=(
+            "Whether this alias is shown in place of the bank's own id. Display only — "
+            "the bank keeps its id, and everything that names a bank still uses it. At "
+            "most one alias per bank can be primary, and none has to be."
+        ),
+    )
+
+
+class BankAliasesResponse(BaseModel):
+    """Response model for a bank's aliases."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "bank_id": "user123",
+                "aliases": [
+                    {"alias": "user-123", "primary": True},
+                    {"alias": "legacy-user123", "primary": False},
+                ],
+            }
+        }
+    )
+
+    bank_id: str = Field(description="The bank's own id, which an alias never replaces")
+    aliases: list[BankAliasEntry] = Field(
+        description="Extra ids that also reach this bank, the primary one first then oldest first"
+    )
+
+
+class SetBankAliasPrimaryRequest(BaseModel):
+    """Request model for showing (or no longer showing) an alias in place of the bank id."""
+
+    primary: bool = Field(description="True to present the bank under this alias; False to go back to its own id.")
+
+
+class CreateBankAliasRequest(BaseModel):
+    """Request model for adding an alias to a bank."""
+
+    model_config = ConfigDict(json_schema_extra={"example": {"alias": "user-123"}})
+
+    alias: str = Field(
+        description=(
+            "The extra bank id. Same rules as a bank id (non-empty, at most 192 bytes of UTF-8, no '/', no "
+            "control characters, no leading underscore), and it must not already name a bank or another alias."
+        )
+    )
+    primary: bool = Field(
+        default=False,
+        description="Also show the bank under this alias, replacing whichever alias is shown today.",
+    )
 
 
 class UpdateDispositionRequest(BaseModel):
@@ -1304,6 +2144,22 @@ class BankListItem(BaseModel):
         description=(
             "When anything was last written to this bank: a document retained (including "
             "appends to an existing document) or a fact stored. Null if the bank is empty."
+        ),
+    )
+    display_alias: str | None = Field(
+        default=None,
+        description=(
+            "The alias this bank is presented under, when one was promoted. Display only: "
+            "`bank_id` remains the bank's identity everywhere else. Null when no alias is primary, "
+            "in which case show `bank_id`."
+        ),
+    )
+    matched_aliases: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Aliases of this bank that matched the search `q`. Empty when no search was "
+            "made, or when the bank matched on its own id or name — so a non-empty value "
+            "explains a result whose `bank_id` does not contain the search text."
         ),
     )
 
@@ -1405,6 +2261,14 @@ class CreateBankRequest(BaseModel):
             "Defaults to retain_chunk_size when unset."
         ),
     )
+    retain_max_attachments_per_chunk: int | None = Field(
+        default=None,
+        description=(
+            "Maximum inline attachments one extraction chunk may carry. retain_chunk_size budgets "
+            "text only — a placeholder costs the characters it occupies and nothing more — so this "
+            "is what bounds attachments. Match it to the provider's per-request limit."
+        ),
+    )
     enable_observations: bool | None = Field(
         default=None,
         description="Toggle automatic observation consolidation after retain().",
@@ -1412,6 +2276,14 @@ class CreateBankRequest(BaseModel):
     observations_mission: str | None = Field(
         default=None,
         description="Controls what gets synthesised into observations. Replaces built-in consolidation rules entirely.",
+    )
+    enable_text_search: bool | None = Field(
+        default=None,
+        description=(
+            "Toggle the keyword (BM25) retrieval arm during recall. Disabling leaves pure vector "
+            "search: the arm is left out of the query entirely rather than filtered to nothing, so "
+            "none of its cost is paid. Also drops the keyword arm from page search."
+        ),
     )
     enable_temporal_retrieval: bool | None = Field(
         default=None,
@@ -1465,8 +2337,10 @@ class CreateBankRequest(BaseModel):
             "retain_custom_instructions",
             "retain_chunk_size",
             "retain_structured_chunk_size",
+            "retain_max_attachments_per_chunk",
             "enable_observations",
             "observations_mission",
+            "enable_text_search",
             "enable_temporal_retrieval",
             "enable_graph_retrieval",
             "enable_reranking",
@@ -1522,6 +2396,82 @@ class BankConfigResponse(BaseModel):
     )
     overrides: dict[str, Any] = Field(description="Bank-specific configuration overrides only (Python field names)")
 
+    @model_validator(mode="after")
+    def _add_deprecated_page_trigger_key(self) -> "BankConfigResponse":
+        # Clients written before the rename read knowledge_page_default_trigger.
+        # Deprecated alias, remove in 2.x.
+        # Copies, so a cached resolved config is never mutated.
+        if "page_default_trigger" in self.config:
+            self.config = {**self.config, "knowledge_page_default_trigger": self.config["page_default_trigger"]}
+        if "page_default_trigger" in self.overrides:
+            self.overrides = {
+                **self.overrides,
+                "knowledge_page_default_trigger": self.overrides["page_default_trigger"],
+            }
+        return self
+
+
+class MemoryGraphNodeData(OpenRowModel):
+    """The payload of one memory-unit node in the memory graph.
+
+    Extra keys are allowed and passed through, so typing this never drops a field the
+    server also returns.
+    """
+
+    id: str = Field(description="Memory unit ID")
+    label: str = Field(default="", description="Short display label (the text, truncated)")
+    text: str = Field(default="", description="Full memory unit text")
+    date: str = Field(default="", description="Event date (ISO 8601), empty when unknown")
+    context: str = Field(default="", description="Context the memory was captured in")
+    entities: str = Field(default="", description="Comma-separated entity names, 'None' when there are none")
+    color: str | None = Field(default=None, description="Suggested node colour for rendering")
+
+
+class MemoryGraphNode(OpenRowModel):
+    """A memory-unit node, in the Cytoscape ``{"data": {...}}`` envelope the graph uses."""
+
+    data: MemoryGraphNodeData
+
+
+class MemoryGraphEdgeData(OpenRowModel):
+    """The payload of one edge between two memory units."""
+
+    id: str = Field(description="Edge ID (``<source>-<target>-<linkType>``)")
+    source: str = Field(description="Source memory unit ID")
+    target: str = Field(description="Target memory unit ID")
+    linkType: str = Field(default="", description="Link kind: 'entity', 'semantic', 'temporal', ...")
+    weight: float = Field(default=0.0, description="Link strength")
+    entityName: str = Field(default="", description="Shared entity for an 'entity' link, empty otherwise")
+    color: str | None = Field(default=None, description="Suggested edge colour for rendering")
+    lineStyle: str | None = Field(default=None, description="Suggested edge line style for rendering")
+
+
+class MemoryGraphEdge(OpenRowModel):
+    """An edge between two memory units, in the Cytoscape ``{"data": {...}}`` envelope."""
+
+    data: MemoryGraphEdgeData
+
+
+class MemoryGraphTableRow(OpenRowModel):
+    """One row of the flat table view that accompanies the memory graph."""
+
+    id: str = Field(description="Memory unit ID")
+    text: str = Field(default="", description="Memory unit text")
+    context: str = Field(default="", description="Context the memory was captured in ('N/A' when absent)")
+    occurred_start: str | None = Field(default=None, description="Start of the event interval (ISO 8601)")
+    occurred_end: str | None = Field(default=None, description="End of the event interval (ISO 8601)")
+    mentioned_at: str | None = Field(default=None, description="When the memory was mentioned (ISO 8601)")
+    date: str | None = Field(
+        default=None, description="Deprecated: formatted event date, kept for backwards compatibility"
+    )
+    entities: str = Field(default="", description="Comma-separated entity names, 'None' when there are none")
+    document_id: str | None = Field(default=None, description="Source document ID")
+    chunk_id: str | None = Field(default=None, description="Source chunk ID")
+    fact_type: str | None = Field(default=None, description="Fact type: world, experience or observation")
+    tags: list[str] = FieldWithDefault(list, description="Tags on this memory unit")
+    created_at: str | None = Field(default=None, description="When the memory unit was created (ISO 8601)")
+    proof_count: int | None = Field(default=None, description="How many times the fact was independently seen")
+
 
 class GraphDataResponse(BaseModel):
     """Response model for graph data endpoint."""
@@ -1530,10 +2480,20 @@ class GraphDataResponse(BaseModel):
         json_schema_extra={
             "example": {
                 "nodes": [
-                    {"id": "1", "label": "Alice works at Google", "type": "world"},
-                    {"id": "2", "label": "Bob went hiking", "type": "world"},
+                    {"data": {"id": "1", "label": "Alice works at Google", "text": "Alice works at Google"}},
+                    {"data": {"id": "2", "label": "Bob went hiking", "text": "Bob went hiking"}},
                 ],
-                "edges": [{"from": "1", "to": "2", "type": "semantic", "weight": 0.8}],
+                "edges": [
+                    {
+                        "data": {
+                            "id": "1-2-semantic",
+                            "source": "1",
+                            "target": "2",
+                            "linkType": "semantic",
+                            "weight": 0.8,
+                        }
+                    }
+                ],
                 "table_rows": [
                     {
                         "id": "abc12345...",
@@ -1549,9 +2509,9 @@ class GraphDataResponse(BaseModel):
         }
     )
 
-    nodes: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
-    table_rows: list[dict[str, Any]]
+    nodes: list[MemoryGraphNode]
+    edges: list[MemoryGraphEdge]
+    table_rows: list[MemoryGraphTableRow]
     total_units: int
     limit: int
 
@@ -1565,6 +2525,43 @@ class ObservationScope(BaseModel):
     count: int = Field(description="Number of observations that live under this scope")
 
 
+def _bank_template_config_from_overrides(overrides: dict[str, Any]) -> "BankTemplateConfig | None":
+    """Build the exportable config from a bank's stored overrides.
+
+    Drops any field the template model rejects instead of failing the export. A
+    bank can hold a value the model no longer accepts — stored before a field was
+    typed, or written by an older version — and an export that raised there would
+    make the whole bank un-exportable with a 500, for one field nothing reads.
+    Skipping it (with a warning) still exports everything else, and importing the
+    result simply leaves that field unset.
+    """
+    filtered = {k: v for k, v in overrides.items() if k in BankTemplateConfig.model_fields}
+    while filtered:
+        try:
+            return BankTemplateConfig(**filtered)
+        except ValidationError as e:
+            invalid = {str(err["loc"][0]) for err in e.errors() if err.get("loc")} & set(filtered)
+            if not invalid:
+                raise
+            logger.warning(
+                "Bank template export: dropping stored config field(s) the template model rejects: %s",
+                ", ".join(sorted(invalid)),
+            )
+            for field in invalid:
+                filtered.pop(field, None)
+    return None
+
+
+class ConsolidationStrategiesPreviewRequest(BaseModel):
+    """A draft consolidation_strategies value to preview against existing scopes."""
+
+    # Same shape as the consolidation_strategies config field, so the editor can
+    # preview exactly what it is about to save. Incomplete drafts are fine (a rule
+    # with no tags yet); the preview reports those strategies as inactive.
+    strategies: list[ConsolidationStrategySpec] = Field(description="Draft consolidation_strategies value")
+    sample_limit: int = Field(default=5, ge=0, le=50, description="Example scopes returned per rule")
+
+
 class ObservationScopesResponse(BaseModel):
     """Response model for the observation scopes enumeration endpoint."""
 
@@ -1575,12 +2572,177 @@ class ObservationScopesResponse(BaseModel):
                     {"tags": ["user:alice"], "count": 12},
                     {"tags": ["user:alice", "project:apollo"], "count": 4},
                     {"tags": [], "count": 2},
-                ]
+                ],
+                "total": 3,
+                "limit": 100,
+                "offset": 0,
             }
         }
     )
 
     scopes: list[ObservationScope] = Field(description="Distinct observation scopes, most populous first")
+    total: int = Field(description="Total number of distinct scopes in the bank (ignores limit/offset)")
+    limit: int = Field(description="Maximum number of scopes returned in this page")
+    offset: int = Field(description="Offset this page started at")
+
+
+class MemoryUnitListItem(OpenRowModel):
+    """One row of the memory-unit listing.
+
+    Extra keys are allowed and passed through: the rows used to be an open object, and
+    typing them must not drop a field an older or newer server also returns.
+    """
+
+    id: str = Field(description="Memory unit ID")
+    text: str = Field(default="", description="The fact text")
+    context: str = Field(default="", description="Context the memory was captured in")
+    date: str = Field(default="", description="Event date (ISO 8601), empty when unknown")
+    fact_type: str | None = Field(default=None, description="Fact type: world, experience or observation")
+    document_id: str | None = Field(default=None, description="Source document ID")
+    mentioned_at: str | None = Field(default=None, description="When the memory was mentioned (ISO 8601)")
+    occurred_start: str | None = Field(default=None, description="Start of the event interval (ISO 8601)")
+    occurred_end: str | None = Field(default=None, description="End of the event interval (ISO 8601)")
+    entities: str = Field(default="", description="Comma-separated canonical entity names")
+    chunk_id: str | None = Field(default=None, description="Source chunk ID")
+    proof_count: int = Field(default=1, description="How many times the fact was independently seen")
+    tags: list[str] = FieldWithDefault(list, description="Tags on this memory unit")
+    metadata: dict[str, Any] = FieldWithDefault(dict, description="Arbitrary metadata stored with the memory")
+    consolidated_at: str | None = Field(default=None, description="When consolidation last succeeded (ISO 8601)")
+    consolidation_failed_at: str | None = Field(
+        default=None, description="When consolidation last failed permanently (ISO 8601)"
+    )
+    state: str = Field(default="valid", description="Curation state: 'valid' or 'invalidated'")
+    invalidation_reason: str | None = Field(default=None, description="Why the fact was invalidated, if it was")
+    invalidated_at: str | None = Field(default=None, description="When the fact was invalidated (ISO 8601)")
+    edited_at: str | None = Field(default=None, description="When the fact was last edited by hand (ISO 8601)")
+    updated_at: str | None = Field(default=None, description="Write watermark for this row (ISO 8601)")
+    source_memory_ids: list[str] = FieldWithDefault(
+        list, description="An observation's source facts; empty for a source fact"
+    )
+
+
+class MemoryUnitState(StrEnum):
+    """Curation state of a memory unit. A named enum, not a Literal, so generated clients
+    don't name it after the field (see ``ObservationTreeFileKind``)."""
+
+    VALID = "valid"
+    INVALIDATED = "invalidated"
+
+
+class MemoryUnitSourceMemory(OpenRowModel):
+    """A source fact an observation was consolidated from, as the detail view shows it."""
+
+    id: str = Field(description="Source memory unit ID")
+    text: str = Field(default="", description="The source fact text")
+    type: str | None = Field(default=None, description="Fact type of the source fact")
+    context: str | None = Field(default=None, description="Context the source fact was captured in")
+    occurred_start: str | None = Field(default=None, description="Start of the event interval (ISO 8601)")
+    mentioned_at: str | None = Field(default=None, description="When the source fact was mentioned (ISO 8601)")
+
+
+class MemoryUnitResponse(OpenRowModel):
+    """One memory unit, as GET and PATCH /memories/{memory_id} return it.
+
+    The routes answer with the store's dict as-is: they are served with
+    ``response_model_exclude_unset``, so a key the store did not emit (``history``,
+    ``source_memory_ids``, ``source_memories``, ``attachments``) stays absent rather than
+    turning into a null, and ``extra="allow"`` keeps any key not declared here.
+    """
+
+    # Only the id is required: a store that owns its rows renders this dict itself and may
+    # leave out keys, and validating the response must not turn that into a 500.
+    id: str = Field(description="Memory unit ID")
+    text: str = Field(default="", description="The fact text")
+    context: str = Field(default="", description="Context the memory was captured in")
+    date: str = Field(default="", description="Event date (ISO 8601), empty when unknown")
+    type: str | None = Field(default=None, description="Fact type: world, experience or observation")
+    mentioned_at: str | None = Field(default=None, description="When the memory was mentioned (ISO 8601)")
+    occurred_start: str | None = Field(default=None, description="Start of the event interval (ISO 8601)")
+    occurred_end: str | None = Field(default=None, description="End of the event interval (ISO 8601)")
+    entities: list[str] = FieldWithDefault(list, description="Canonical names of the entities the memory mentions")
+    document_id: str | None = Field(default=None, description="Source document ID")
+    chunk_id: str | None = Field(default=None, description="Source chunk ID")
+    tags: list[str] = FieldWithDefault(list, description="Tags on this memory unit")
+    metadata: dict[str, Any] = FieldWithDefault(dict, description="Arbitrary metadata stored with the memory")
+    observation_scopes: str | list[list[str]] | None = Field(
+        default=None, description="Observation scopes the memory was retained with"
+    )
+    state: MemoryUnitState = Field(
+        default=MemoryUnitState.VALID, description="Curation state: 'valid' or 'invalidated'"
+    )
+    invalidation_reason: str | None = Field(default=None, description="Why the fact was invalidated, if it was")
+    invalidated_at: str | None = Field(default=None, description="When the fact was invalidated (ISO 8601)")
+    edited_at: str | None = Field(default=None, description="When the fact was last edited by hand (ISO 8601)")
+    consolidated_at: str | None = Field(default=None, description="When consolidation last succeeded (ISO 8601)")
+    consolidation_failed_at: str | None = Field(
+        default=None, description="When consolidation last failed permanently (ISO 8601)"
+    )
+    history: list[Any] | None = Field(
+        default=None,
+        deprecated=True,
+        description="Deprecated, always empty, observations only. Use GET /memories/{memory_id}/history.",
+    )
+    source_memory_ids: list[str] | None = Field(
+        default=None, description="An observation's source facts. Absent for a source fact."
+    )
+    source_memories: list[MemoryUnitSourceMemory] | None = Field(
+        default=None, description="An observation's source facts, resolved. Absent for a source fact."
+    )
+    attachments: list[ChunkAttachment] | None = Field(
+        default=None, description="Attachments the memory came from. Omitted when there are none."
+    )
+
+
+MAX_MEMORY_IDS_PER_GET = 100
+
+
+class GetMemoryUnitsRequest(BaseModel):
+    """Request body for fetching several memory units by ID."""
+
+    ids: list[str] = Field(
+        min_length=1,
+        max_length=MAX_MEMORY_IDS_PER_GET,
+        description=f"Memory unit IDs to fetch, at most {MAX_MEMORY_IDS_PER_GET}. Duplicates are fetched once.",
+    )
+
+
+class InvalidateMemoriesRequest(BaseModel):
+    """Request body for invalidating several memories at once."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "memory_ids": ["0b6e1d2a-6f0c-4a51-9d7e-3c2f4f1a9b10", "5c9a7e44-2b1d-4c3e-8f6a-1d2e3f4a5b6c"],
+                "reason": "duplicate",
+            }
+        }
+    )
+
+    memory_ids: list[str] = Field(
+        min_length=1,
+        max_length=MAX_MEMORY_IDS_PER_INVALIDATE,
+        description=f"World/experience memory IDs to invalidate, at most {MAX_MEMORY_IDS_PER_INVALIDATE}. "
+        "Duplicates count once.",
+    )
+    reason: str | None = Field(default=None, description="Optional free-text reason recorded on every memory.")
+
+
+class InvalidateMemoriesResponse(BaseModel):
+    """One result per distinct requested ID, in request order."""
+
+    results: list[MemoryInvalidateResult]
+
+
+class GetMemoryUnitsResponse(BaseModel):
+    """Memory units fetched by ID, keyed by ID, plus the IDs that were not returned."""
+
+    items: dict[str, MemoryUnitResponse] = Field(
+        description="Each found memory unit keyed by its ID, with the same fields GET /memories/{memory_id} returns."
+    )
+    missing: list[str] = Field(
+        description="IDs not returned: they do not exist in this bank or are outside the caller's access, "
+        "the cases where GET /memories/{memory_id} answers 404."
+    )
 
 
 class ListMemoryUnitsResponse(BaseModel):
@@ -1595,8 +2757,10 @@ class ListMemoryUnitsResponse(BaseModel):
                         "text": "Alice works at Google on the AI team",
                         "context": "Work conversation",
                         "date": "2024-01-15T10:30:00Z",
-                        "type": "world",
-                        "entities": "Alice (PERSON), Google (ORGANIZATION)",
+                        "fact_type": "world",
+                        "entities": "Alice, Google",
+                        "state": "valid",
+                        "tags": ["user:alice"],
                         "metadata": {"source": "slack", "channel": "engineering"},
                     }
                 ],
@@ -1607,10 +2771,149 @@ class ListMemoryUnitsResponse(BaseModel):
         }
     )
 
-    items: list[dict[str, Any]]
+    items: list[MemoryUnitListItem]
     total: int
     limit: int
     offset: int
+
+
+class PromptPreviewRequest(BaseModel):
+    """Request to render the prompts an operation would send, without calling an LLM.
+
+    The operation is the whole request: everything that shapes the prompt comes from
+    the bank — its resolved config, profile and directives — and the runtime data an
+    operation would be given is a fixed placeholder. There is deliberately nothing to
+    override. A preview answers "what does this bank send"; letting a caller pass its
+    own mission or sample text only moved that question somewhere the bank cannot
+    answer it. To try a candidate value, save it and look again — the response says
+    which settings are editable.
+    """
+
+    model_config = ConfigDict(json_schema_extra={"example": {"operation": "retain"}})
+
+    operation: Literal["retain", "consolidation", "reflect"] = Field(
+        default="retain", description="Which operation's prompts to render."
+    )
+    strategy: str | None = Field(
+        default=None,
+        description=(
+            "Name of a retain strategy to render under (a key of the bank's `retain_strategies`). "
+            "Retain only. Omit it and the bank's `retain_default_strategy` applies, exactly as it "
+            "does for a retain that names none."
+        ),
+    )
+
+
+class PromptBlockModel(BaseModel):
+    """One block of a message: its text, and the setting that decides it.
+
+    The **active** blocks of a message concatenate back to the exact text sent, so a
+    client can render them separately without showing the reader something the model
+    never receives. An **inactive** block has no text: it marks a setting that is
+    switched off, at the point where it would land if it were on.
+
+    Everything identifying a block is a machine value, never display copy — what a
+    block is called, and what turning a switched-off one on would do, is for the
+    client to say in the language it is running in.
+    """
+
+    text: str = Field(description="The block's text; empty when the block is inactive.")
+    source: Literal["config", "builtin"] = Field(
+        description="`config` — produced by a setting (`field` names it); `builtin` — Hindsight's own wording."
+    )
+    field: str = Field(default="", description="Config field behind this block; empty when no single field owns it.")
+    section: str = Field(
+        default="",
+        description=(
+            "Slug for a part the preview names itself and no field owns: `bank_identity`, `disposition`, "
+            "`directives`. Empty otherwise."
+        ),
+    )
+    heading: str = Field(
+        default="",
+        description=(
+            "The section heading the prompt text carries at this point, extracted from the prompt itself. "
+            "Empty when it carries none."
+        ),
+    )
+    active: bool = Field(default=True, description="Whether this block is in the prompt as configured.")
+    value: str | None = Field(default=None, description="The field's effective value; null when unset.")
+    # Required, with no default: progenitor (the Rust client generator) rejects a
+    # default value on an inline enum property with TypeError(InvalidValue), and the
+    # server always sends this field anyway. Same reason `source` and `role` carry no
+    # default. Don't add one back without regenerating the Rust client.
+    kind: Literal["text", "boolean", "choice", "complex"] = Field(
+        description="Shape of the value, so a client can offer the right control for editing it."
+    )
+    choices: list[str] | None = Field(default=None, description="Allowed values, when `kind` is `choice`.")
+    editable: bool = Field(
+        default=False,
+        description=(
+            "Whether this bank may override the field via the bank config API. Server-level fields shape "
+            "the prompt but cannot be set per bank, and offering to edit one would only collect a 400."
+        ),
+    )
+
+
+class PromptMessageModel(BaseModel):
+    """One message of the request, as the blocks it is built from."""
+
+    role: Literal["system", "user"]
+    blocks: list[PromptBlockModel] = Field(default_factory=list)
+
+
+class RunSettingModel(BaseModel):
+    """A setting that shapes the operation without appearing in its prompt.
+
+    Chunk sizes decide how the input is cut before extraction runs, so they change
+    what comes back while contributing no prompt text — they cannot be blocks, which
+    partition the message, and these are in none of it.
+    """
+
+    field: str
+    value: str | None = Field(default=None, description="Effective value; null when unset.")
+    kind: Literal["text", "boolean", "choice", "complex"] = Field(
+        description="Shape of the value, so a client can offer the right control."
+    )
+    editable: bool = Field(
+        default=False, description="Whether this bank may override the field via the bank config API."
+    )
+
+
+class PromptPreviewResponse(BaseModel):
+    """The messages one call of the requested operation would send.
+
+    `messages` is in send order, system first. Both are always present because a
+    mission is not necessarily in the system prompt: retain and consolidation keep
+    their system prompt bank-agnostic (so one provider-side cache serves every bank)
+    and carry the mission in the user message instead.
+
+    When `skipped_reason` is set the configuration means no prompt is sent at all —
+    `chunks` extraction mode stores each chunk verbatim and never calls an LLM — and
+    `messages` is empty.
+    """
+
+    messages: list[PromptMessageModel] = Field(
+        default_factory=list,
+        description="Request messages, in send order. Each is given as the blocks it is built from.",
+    )
+    strategy: str | None = Field(
+        default=None, description="The retain strategy these prompts were rendered under, if any."
+    )
+    strategies: list[str] = Field(
+        default_factory=list,
+        description="Names of the bank's retain strategies, so a client can offer them without a second call.",
+    )
+    run_settings: list[RunSettingModel] = Field(
+        default_factory=list,
+        description="Settings that shape the operation without appearing in its prompt, such as chunk sizes.",
+    )
+    response_schema: dict[str, Any] | None = Field(
+        default=None, description="JSON schema the response is constrained to, when the operation constrains it."
+    )
+    skipped_reason: str | None = Field(
+        default=None, description="Why no prompt is sent, when the configuration means none is."
+    )
 
 
 class DryRunExtractRequest(BaseModel):
@@ -1621,7 +2924,12 @@ class DryRunExtractRequest(BaseModel):
     without changing the bank. Unset (null) fields fall back to the bank's resolved config.
     """
 
-    content: str = Field(description="Text to extract facts from (e.g. a document or a single chunk).")
+    content: Content = Field(
+        description=(
+            "The raw content to extract facts from. Either a plain string, or an ordered list of "
+            "content blocks (text, image, file) so images/attachments sit inline where they actually appear."
+        )
+    )
     context: str = Field(default="", description="Optional context about the content.")
     # Named `timestamp` to match the retain item payload (retain maps timestamp -> event_date internally).
     timestamp: datetime | None = Field(
@@ -1631,8 +2939,16 @@ class DryRunExtractRequest(BaseModel):
         default=None,
         deprecated=True,
         description=(
-            "Deprecated: describe the speaker in `context` instead. Narrator override (memory owner) "
-            "primed in the prompt; still honored for backwards compatibility."
+            "Deprecated and ignored: real retain never primes a narrator, so neither does the dry run. "
+            "Describe the speaker in `context` instead. Still accepted so old callers don't fail."
+        ),
+    )
+    strategy: str | None = Field(
+        default=None,
+        description=(
+            "Name of a retain strategy to extract under (a key of the bank's `retain_strategies`). "
+            "Omit it and the bank's `retain_default_strategy` applies, exactly as it does for a "
+            "retain that names none."
         ),
     )
     # --- prompt-affecting config overrides (null = use the bank's value) ---
@@ -1647,14 +2963,30 @@ class DryRunExtractRequest(BaseModel):
     entities_allow_free_form: bool | None = None
     llm_output_language: str | None = None
 
-    _migrate_entity_labels = field_validator("entity_labels", mode="before")(_migrate_entity_labels_input)
+    _migrate_entity_labels = field_validator("entity_labels", mode="before")(migrate_entity_labels_input)
 
-    @field_validator("content")
-    @classmethod
-    def validate_content(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("content cannot be empty")
-        return v
+
+class DocumentListItem(OpenRowModel):
+    """One row of the document listing — a document's metadata without its text.
+
+    Extra keys are allowed and passed through: the rows used to be an open object, and
+    typing them must not drop a field an older or newer server also returns.
+    """
+
+    id: str = Field(description="Document ID")
+    bank_id: str = Field(default="", description="Bank the document belongs to")
+    content_hash: str | None = Field(default=None, description="Hash of the document text, for idempotent retain")
+    created_at: str = Field(default="", description="When the document was first retained (ISO 8601)")
+    updated_at: str = Field(default="", description="When the document was last written (ISO 8601)")
+    text_length: int = Field(default=0, description="Length of the stored document text in characters")
+    memory_unit_count: int = Field(default=0, description="Number of memory units extracted from this document")
+    retain_params: dict[str, Any] | None = Field(default=None, description="Parameters used during retain")
+    document_metadata: dict[str, Any] | None = Field(default=None, description="Document metadata")
+    tags: list[str] = FieldWithDefault(list, description="Tags associated with this document")
+    matched_fields: list[Literal["id", "original_text"]] = FieldWithDefault(
+        list,
+        description="Which fields matched the `q` search: 'id', 'original_text', or both. Empty when no `q` is given.",
+    )
 
 
 class ListDocumentsResponse(BaseModel):
@@ -1682,10 +3014,24 @@ class ListDocumentsResponse(BaseModel):
         }
     )
 
-    items: list[dict[str, Any]]
+    items: list[DocumentListItem]
     total: int
     limit: int
     offset: int
+    total_is_estimate: bool = Field(
+        default=False,
+        description=(
+            "True when a `q` search stopped at its match cap, so `total` is a lower bound rather than an "
+            "exact count. Always false without `q`."
+        ),
+    )
+    next_cursor: str | None = Field(
+        default=None,
+        description=(
+            "Pass as `cursor` to get the next page; absent on the last page. On pages fetched with a cursor, "
+            "`total` is the count from the first page."
+        ),
+    )
 
 
 class TagItem(BaseModel):
@@ -1759,6 +3105,13 @@ class DocumentResponse(BaseModel):
         "'per_tag', or explicit tag-set lists), captured into retain_params. None when none was set "
         "(default 'combined' scoping) or for documents retained before this was captured.",
     )
+    attachments: list[ChunkAttachment] | None = Field(
+        default=None,
+        description=(
+            "Attachments referenced by this document, when it was retained with inline content. "
+            "Each carries a bank-scoped `url` serving the original bytes. Omitted when there are none."
+        ),
+    )
 
 
 class UpdateDocumentRequest(BaseModel):
@@ -1774,8 +3127,29 @@ class UpdateDocumentRequest(BaseModel):
 
     tags: list[str] | None = Field(
         default=None,
-        description="New tags for the document and its memory units. "
-        "Triggers observation invalidation and re-consolidation.",
+        description="The complete new set of tags for the document and its memory units — this "
+        "REPLACES the existing tags rather than adding to them, so omitting a tag drops it and "
+        "`[]` clears them all. Triggers observation invalidation and re-consolidation. "
+        "To change only some tags, use `add_tags` / `remove_tags` instead.",
+    )
+    add_tags: list[str] | None = Field(
+        default=None,
+        description="Tags to add to the document, keeping the ones it has. Cannot be combined with `tags`.",
+    )
+    remove_tags: list[str] | None = Field(
+        default=None,
+        description="Tags to remove from the document, keeping the rest (applied before `add_tags`). "
+        "Cannot be combined with `tags`. Tags a memory carries from an entity label group with "
+        "`tag: true` stay on that memory.",
+    )
+    observation_scopes: Literal["per_tag", "combined", "all_combinations", "shared"] | list[list[str]] | None = Field(
+        default=None,
+        title="UpdateDocumentObservationScopes",
+        description="New observation scoping for the document's memories, with the same values retain "
+        "accepts (send 'combined' to scope by each memory's full tag set). Use it to move memories retained under one "
+        "scoping to another — e.g. per-session documents to 'shared' — without re-extracting them. "
+        "Memories whose resolved scopes change lose their observations and are re-consolidated; the rest "
+        "keep theirs. Also becomes the scoping a later reprocess of the document uses.",
     )
 
 
@@ -1820,6 +3194,11 @@ class UpdateMemoryRequest(BaseModel):
         default=None,
         description="New occurred-range end (ISO 8601). '' clears it; omit to leave unchanged.",
     )
+    mentioned_at: str | None = Field(
+        default=None,
+        description="New mention time — when the fact was said or written (ISO 8601). '' clears it; "
+        "omit to leave unchanged.",
+    )
     fact_type: str | None = Field(
         default=None,
         description="Reclassify the fact: 'world' or 'experience'. Omit to leave unchanged.",
@@ -1860,12 +3239,13 @@ class UpdateMemoryRequest(BaseModel):
                 self.context,
                 self.occurred_start,
                 self.occurred_end,
+                self.mentioned_at,
                 self.fact_type,
                 self.entities,
                 self.state,
             )
         )
-        has_date_clear = bool({"occurred_start", "occurred_end"} & self.model_fields_set)
+        has_date_clear = bool({"occurred_start", "occurred_end", "mentioned_at"} & self.model_fields_set)
         if not has_value_edit and not has_date_clear:
             raise ValueError("Provide at least one field to update.")
         if self.state is not None and self.state not in ("valid", "invalidated"):
@@ -1895,6 +3275,41 @@ class DeleteDocumentResponse(BaseModel):
     memory_units_deleted: int
 
 
+class DeleteDocumentsRequest(BaseModel):
+    """Selects the documents a bulk delete removes. Every filter given must match (AND); at least
+    one is required."""
+
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"id_prefix": "git:", "metadata": {"source": "git-diff"}, "dry_run": True}}
+    )
+
+    document_ids: list[str] | None = Field(default=None, description="Delete only these document ids.")
+    id_prefix: str | None = Field(
+        default=None, min_length=1, description="Delete documents whose id starts with this (case-sensitive)."
+    )
+    tags: list[str] | None = Field(default=None, description="Delete documents matching these tags.")
+    tags_match: TagsMatch = Field(
+        default="any_strict", description="How to match tags: 'any', 'all', 'any_strict', 'all_strict', 'exact'."
+    )
+    metadata: dict[str, str] | None = Field(
+        default=None, description="Delete documents whose retain metadata has every one of these key/value pairs."
+    )
+    dry_run: bool = Field(default=False, description="Only count what would be deleted; change nothing.")
+
+
+class DeleteDocumentsResponse(BaseModel):
+    """A bulk delete's dry-run counts, or the operation that runs it."""
+
+    dry_run: bool
+    counts: DocumentDeleteCounts | None = Field(
+        default=None, description="What the delete would remove (dry run only)."
+    )
+    operation_id: str | None = Field(
+        default=None,
+        description="The queued delete (not on a dry run). Its result_metadata carries the same counts as it runs.",
+    )
+
+
 class ChunkResponse(BaseModel):
     """Response model for get chunk endpoint."""
 
@@ -1917,6 +3332,13 @@ class ChunkResponse(BaseModel):
     chunk_index: int
     chunk_text: str
     created_at: str
+    attachments: list[ChunkAttachment] | None = Field(
+        default=None,
+        description=(
+            "Attachments referenced by this chunk's text, when it was retained with inline content. "
+            "Each carries a bank-scoped `url` serving the original bytes. Omitted when there are none."
+        ),
+    )
 
 
 class ListChunksResponse(BaseModel):
@@ -1955,6 +3377,19 @@ class DocumentExportSubmitResponse(BaseModel):
     On completion the operation's ``result_metadata`` carries ``download_url``
     (fetch the ZIP from GET /v1/default/files/download/{key}), ``storage_key``,
     ``byte_size``, and ``filename``.
+    """
+
+    operation_id: str
+    status: str = "pending"
+
+
+class BankTransferSubmitResponse(BaseModel):
+    """Response for the unified bank-transfer endpoints (202).
+
+    The transfer runs in the background; poll
+    GET /v1/default/banks/{bank_id}/operations/{operation_id}. An export's
+    ``result_metadata`` carries ``download_url`` / ``storage_key`` /
+    ``byte_size`` / ``filename``; an import's carries the per-component counts.
     """
 
     operation_id: str
@@ -2010,6 +3445,7 @@ class BankStatsResponse(BaseModel):
                 "pending_consolidation": 0,
                 "failed_consolidation": 0,
                 "total_observations": 45,
+                "paused_mental_models": 0,
             }
         }
     )
@@ -2052,6 +3488,15 @@ class BankStatsResponse(BaseModel):
         description="Number of source memories (world/experience) whose consolidation permanently failed and can be retried via the consolidation recovery endpoint.",
     )
     total_observations: int = Field(default=0, description="Total number of observations")
+    paused_mental_models: int = Field(
+        default=0,
+        description=(
+            "Number of mental models whose last refresh failed, so the automatic triggers "
+            "(`refresh_after_consolidation`, `refresh_cron`, `full_refresh_cron`) skip them until an "
+            "explicit refresh succeeds. Their content stops updating, so alert on this being above 0. "
+            "Each model's `last_refresh_failed_at` says which ones, and its history says why."
+        ),
+    )
 
 
 class LlmOperationHealth(BaseModel):
@@ -2128,6 +3573,53 @@ class MemoriesTimeseriesResponse(BaseModel):
     )
 
 
+class SummaryCount(BaseModel):
+    """A name and how often it appears in the window."""
+
+    name: str
+    count: int
+
+
+class SummaryMemory(BaseModel):
+    """One memory quoted by a stats summary."""
+
+    text: str
+    time: datetime = Field(description="When it happened: mentioned_at, else created_at.")
+    proof_count: int | None = Field(default=None, description="Facts backing it (observations only).")
+
+
+class StatsSummaryResponse(BaseModel):
+    """A bank's window summed up in the database: what a year-in-numbers view needs."""
+
+    bank_id: str
+    start_date: str
+    end_date: str
+    hours: list[MemoryTimeseriesBucket] = Field(
+        default_factory=list,
+        description="Memories per UTC hour by fact type, on mentioned_at (else created_at). Only hours that "
+        "have memories, so a client can regroup them into its own time zone's days and hours.",
+    )
+    documents: int | None = Field(
+        default=None, description="Documents created in the window; null when the store can't say."
+    )
+    harnesses: list[SummaryCount] | None = Field(
+        default=None,
+        description="Those documents per coding agent (`harness:<id>` tag), most first; null when the store can't say.",
+    )
+    entities: list[SummaryCount] | None = Field(
+        default=None,
+        description="The entities most memories in the window mention, most first; null when the store can't say.",
+    )
+    strongest_observation: SummaryMemory | None = Field(
+        default=None,
+        description="The window's observation backed by the most facts; null when there is none or the store "
+        "can't say.",
+    )
+    first_memory: SummaryMemory | None = Field(
+        default=None, description="The window's earliest memory; null when there is none or the store can't say."
+    )
+
+
 # Mental Model models
 
 
@@ -2164,7 +3656,12 @@ class CreateDirectiveRequest(BaseModel):
 
     name: str = Field(description="Human-readable name for the directive")
     content: str = Field(description="The directive text to inject into prompts")
-    priority: int = Field(default=0, description="Higher priority directives are injected first")
+    priority: int = Field(
+        default=0,
+        ge=DIRECTIVE_PRIORITY_MIN,
+        le=DIRECTIVE_PRIORITY_MAX,
+        description="Higher priority directives are injected first",
+    )
     is_active: bool = Field(default=True, description="Whether this directive is active")
     tags: list[str] = FieldWithDefault(
         list,
@@ -2177,7 +3674,9 @@ class UpdateDirectiveRequest(BaseModel):
 
     name: str | None = Field(default=None, description="New name")
     content: str | None = Field(default=None, description="New content")
-    priority: int | None = Field(default=None, description="New priority")
+    priority: int | None = Field(
+        default=None, ge=DIRECTIVE_PRIORITY_MIN, le=DIRECTIVE_PRIORITY_MAX, description="New priority"
+    )
     is_active: bool | None = Field(default=None, description="New active status")
     tags: list[str] | None = Field(default=None, description="New tags")
 
@@ -2187,157 +3686,16 @@ class UpdateDirectiveRequest(BaseModel):
 # =========================================================================
 
 
-class MentalModelTrigger(BaseModel):
-    """Trigger settings for a mental model."""
+class RefreshMentalModelRequest(BaseModel):
+    """Optional body of POST /mental-models/{id}/refresh."""
 
-    mode: Literal["full", "delta"] = Field(
-        default="full",
-        description=(
-            "Refresh mode. 'full' (default) regenerates the mental model content from scratch on each refresh. "
-            "'delta' performs surgical edits against the existing content: unchanged sections are preserved "
-            "byte-for-byte, stale content is removed, new content is added. If the mental model has no existing "
-            "content, or if the source_query has changed since the last refresh, delta mode falls back to a full "
-            "regeneration automatically."
-        ),
-    )
-    refresh_after_consolidation: bool = Field(
-        default=False,
-        description="If true, refresh this mental model after observations consolidation (real-time mode)",
-    )
-    refresh_cron: str | None = Field(
+    mode: Literal["full"] | None = Field(
         default=None,
         description=(
-            "Cron expression (UTC, standard 5-field syntax, e.g. '0 3 * * *' for daily at 03:00 UTC) "
-            "for refreshing this mental model on a fixed schedule. Mutually exclusive with "
-            "refresh_after_consolidation — a model refreshes either after consolidation or on a cron "
-            "schedule, not both. A scheduled refresh only runs when the model is stale (new memories in "
-            "its scope since the last refresh); if nothing changed, the tick is skipped to avoid a "
-            "wasted LLM call. null = no schedule."
+            "'full' regenerates the content from scratch for this refresh only, whatever "
+            "`trigger.mode` says; the stored trigger is not changed. null runs the model's own mode."
         ),
     )
-    min_refresh_interval_seconds: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Minimum seconds between two automatic refreshes of this mental model. A triggered "
-            "refresh that arrives sooner is not dropped: it is queued and parked until the window "
-            "expires, and every further trigger in the meantime folds into that one queued refresh, "
-            "so a burst of retains costs one refresh instead of one per retain. Applies to both "
-            "refresh_after_consolidation and refresh_cron. Explicit refreshes (API, MCP, control "
-            "plane) ignore it and run immediately. 0 disables the floor for this model; null falls "
-            "back to the bank/global mental_model_min_refresh_interval_seconds setting (itself 0 by "
-            "default, i.e. no floor)."
-        ),
-    )
-    fact_types: list[Literal["world", "experience", "observation"]] | None = Field(
-        default=None,
-        description="Filter which fact types are retrieved during reflect. None means all types (world, experience, observation).",
-    )
-    exclude_mental_models: bool = Field(
-        default=False,
-        description="If true, exclude all mental models from the reflect loop (skip search_mental_models tool).",
-    )
-    exclude_mental_model_ids: list[str] | None = Field(
-        default=None,
-        description="Exclude specific mental models by ID from the reflect loop.",
-    )
-    tags_match: TagsMatch | None = Field(
-        default=None,
-        description=(
-            "Override how the model's tags filter memories during refresh. "
-            "If not set, defaults to 'all_strict' when the model has tags (security isolation) "
-            "or 'any' when the model has no tags. "
-            "Set to 'any' to include untagged memories alongside tagged ones during refresh."
-        ),
-    )
-    tag_groups: list[TagGroup] | None = Field(
-        default=None,
-        description=(
-            "Compound boolean tag expressions to use during refresh instead of the model's own tags. "
-            "When set, these tag groups are passed to reflect and the model's flat tags are NOT used for filtering. "
-            "Supports nested and/or/not expressions for complex tag-based scoping."
-        ),
-    )
-    include_chunks: bool | None = Field(
-        default=None,
-        description=(
-            "Override whether the internal recall used during refresh returns raw chunk text. "
-            "None means use the bank/global config default (recall_include_chunks)."
-        ),
-    )
-    recall_max_tokens: int | None = Field(
-        default=None,
-        description=(
-            "Override the token budget for facts returned by the internal recall during refresh. "
-            "None means use the bank/global config default (recall_max_tokens)."
-        ),
-    )
-    recall_chunks_max_tokens: int | None = Field(
-        default=None,
-        description=(
-            "Override the token budget for raw chunks returned by the internal recall during refresh. "
-            "None means use the bank/global config default (recall_chunks_max_tokens)."
-        ),
-    )
-    response_schema: dict | None = Field(
-        default=None,
-        description=(
-            "Optional JSON Schema for structured output. When set, each refresh runs the same "
-            "structured-output extraction as reflect's response_schema and stores the parsed result "
-            "under reflect_response.structured_output alongside the markdown content."
-        ),
-    )
-    keep_trace: bool = Field(
-        default=False,
-        description=(
-            "If true, every refresh of this mental model records how it reached its result under "
-            "reflect_response.trace: the mode it ran in and why, the resolved scope and time window, "
-            "how many facts retrieval returned versus how many the agent used, the tool and LLM calls, "
-            "and any delta operations. Only the latest refresh's trace is kept. This is the only way to "
-            "diagnose a cron- or consolidation-driven refresh after the fact, since no human sees those "
-            "run. Tool outputs are reduced to result counts to keep the stored trace bounded; use "
-            "LLM request tracing for raw prompts and responses."
-        ),
-    )
-
-    @field_validator("fact_types")
-    @classmethod
-    def validate_fact_types(cls, v: list[str] | None) -> list[str] | None:
-        if v is not None and len(v) == 0:
-            raise ValueError("fact_types must not be empty. Use null to include all fact types.")
-        return v
-
-    @field_validator("response_schema")
-    @classmethod
-    def validate_trigger_response_schema(cls, v: dict | None) -> dict | None:
-        if v is not None:
-            validate_response_schema(v)
-        return v
-
-    @field_validator("refresh_cron")
-    @classmethod
-    def validate_refresh_cron(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
-        v = v.strip()
-        if not v:
-            return None
-        from croniter import croniter
-
-        if not croniter.is_valid(v):
-            raise ValueError(f"refresh_cron is not a valid cron expression: {v!r}")
-        return v
-
-    @model_validator(mode="after")
-    def validate_refresh_exclusivity(self) -> "MentalModelTrigger":
-        # A mental model refreshes either after consolidation (real-time) or on a
-        # cron schedule, never both — the two triggers would race and double-refresh.
-        if self.refresh_after_consolidation and self.refresh_cron:
-            raise ValueError(
-                "refresh_after_consolidation and refresh_cron are mutually exclusive: "
-                "a mental model refreshes either after consolidation or on a cron schedule, not both."
-            )
-        return self
 
 
 class MentalModelResponse(BaseModel):
@@ -2374,10 +3732,43 @@ class MentalModelResponse(BaseModel):
             "against the model's own scope. Null for a model no refresh has stamped yet."
         ),
     )
+    last_refresh_failed_at: str | None = Field(
+        default=None,
+        description=(
+            "When this model's most recent refresh failed, in ISO format, or null when the last one "
+            "succeeded. While this is set the automatic triggers (`refresh_after_consolidation`, "
+            "`refresh_cron`, `full_refresh_cron`) skip the model — a refresh that cannot succeed is not retried on every "
+            "tick. An explicit refresh still runs, and a successful one clears this. The failure "
+            "itself, with its reason, is in the model's history."
+        ),
+    )
+    last_full_refreshed_at: str | None = Field(
+        default=None,
+        description=(
+            "When a refresh last ran in full mode for this model, in ISO format — requested "
+            "(`mode: 'full'`, a `full_refresh_cron` tick, a full-mode model) or fallen back to by "
+            "a delta refresh. `trigger.full_refresh_cron` comes due against this, not "
+            "`last_refreshed_at`, which every delta refresh moves. Null when no full refresh has "
+            "completed since this was first tracked."
+        ),
+    )
     created_at: str | None = None
+    is_page: bool | None = Field(
+        default=None,
+        description=(
+            "True when this model holds a page's content rather than being a standalone "
+            "mental model. Set by the list and get endpoints."
+        ),
+    )
+    # deprecated-name: old spelling of is_page, always equal to it. Remove in 2.x.
+    is_knowledge_page: bool | None = Field(default=None, deprecated=True, description="Deprecated: use is_page.")
     reflect_response: dict | None = Field(
         default=None,
-        description="Full reflect API response payload including based_on facts and observations",
+        description=(
+            "Full reflect API response payload including based_on facts and observations. On a "
+            "single-model read, each world/experience/observation entry in based_on also carries "
+            "`attachments`: the retained images and files that memory was extracted from."
+        ),
     )
     is_stale: bool | None = Field(
         default=None,
@@ -2401,15 +3792,15 @@ class MentalModelListResponse(BaseModel):
 
 
 # =========================================================================
-# KNOWLEDGE BASE (folders + pages over mental models, rendered as markdown)
+# PAGES (folders + pages over mental models, rendered as markdown)
 # =========================================================================
 
 
-class KnowledgeNode(BaseModel):
-    """A node in the knowledge-base tree — a folder or a page.
+class PageNode(BaseModel):
+    """A node in the page tree — a folder or a page.
 
     Pages carry ``description``/``tags`` from their backing mental model. The
-    knowledge base is client-managed (CRUD); ``managed`` lets a client tag a node
+    pages is client-managed (CRUD); ``managed`` lets a client tag a node
     as system-owned vs. hand-authored.
     """
 
@@ -2430,22 +3821,29 @@ class KnowledgeNode(BaseModel):
         "is one a refresh would actually rewrite. Deletions are not observed: removing an in-scope memory "
         "leaves no write behind, so it does not raise this flag.",
     )
+    last_refresh_failed_at: str | None = Field(
+        default=None,
+        description="Pages only: when this page's most recent refresh failed, in ISO format, or null "
+        "when the last one succeeded. While it is set the page does not rebuild itself on its "
+        "trigger — see the same field on the mental model. An explicit refresh still runs.",
+    )
     trigger: MentalModelTrigger | None = Field(
         default=None,
         description="Pages only: the page's refresh settings — when it rebuilds itself "
-        "(`refresh_after_consolidation` or `refresh_cron`), in which mode, and over which facts. "
+        "(`refresh_after_consolidation` or `refresh_cron`, plus any `full_refresh_cron`), in which mode, "
+        "and over which facts. "
         "This is the EFFECTIVE policy: a setting the page never stored is reported at its default, "
         "so compare the fields you care about rather than the whole object against a patch you "
         "sent. Absent on folders, which have no backing mental model, and on a page with no "
         "trigger stored.",
     )
-    children: list["KnowledgeNode"] = FieldWithDefault(list)
+    children: list["PageNode"] = FieldWithDefault(list)
 
 
-class KnowledgeTreeResponse(BaseModel):
-    """The knowledge base as a nested folder/page tree."""
+class PageTreeResponse(BaseModel):
+    """The pages as a nested folder/page tree."""
 
-    roots: list[KnowledgeNode]
+    roots: list[PageNode]
 
 
 class CreateFolderRequest(BaseModel):
@@ -2461,8 +3859,20 @@ class CreatePageRequest(BaseModel):
     name: str
     source_query: str
     parent_id: str | None = None
-    tags: list[str] | None = None
-    max_tokens: int | None = None
+    tags: list[str] | None = Field(
+        default=None,
+        description=(
+            "Tags that SCOPE which memories this page is built from — not labels. Every tag here, "
+            "including a `type:<x>` tag used to set the page's rendered type, is part of the filter. "
+            "By default a tagged page matches with `all_strict`: a memory must carry EVERY one of "
+            "these tags, and untagged memories are excluded entirely. Tags invented for the page "
+            "(a topic, a document type) therefore match nothing unless your memories were retained "
+            "with those exact tags, and the page generates as 'I don't have information about this'. "
+            "Omit this field to build the page from the whole bank, or set `trigger.tags_match` to "
+            "'all' to require the tags while still including untagged memories."
+        ),
+    )
+    max_tokens: int | None = Field(default=None, ge=256, le=8192)
     trigger: MentalModelTrigger | None = None
 
 
@@ -2475,8 +3885,16 @@ class UpdateNodeRequest(BaseModel):
     # Page-only options (updated on the backing mental model). Changing
     # source_query schedules an async refresh so the page rebuilds.
     source_query: str | None = None
-    tags: list[str] | None = None
-    max_tokens: int | None = None
+    tags: list[str] | None = Field(
+        default=None,
+        description=(
+            "Replaces the page's tags, which SCOPE which memories it is built from. Pass `[]` to "
+            "clear them and rebuild the page from the whole bank — the fix when a page generates "
+            "'I don't have information about this' because its tags match no memory. See the "
+            "matching rules on this field in `CreatePageRequest`; `trigger.tags_match` widens them."
+        ),
+    )
+    max_tokens: int | None = Field(default=None, ge=256, le=8192)
     trigger: MentalModelTrigger | None = Field(
         default=None,
         description=(
@@ -2489,7 +3907,7 @@ class UpdateNodeRequest(BaseModel):
     )
 
 
-class CreateKnowledgePageResponse(BaseModel):
+class CreatePageResponse(BaseModel):
     """Result of creating a page: the node id, its mental model, and the refresh op."""
 
     page_id: str
@@ -2497,54 +3915,119 @@ class CreateKnowledgePageResponse(BaseModel):
     operation_id: str | None = None
 
 
-class KnowledgePageResponse(BaseModel):
-    """A knowledge page rendered as a markdown document."""
+class PageResponse(BaseModel):
+    """A page rendered as a markdown document."""
 
     id: str
     name: str
-    type: str = Field(description="Page type — from a `type:<x>` tag, else 'knowledge-page'.")
+    type: str = Field(description="Page type — from a `type:<x>` tag, else 'page'.")
     description: str | None = Field(default=None, description="The source query that rebuilds the page.")
     tags: list[str] = FieldWithDefault(list)
     timestamp: str | None = Field(default=None, description="Last refresh time (falls back to creation).")
-    body: str | None = Field(default=None, description="The page's synthesized markdown body.")
-    markdown: str = Field(description="The full markdown document: YAML frontmatter + markdown body.")
+    body: str | None = Field(
+        default=None,
+        description=(
+            "The page's synthesized markdown body, exactly as stored. Empty until a refresh "
+            "writes one — unlike `markdown`, which says so in words. Build a UI's own empty "
+            "state off this field; read `markdown` to show the document itself."
+        ),
+    )
+    markdown: str = Field(
+        description=(
+            "The full markdown document: YAML frontmatter + markdown body. A page with no body "
+            "yet renders 'No content yet.' as its body rather than frontmatter alone, which reads "
+            "as a page that failed to render. The notice is added here on the way out; the stored "
+            "body in `body` stays empty, and the export bundle keeps the bare document."
+        )
+    )
 
 
-class KnowledgePageBundleFile(BaseModel):
+class PageBundleFile(BaseModel):
     """One file in a portable markdown bundle."""
 
     path: str
     content: str
 
 
-class KnowledgePageBundleResponse(BaseModel):
+class PageBundleResponse(BaseModel):
     """A portable markdown bundle — a flat set of markdown files (index + pages + logs)."""
 
-    files: list[KnowledgePageBundleFile]
+    files: list[PageBundleFile]
 
 
-class KnowledgePageSearchResult(BaseModel):
-    """One hybrid-search hit: a knowledge page and its fused relevance score."""
+class PageSearchResult(BaseModel):
+    """One hybrid-search hit: a page and its fused relevance score."""
 
     id: str
     name: str
     mental_model_id: str | None = None
-    snippet: str
-    score: float
+    source_query: str | None = Field(default=None, description="The question the page answers.")
+    snippet: str = Field(
+        description=(
+            "The page's opening text. A page whose body is still empty says so in words — "
+            "'No content yet.' — rather than coming back blank, so a caller can tell an "
+            "unwritten page from a page whose snippet simply did not render. The marker is "
+            "produced on the way out; the stored body stays empty and out of the search index."
+        )
+    )
+    scores: PageSearchScores = Field(
+        description=(
+            "Per-hit scores, named like recall's. `final` is the rank-fusion score in 0..1 the "
+            "results are ordered by, where 1.0 means every search arm placed this page first; it "
+            "reflects where it ranked for this query, not how well its text matched, so it is only "
+            "comparable within one result set. `semantic` (vector similarity, 0-1) and `keyword` (raw "
+            "BM25 score, scale depends on the text-search backend) are what `min_scores.semantic` / "
+            "`min_scores.keyword` compare against, null when that arm did not find it. No `reranker`: "
+            "page search runs none."
+        )
+    )
     updated_at: str | None = None
 
 
-class KnowledgePageSearchResponse(BaseModel):
-    """Ranked knowledge-page search results (BM25 + vector, RRF-fused)."""
+class PageSearchResponse(BaseModel):
+    """Ranked page search results (BM25 + vector, RRF-fused)."""
 
-    results: list[KnowledgePageSearchResult]
+    results: list[PageSearchResult]
     total: int
 
 
-def _knowledge_node_model(node: dict[str, Any]) -> KnowledgeNode:
-    """Project an engine node dict into a (childless) KnowledgeNode."""
+class MentalModelSearchResult(BaseModel):
+    """One hybrid-search hit: a mental model and its fused relevance score."""
+
+    id: str
+    name: str
+    source_query: str | None = Field(default=None, description="The question the mental model answers.")
+    snippet: str = Field(
+        description=(
+            "The mental model's opening text. One whose body is still empty says so in words — "
+            "'No content yet.' — rather than coming back blank."
+        )
+    )
+    scores: PageSearchScores = Field(
+        description=(
+            "Per-hit scores, named like recall's. `final` is the rank-fusion score in 0..1 the "
+            "results are ordered by, where 1.0 means every search arm placed this mental model first; it "
+            "reflects where it ranked for this query, not how well its text matched, so it is only "
+            "comparable within one result set. `semantic` (vector similarity, 0-1) and `keyword` (raw "
+            "BM25 score, scale depends on the text-search backend) are what `min_scores.semantic` / "
+            "`min_scores.keyword` compare against, null when that arm did not find it. No `reranker`: "
+            "page search runs none."
+        )
+    )
+    updated_at: str | None = None
+
+
+class MentalModelSearchResponse(BaseModel):
+    """Ranked mental model search results (BM25 + vector, RRF-fused)."""
+
+    results: list[MentalModelSearchResult]
+    total: int
+
+
+def _page_node_model(node: dict[str, Any]) -> PageNode:
+    """Project an engine node dict into a (childless) PageNode."""
     is_page = node.get("kind") == "page"
-    return KnowledgeNode(
+    return PageNode(
         id=node["id"],
         kind=node["kind"],
         name=node["name"],
@@ -2555,14 +4038,58 @@ def _knowledge_node_model(node: dict[str, Any]) -> KnowledgeNode:
         tags=list(node.get("tags") or []) if is_page else [],
         timestamp=(node.get("last_refreshed_at") if is_page else node.get("updated_at")),
         is_stale=node.get("is_stale") if is_page else None,
+        last_refresh_failed_at=node.get("last_refresh_failed_at") if is_page else None,
         trigger=node.get("trigger") if is_page else None,
     )
 
 
-def _build_knowledge_tree(nodes: list[dict[str, Any]]) -> list[KnowledgeNode]:
+def _page_tag_filter(
+    tags: list[str] | None = Query(
+        None,
+        description="Only return pages carrying these tags (matched per `tags_match`, like recall).",
+    ),
+    tags_match: TagsMatch = Query(
+        "any",
+        description="How `tags` match a page's tags: any, all, any_strict, all_strict, exact. "
+        "'any'/'all' also return untagged pages; the _strict modes and 'exact' do not.",
+    ),
+    tag_groups: str | None = Query(
+        None,
+        description="JSON-encoded compound tag filter, same shape as recall's `tag_groups`, e.g. "
+        '`[{"or":[{"tags":["user:kate"],"match":"all_strict"},{"tags":["team"]}]}]`. '
+        "Top-level groups are AND-ed, and AND-ed with `tags`.",
+    ),
+) -> PageTagFilter:
+    """Query-string tag filter shared by the page tree and search. Unlike the
+    entity routes, ``tags`` and ``tag_groups`` may be combined here (AND-ed)."""
+    groups = _decode_tag_groups_query(tag_groups)
+    return PageTagFilter(tags=tags or None, tags_match=tags_match, tag_groups=groups)
+
+
+def _page_min_scores(
+    min_scores: str | None = Query(
+        None,
+        description="JSON-encoded score floors, same shape as recall's `min_scores`, e.g. "
+        '`{"semantic":0.5}`. Only `semantic` (minimum vector similarity, 0-1) and `keyword` '
+        "(minimum BM25 score) apply here, and each prunes only its own search arm: a page the "
+        "other arm found still comes back. Page search runs no reranker, so `reranker` or `final` "
+        "is a 400. Omit for no score filtering.",
+    ),
+) -> MinScores | None:
+    """Decode the ``min_scores`` query parameter of page and mental-model search (#6253).
+    A GET cannot carry a body, so it arrives JSON-encoded, like ``tag_groups``."""
+    if min_scores is None or not min_scores.strip():
+        return None
+    try:
+        return MinScores.model_validate_json(min_scores)
+    except ValidationError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid min_scores: {e.errors(include_url=False)}")
+
+
+def _build_page_tree(nodes: list[dict[str, Any]]) -> list[PageNode]:
     """Assemble the flat node list into a nested tree of roots."""
-    models = {n["id"]: _knowledge_node_model(n) for n in nodes}
-    roots: list[KnowledgeNode] = []
+    models = {n["id"]: _page_node_model(n) for n in nodes}
+    roots: list[PageNode] = []
     for node in nodes:
         model = models[node["id"]]
         parent_id = node.get("parent_id")
@@ -2573,10 +4100,10 @@ def _build_knowledge_tree(nodes: list[dict[str, Any]]) -> list[KnowledgeNode]:
     return roots
 
 
-def _knowledge_page_response(node: dict[str, Any]) -> KnowledgePageResponse:
+def _page_response(node: dict[str, Any]) -> PageResponse:
     """Project a page node (with merged mental-model content) into a markdown document."""
     page = page_markdown.page_type(node.get("tags"))
-    return KnowledgePageResponse(
+    return PageResponse(
         id=node["id"],
         name=node["name"],
         type=page.type,
@@ -2584,7 +4111,7 @@ def _knowledge_page_response(node: dict[str, Any]) -> KnowledgePageResponse:
         tags=page.display_tags,
         timestamp=node.get("last_refreshed_at") or node.get("created_at"),
         body=node.get("content"),
-        markdown=page_markdown.render_document(node),
+        markdown=page_markdown.render_document(node, notice_when_empty=True),
     )
 
 
@@ -2605,13 +4132,23 @@ class CreateMentalModelRequest(BaseModel):
     )
 
     id: str | None = Field(
-        None, description="Optional custom ID for the mental model (alphanumeric lowercase with hyphens)"
+        None,
+        description=(
+            "Optional custom ID for the mental model (same rules as a bank id: at most 192 bytes of UTF-8, "
+            "no '/' and no control characters)"
+        ),
     )
     name: str = Field(description="Human-readable name for the mental model")
     source_query: str = Field(description="The query to run to generate content")
     tags: list[str] = FieldWithDefault(list, description="Tags for scoped visibility")
     max_tokens: int = Field(default=2048, ge=256, le=8192, description="Maximum tokens for generated content")
     trigger: MentalModelTrigger = FieldWithDefault(MentalModelTrigger, description="Trigger settings")
+
+    @field_validator("id")
+    @classmethod
+    def validate_id(cls, v: str | None) -> str | None:
+        # An empty id means "generate one", as it always has.
+        return check_mental_model_id(v) if v else v
 
 
 class CreateMentalModelResponse(BaseModel):
@@ -2641,621 +4178,6 @@ class UpdateMentalModelRequest(BaseModel):
     max_tokens: int | None = Field(default=None, ge=256, le=8192, description="Maximum tokens for generated content")
     tags: list[str] | None = Field(default=None, description="Tags for scoped visibility")
     trigger: MentalModelTrigger | None = Field(default=None, description="Trigger settings")
-
-
-# =========================================================================
-# Bank Templates (import/export)
-# =========================================================================
-
-# Current manifest schema version. Bump when making breaking changes.
-BANK_TEMPLATE_CURRENT_VERSION = "1"
-
-
-class BankTemplateMentalModel(BaseModel):
-    """A mental model definition within a bank template manifest."""
-
-    id: str = Field(description="Unique ID for the mental model (alphanumeric lowercase with hyphens)")
-    name: str = Field(description="Human-readable name for the mental model")
-    source_query: str = Field(description="The query to run to generate content")
-    tags: list[str] = FieldWithDefault(list, description="Tags for scoped visibility")
-    max_tokens: int = Field(default=2048, ge=256, le=8192, description="Maximum tokens for generated content")
-    trigger: MentalModelTrigger = FieldWithDefault(MentalModelTrigger, description="Trigger settings")
-
-    @field_validator("id")
-    @classmethod
-    def validate_id(cls, v: str) -> str:
-        if not re.match(r"^[a-z0-9][a-z0-9-]*$", v):
-            raise ValueError(
-                f"Mental model id '{v}' must be alphanumeric lowercase with hyphens, starting with a letter or digit."
-            )
-        return v
-
-
-class BankTemplateConfig(BaseModel):
-    """Bank configuration fields within a template manifest.
-
-    Only includes configurable (per-bank) fields. Credential fields
-    (API keys, base URLs) are intentionally excluded for security.
-    """
-
-    reflect_mission: str | None = Field(default=None, description="Mission/context for Reflect operations")
-    retain_mission: str | None = Field(default=None, description="Steers what gets extracted during retain")
-    retain_extraction_mode: str | None = Field(
-        default=None,
-        description="Fact extraction mode: 'concise' (default), 'verbose', 'custom', 'verbatim', or 'chunks'",
-    )
-    retain_custom_instructions: str | None = Field(
-        default=None, description="Custom extraction prompt (when mode='custom')"
-    )
-    retain_chunk_size: int | None = Field(default=None, description="Target max characters for each content chunk")
-    retain_structured_chunk_size: int | None = Field(
-        default=None,
-        description=(
-            "Max characters for a single JSONL line or conversation turn to keep whole; "
-            "defaults to retain_chunk_size when unset"
-        ),
-    )
-    enable_observations: bool | None = Field(default=None, description="Toggle observation consolidation")
-    observations_mission: str | None = Field(default=None, description="Controls what gets synthesised")
-    enable_temporal_retrieval: bool | None = Field(
-        default=None, description="Toggle the temporal arm (and its date-aware query analysis) during recall"
-    )
-    enable_graph_retrieval: bool | None = Field(
-        default=None, description="Toggle the entity/link graph arm during recall"
-    )
-    enable_reranking: bool | None = Field(default=None, description="Toggle cross-encoder reranking during recall")
-    disposition_skepticism: int | None = Field(default=None, ge=1, le=5, description="Skepticism trait (1-5)")
-    disposition_literalism: int | None = Field(default=None, ge=1, le=5, description="Literalism trait (1-5)")
-    disposition_empathy: int | None = Field(default=None, ge=1, le=5, description="Empathy trait (1-5)")
-    entity_labels: list[LabelGroup] | None = Field(default=None, description="Controlled vocabulary for entity labels")
-    _migrate_entity_labels = field_validator("entity_labels", mode="before")(_migrate_entity_labels_input)
-    entities_allow_free_form: bool | None = Field(
-        default=None, description="Allow entities outside the label vocabulary"
-    )
-    retain_default_strategy: str | None = Field(
-        default=None, description="Name of the default retain strategy (key into retain_strategies map)"
-    )
-    retain_strategies: dict | None = Field(
-        default=None, description="Map of retain strategy name to per-strategy config dict"
-    )
-    retain_chunk_batch_size: int | None = Field(
-        default=None, description="Max chunks per streaming batch (0 disables batching)"
-    )
-    mcp_enabled_tools: list[str] | None = Field(
-        default=None, description="MCP tool allowlist for this bank (None = all tools)"
-    )
-    consolidation_llm_batch_size: int | None = Field(
-        default=None, description="LLM batch size for observation consolidation"
-    )
-    consolidation_source_facts_max_tokens: int | None = Field(
-        default=None, description="Max tokens of source facts per consolidation batch"
-    )
-    consolidation_source_facts_max_tokens_per_observation: int | None = Field(
-        default=None, description="Max tokens of source facts per observation"
-    )
-    max_observations_per_scope: int | None = Field(
-        default=None, description="Max observations to retain per consolidation scope"
-    )
-    observation_scope_limits: list[dict[str, Any]] | None = Field(
-        default=None,
-        description=(
-            "Per-scope overrides of max_observations_per_scope: "
-            '[{"scope": ["run_*", "shared"], "limit": 1}]. Each scope is a list of '
-            "fnmatch tag-globs; a consolidation scope matches under exact cover "
-            "(every tag matched by a glob and every glob matched by a tag). The first "
-            "matching rule wins; unmatched scopes fall back to max_observations_per_scope."
-        ),
-    )
-    reflect_source_facts_max_tokens: int | None = Field(
-        default=None, description="Max tokens of source facts per reflect call"
-    )
-    mental_model_min_refresh_interval_seconds: int | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            "Minimum seconds between two automatic refreshes of the same mental model in this "
-            "bank. 0 (the default) means no floor. Overridable per model via the trigger's "
-            "min_refresh_interval_seconds."
-        ),
-    )
-    llm_gemini_safety_settings: list | None = Field(
-        default=None, description="Per-bank Gemini/VertexAI safety filter settings"
-    )
-    recall_budget_function: str | None = Field(
-        default=None, description="Recall budget mapping function: 'fixed' or 'adaptive'"
-    )
-    recall_budget_fixed_low: int | None = Field(
-        default=None, description="Fixed thinking_budget for budget=low (function='fixed')"
-    )
-    recall_budget_fixed_mid: int | None = Field(
-        default=None, description="Fixed thinking_budget for budget=mid (function='fixed')"
-    )
-    recall_budget_fixed_high: int | None = Field(
-        default=None, description="Fixed thinking_budget for budget=high (function='fixed')"
-    )
-    recall_budget_adaptive_low: float | None = Field(
-        default=None, description="Ratio of max_tokens for budget=low (function='adaptive')"
-    )
-    recall_budget_adaptive_mid: float | None = Field(
-        default=None, description="Ratio of max_tokens for budget=mid (function='adaptive')"
-    )
-    recall_budget_adaptive_high: float | None = Field(
-        default=None, description="Ratio of max_tokens for budget=high (function='adaptive')"
-    )
-    recall_budget_min: int | None = Field(default=None, description="Floor for the adaptive function (after clamping)")
-    recall_budget_max: int | None = Field(
-        default=None, description="Ceiling for the adaptive function (after clamping)"
-    )
-    audit_log_enabled: bool | None = Field(
-        default=None, description="Enable audit logging for this bank (overrides the server default)"
-    )
-    store_document_text: bool | None = Field(
-        default=None,
-        description="Persist raw source text (documents.original_text / chunks.chunk_text). "
-        "Set false to keep only derived facts.",
-    )
-    enable_auto_consolidation: bool | None = Field(
-        default=None, description="Automatically consolidate observations after retain"
-    )
-    consolidation_max_memories_per_round: int | None = Field(
-        default=None, description="Max memory units fed into a single consolidation round"
-    )
-    consolidation_llm_parallelism: int | None = Field(
-        default=None, description="Number of consolidation LLM batches processed concurrently"
-    )
-    recall_include_chunks: bool | None = Field(default=None, description="Include raw chunks in recall results")
-    recall_max_tokens: int | None = Field(default=None, description="Max tokens of results returned by recall")
-    recall_chunks_max_tokens: int | None = Field(
-        default=None, description="Max tokens of raw chunks returned by recall (when recall_include_chunks is set)"
-    )
-    memory_defense: dict | None = Field(
-        default=None,
-        description="Memory Defense policy for this bank (validated against the DefensePolicy schema on write)",
-    )
-
-    def get_config_updates(self) -> dict[str, Any]:
-        """Return only the fields that were explicitly set (non-None)."""
-        return {k: v for k, v in self.model_dump().items() if v is not None}
-
-
-class BankTemplateDirective(BaseModel):
-    """A directive definition within a bank template manifest.
-
-    Directives are matched by name on re-import: existing directives
-    with the same name are updated, new ones are created.
-    """
-
-    name: str = Field(description="Human-readable name for the directive (used as match key on re-import)")
-    content: str = Field(description="The directive text to inject into prompts")
-    priority: int = Field(default=0, description="Higher priority directives are injected first")
-    is_active: bool = Field(default=True, description="Whether this directive is active")
-    tags: list[str] = FieldWithDefault(list, description="Tags for filtering")
-
-
-class BankTemplateManifest(BaseModel):
-    """A bank template manifest for import/export.
-
-    Version field enables forward-compatible schema evolution: the API
-    auto-upgrades older manifest versions to the current schema on import.
-    """
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "example": {
-                "version": "1",
-                "bank": {
-                    "reflect_mission": "You are helping a support agent remember customer interactions.",
-                    "retain_mission": "Extract customer issues, resolutions, and sentiment.",
-                    "disposition_empathy": 5,
-                    "enable_observations": True,
-                },
-                "mental_models": [
-                    {
-                        "id": "sentiment-overview",
-                        "name": "Customer Sentiment Overview",
-                        "source_query": "What is the overall sentiment trend?",
-                        "trigger": {"refresh_after_consolidation": True},
-                    }
-                ],
-                "directives": [
-                    {
-                        "name": "Always be empathetic",
-                        "content": "Always respond with empathy and understanding.",
-                        "priority": 10,
-                    }
-                ],
-            }
-        }
-    )
-
-    version: str = Field(description="Manifest schema version (currently '1')")
-    bank: BankTemplateConfig | None = Field(
-        default=None, description="Bank configuration to apply. Omit to leave config unchanged."
-    )
-    mental_models: list[BankTemplateMentalModel] | None = Field(
-        default=None, description="Mental models to create or update (matched by id). Omit to leave unchanged."
-    )
-    directives: list[BankTemplateDirective] | None = Field(
-        default=None, description="Directives to create or update (matched by name). Omit to leave unchanged."
-    )
-
-    @field_validator("version")
-    @classmethod
-    def validate_version(cls, v: str) -> str:
-        try:
-            ver = int(v)
-        except ValueError:
-            raise ValueError(f"version must be a numeric string, got '{v}'")
-        if ver < 1:
-            raise ValueError("version must be >= 1")
-        if ver > int(BANK_TEMPLATE_CURRENT_VERSION):
-            raise ValueError(
-                f"version '{v}' is not supported by this server "
-                f"(max supported: {BANK_TEMPLATE_CURRENT_VERSION}). Please upgrade Hindsight."
-            )
-        return v
-
-    @field_validator("mental_models")
-    @classmethod
-    def validate_unique_mental_model_ids(
-        cls,
-        v: list[BankTemplateMentalModel] | None,
-    ) -> list[BankTemplateMentalModel] | None:
-        if v is None:
-            return v
-        ids = [m.id for m in v]
-        duplicates = [mid for mid in ids if ids.count(mid) > 1]
-        if duplicates:
-            raise ValueError(f"Duplicate mental model ids: {sorted(set(duplicates))}")
-        return v
-
-    @field_validator("directives")
-    @classmethod
-    def validate_unique_directive_names(
-        cls,
-        v: list[BankTemplateDirective] | None,
-    ) -> list[BankTemplateDirective] | None:
-        if v is None:
-            return v
-        names = [d.name for d in v]
-        duplicates = [n for n in names if names.count(n) > 1]
-        if duplicates:
-            raise ValueError(f"Duplicate directive names: {sorted(set(duplicates))}")
-        return v
-
-
-class BankTemplateImportResponse(BaseModel):
-    """Response model for the bank template import endpoint."""
-
-    bank_id: str = Field(description="Bank that was imported into")
-    config_applied: bool = Field(description="Whether bank config was updated")
-    mental_models_created: list[str] = FieldWithDefault(list, description="IDs of newly created mental models")
-    mental_models_updated: list[str] = FieldWithDefault(list, description="IDs of updated mental models")
-    directives_created: list[str] = FieldWithDefault(list, description="Names of newly created directives")
-    directives_updated: list[str] = FieldWithDefault(list, description="Names of updated directives")
-    operation_ids: list[str] = FieldWithDefault(
-        list, description="Operation IDs for mental model content generation (async)"
-    )
-    dry_run: bool = Field(default=False, description="True if this was a validation-only run")
-
-
-def validate_bank_template(manifest: "BankTemplateManifest") -> list[str]:
-    """Validate a parsed manifest beyond Pydantic's structural checks.
-
-    Returns a list of human-readable error strings (e.g. invalid
-    extraction mode values, conflicting settings).
-    """
-    errors: list[str] = []
-    if manifest.bank:
-        bank = manifest.bank
-        if bank.retain_extraction_mode is not None:
-            if bank.retain_extraction_mode not in RETAIN_EXTRACTION_MODES:
-                errors.append(
-                    "bank.retain_extraction_mode: "
-                    f"must be one of {RETAIN_EXTRACTION_MODES}, got '{bank.retain_extraction_mode}'"
-                )
-        if bank.retain_custom_instructions and bank.retain_extraction_mode != "custom":
-            errors.append("bank.retain_custom_instructions: requires retain_extraction_mode='custom'")
-    if manifest.mental_models:
-        seen_mental_model_ids: set[str] = set()
-        for i, mm in enumerate(manifest.mental_models):
-            if not mm.name.strip():
-                errors.append(f"mental_models[{i}].name: must not be empty")
-            if not mm.source_query.strip():
-                errors.append(f"mental_models[{i}].source_query: must not be empty")
-            if mm.id in seen_mental_model_ids:
-                errors.append(f"mental_models[{i}].id: duplicate id '{mm.id}'")
-            seen_mental_model_ids.add(mm.id)
-    if manifest.directives:
-        seen_directive_names: set[str] = set()
-        for i, d in enumerate(manifest.directives):
-            if not d.name.strip():
-                errors.append(f"directives[{i}].name: must not be empty")
-            if not d.content.strip():
-                errors.append(f"directives[{i}].content: must not be empty")
-            if d.name in seen_directive_names:
-                errors.append(f"directives[{i}].name: duplicate name '{d.name}'")
-            seen_directive_names.add(d.name)
-    return errors
-
-
-def load_default_bank_template_manifest() -> "BankTemplateManifest | None":
-    """Parse and semantically validate the configured default bank template."""
-    template_dict = get_config().default_bank_template
-    if not template_dict:
-        return None
-    manifest = BankTemplateManifest.model_validate(template_dict)
-    semantic_errors = validate_bank_template(manifest)
-    if semantic_errors:
-        raise ValueError("; ".join(semantic_errors))
-    return manifest
-
-
-async def apply_bank_template_manifest(
-    memory: MemoryEngine,
-    bank_id: str,
-    manifest: "BankTemplateManifest",
-    request_context: "RequestContext",
-) -> "BankTemplateImportResponse":
-    """Apply a client-provided BankTemplateManifest to a bank.
-
-    The authorization context creates a missing bank after validating every
-    requested operation. The caller remains responsible for manifest validation
-    (Pydantic + validate_bank_template). Server-owned defaults use
-    ``apply_default_bank_template_resources`` instead, so this function always
-    owns persistence of its client-provided config.
-    """
-    config_updates = manifest.bank.get_config_updates() if manifest.bank else {}
-    bank_exists = (
-        await memory.get_bank_profile(
-            bank_id,
-            request_context=request_context,
-            create_if_missing=False,
-        )
-        is not None
-    )
-
-    # A missing bank receives the server-owned default template during
-    # provisioning. Project those resources into the authorization decision so
-    # the client's import is authorized as an update when the default owns the
-    # same key, while still keeping every client check before bank creation.
-    default_manifest: BankTemplateManifest | None = None
-    if not bank_exists:
-        try:
-            default_manifest = load_default_bank_template_manifest()
-        except (ValueError, ValidationError):
-            # Provisioning owns error logging and the best-effort fallback for a
-            # malformed server template. Client authorization must not change it.
-            pass
-    imported_mental_model_ids = {item.id for item in manifest.mental_models or []}
-    imported_directive_names = {item.name for item in manifest.directives or []}
-    default_mental_models = (default_manifest.mental_models or []) if default_manifest else []
-    default_directives = (default_manifest.directives or []) if default_manifest else []
-    projected_mental_model_ids = {item.id for item in default_mental_models} & imported_mental_model_ids
-    projected_directive_names = {item.name for item in default_directives} & imported_directive_names
-
-    # limit=None throughout the import path: a create/update decision per imported
-    # resource is only correct against the bank's *whole* set. Under the default
-    # page size a bank with more than 100 models would look like it lacked the
-    # ones past the first page, and the import would create duplicates.
-    existing_by_id: dict[str, dict[str, Any]] = {}
-    if bank_exists and manifest.mental_models:
-        existing = await memory.list_mental_models(bank_id=bank_id, limit=None, request_context=request_context)
-        existing_by_id = {m["id"]: m for m in existing.items}
-
-    existing_by_name: dict[str, dict[str, Any]] = {}
-    if bank_exists and manifest.directives:
-        existing_directives = await memory.list_directives(
-            bank_id=bank_id, active_only=False, limit=None, request_context=request_context
-        )
-        existing_by_name = {d["name"]: d for d in existing_directives.items}
-
-    bank_writes: list[BankTemplateImportWrite] = []
-    if config_updates:
-        bank_writes.append(BankTemplateImportWrite(BankWriteOperation.UPDATE_BANK_CONFIG))
-    for mental_model in manifest.mental_models or []:
-        if mental_model.id in existing_by_id:
-            bank_writes.append(BankTemplateImportWrite(BankWriteOperation.UPDATE_MENTAL_MODEL, mental_model.id))
-        elif mental_model.id in projected_mental_model_ids:
-            # Default-template application is best-effort. Authorize both
-            # outcomes before provisioning so a failed default create can
-            # safely fall back to the client's create operation.
-            bank_writes.extend(
-                [
-                    BankTemplateImportWrite(BankWriteOperation.UPDATE_MENTAL_MODEL, mental_model.id),
-                    BankTemplateImportWrite(BankWriteOperation.CREATE_MENTAL_MODEL, mental_model.id),
-                ]
-            )
-        else:
-            bank_writes.append(BankTemplateImportWrite(BankWriteOperation.CREATE_MENTAL_MODEL, mental_model.id))
-    for directive in manifest.directives or []:
-        if directive.name in existing_by_name:
-            bank_writes.append(BankTemplateImportWrite(BankWriteOperation.UPDATE_DIRECTIVE, directive.name))
-        elif directive.name in projected_directive_names:
-            bank_writes.extend(
-                [
-                    BankTemplateImportWrite(BankWriteOperation.UPDATE_DIRECTIVE, directive.name),
-                    BankTemplateImportWrite(BankWriteOperation.CREATE_DIRECTIVE, directive.name),
-                ]
-            )
-        else:
-            bank_writes.append(BankTemplateImportWrite(BankWriteOperation.CREATE_DIRECTIVE, directive.name))
-
-    async with memory.bank_template_import_authorization(
-        bank_id,
-        config_updates=config_updates,
-        bank_writes=bank_writes,
-        mental_model_ids=[mental_model.id for mental_model in manifest.mental_models or []],
-        bank_exists=bank_exists,
-        request_context=request_context,
-    ):
-        if projected_mental_model_ids:
-            provisioned = await memory.list_mental_models(
-                bank_id=bank_id,
-                limit=None,
-                request_context=request_context,
-            )
-            provisioned_by_id = {item["id"]: item for item in provisioned.items}
-            existing_by_id.update(
-                {
-                    item_id: provisioned_by_id[item_id]
-                    for item_id in projected_mental_model_ids & provisioned_by_id.keys()
-                }
-            )
-
-        if projected_directive_names:
-            provisioned = await memory.list_directives(
-                bank_id=bank_id,
-                active_only=False,
-                limit=None,
-                request_context=request_context,
-            )
-            provisioned_by_name = {item["name"]: item for item in provisioned.items}
-            existing_by_name.update(
-                {name: provisioned_by_name[name] for name in projected_directive_names & provisioned_by_name.keys()}
-            )
-
-        if config_updates:
-            await memory.update_bank_config(bank_id, config_updates, request_context=request_context)
-
-        return await _apply_bank_template_resources(
-            memory,
-            bank_id,
-            manifest,
-            existing_by_id,
-            existing_by_name,
-            request_context,
-            config_applied=bool(config_updates),
-        )
-
-
-async def apply_default_bank_template_resources(
-    memory: MemoryEngine,
-    bank_id: str,
-    manifest: "BankTemplateManifest",
-    request_context: "RequestContext",
-) -> None:
-    """Apply only the resources from a server-owned default template."""
-    existing_by_id: dict[str, dict[str, Any]] = {}
-    if manifest.mental_models:
-        existing = await memory.list_mental_models(bank_id=bank_id, limit=None, request_context=request_context)
-        existing_by_id = {model["id"]: model for model in existing.items}
-
-    existing_by_name: dict[str, dict[str, Any]] = {}
-    if manifest.directives:
-        existing_directives = await memory.list_directives(
-            bank_id=bank_id,
-            active_only=False,
-            limit=None,
-            request_context=request_context,
-        )
-        existing_by_name = {directive["name"]: directive for directive in existing_directives.items}
-
-    await _apply_bank_template_resources(
-        memory,
-        bank_id,
-        manifest,
-        existing_by_id,
-        existing_by_name,
-        request_context,
-        config_applied=False,
-    )
-
-
-async def _apply_bank_template_resources(
-    memory: MemoryEngine,
-    bank_id: str,
-    manifest: "BankTemplateManifest",
-    existing_mental_models: dict[str, dict[str, Any]],
-    existing_directives: dict[str, dict[str, Any]],
-    request_context: "RequestContext",
-    *,
-    config_applied: bool,
-) -> "BankTemplateImportResponse":
-    """Apply template resources after the caller has handled config and access."""
-    created_ids: list[str] = []
-    updated_ids: list[str] = []
-    operation_ids: list[str] = []
-
-    if manifest.mental_models:
-        for mm in manifest.mental_models:
-            if mm.id in existing_mental_models:
-                await memory.update_mental_model(
-                    bank_id=bank_id,
-                    mental_model_id=mm.id,
-                    name=mm.name,
-                    source_query=mm.source_query,
-                    max_tokens=mm.max_tokens,
-                    tags=mm.tags if mm.tags else None,
-                    trigger=mm.trigger.model_dump() if mm.trigger else None,
-                    request_context=request_context,
-                )
-                result = await memory.submit_async_refresh_mental_model(
-                    bank_id=bank_id,
-                    mental_model_id=mm.id,
-                    request_context=request_context,
-                )
-                operation_ids.append(result["operation_id"])
-                updated_ids.append(mm.id)
-            else:
-                mental_model = await memory.create_mental_model(
-                    bank_id=bank_id,
-                    name=mm.name,
-                    source_query=mm.source_query,
-                    content="Generating content...",
-                    mental_model_id=mm.id,
-                    tags=mm.tags if mm.tags else None,
-                    max_tokens=mm.max_tokens,
-                    trigger=mm.trigger.model_dump() if mm.trigger else None,
-                    request_context=request_context,
-                )
-                result = await memory.submit_async_refresh_mental_model(
-                    bank_id=bank_id,
-                    mental_model_id=mental_model["id"],
-                    request_context=request_context,
-                )
-                operation_ids.append(result["operation_id"])
-                created_ids.append(mm.id)
-
-    directives_created: list[str] = []
-    directives_updated: list[str] = []
-
-    if manifest.directives:
-        for directive in manifest.directives:
-            if directive.name in existing_directives:
-                await memory.update_directive(
-                    bank_id=bank_id,
-                    directive_id=existing_directives[directive.name]["id"],
-                    name=directive.name,
-                    content=directive.content,
-                    priority=directive.priority,
-                    is_active=directive.is_active,
-                    tags=directive.tags if directive.tags else None,
-                    request_context=request_context,
-                )
-                directives_updated.append(directive.name)
-            else:
-                await memory.create_directive(
-                    bank_id=bank_id,
-                    name=directive.name,
-                    content=directive.content,
-                    priority=directive.priority,
-                    is_active=directive.is_active,
-                    tags=directive.tags if directive.tags else None,
-                    request_context=request_context,
-                )
-                directives_created.append(directive.name)
-
-    return BankTemplateImportResponse(
-        bank_id=bank_id,
-        config_applied=config_applied,
-        mental_models_created=created_ids,
-        mental_models_updated=updated_ids,
-        directives_created=directives_created,
-        directives_updated=directives_updated,
-        operation_ids=operation_ids,
-        dry_run=False,
-    )
 
 
 class OperationProgress(BaseModel):
@@ -3301,6 +4223,10 @@ class OperationResponse(BaseModel):
 
     id: str
     task_type: str
+    operation_id: str | None = Field(default=None, description="Same as `id`; the name the single-operation read uses.")
+    operation_type: str | None = Field(
+        default=None, description="Same as `task_type`; the name the single-operation read uses."
+    )
     items_count: int
     document_id: str | None = None
     filename: str | None = Field(
@@ -3312,8 +4238,7 @@ class OperationResponse(BaseModel):
         description=(
             "Mental model this operation acted on (refresh_mental_model); null for other task types. "
             "Without it the list cannot say which model an operation refreshed — `document_id` is null "
-            "for these, and the list carries no result_metadata. The single-operation read exposes the "
-            "same value under `result_metadata`."
+            "for these, and the list carries no result_metadata."
         ),
     )
     details: RefreshMentalModelOperationDetails | None = Field(
@@ -3331,6 +4256,19 @@ class OperationResponse(BaseModel):
     updated_at: str | None = Field(
         default=None,
         description="When this operation's row last changed (claim, progress heartbeat, or completion).",
+    )
+    started_at: str | None = Field(
+        default=None,
+        description=(
+            "When a worker picked the operation up for its current or last attempt. A retry or a "
+            "deferral clears it, so it describes the last attempt, not the first. Null while the "
+            "operation waits in the queue. Null for a parent batch operation in this list: a worker runs "
+            "its sub-batches, never the parent itself; the single-operation read derives it from them."
+        ),
+    )
+    completed_at: str | None = Field(
+        default=None,
+        description="When the operation ended: set when it completes, fails or is cancelled. Null while it runs.",
     )
     status: str
     error_message: str | None
@@ -3482,6 +4420,7 @@ class OperationStatusResponse(BaseModel):
                 "operation_type": "refresh_mental_model",
                 "created_at": "2024-01-15T10:30:00Z",
                 "updated_at": "2024-01-15T10:31:30Z",
+                "started_at": "2024-01-15T10:30:05Z",
                 "completed_at": "2024-01-15T10:31:30Z",
                 "error_message": None,
             }
@@ -3491,8 +4430,25 @@ class OperationStatusResponse(BaseModel):
     operation_id: str
     status: Literal["pending", "processing", "completed", "failed", "cancelled", "not_found"]
     operation_type: str | None = None
+    id: str | None = Field(default=None, description="Same as `operation_id`; the name the operations list uses.")
+    task_type: str | None = Field(
+        default=None, description="Same as `operation_type`; the name the operations list uses."
+    )
+    mental_model_id: str | None = Field(
+        default=None,
+        description="Mental model this operation acted on (refresh_mental_model); null for other task types.",
+    )
     created_at: str | None = None
     updated_at: str | None = None
+    started_at: str | None = Field(
+        default=None,
+        description=(
+            "When a worker picked the operation up for its current or last attempt. A retry or a "
+            "deferral clears it, so it describes the last attempt, not the first. Null while the "
+            "operation waits in the queue. For a parent batch operation, which a worker never runs "
+            "itself, it is the earliest start among its sub-batches."
+        ),
+    )
     completed_at: str | None = None
     error_message: str | None = None
     retry_count: int | None = Field(
@@ -3563,6 +4519,8 @@ class FeaturesInfo(BaseModel):
     file_upload_api: bool = Field(description="Whether file upload/conversion API is enabled")
     document_export_api: bool = Field(description="Whether the document export endpoint is enabled")
     document_import_api: bool = Field(description="Whether the document import endpoint is enabled")
+    knowledge_banks: bool = Field(default=False, description="Whether knowledge banks are enabled")
+    sessions: bool = Field(default=False, description="Whether live sessions are enabled")
     audit_log: bool = Field(description="Whether audit logging is enabled by default (overridable per bank)")
     llm_trace: bool = Field(description="Whether per-bank LLM request tracing is enabled")
     store_document_text: bool = Field(
@@ -3586,6 +4544,7 @@ class VersionResponse(BaseModel):
                     "file_upload_api": True,
                     "document_export_api": True,
                     "document_import_api": True,
+                    "knowledge_banks": False,
                     "audit_log": False,
                     "llm_trace": False,
                     "store_document_text": True,
@@ -3613,7 +4572,7 @@ class CreateWebhookRequest(BaseModel):
     secret: str | None = Field(default=None, description="HMAC-SHA256 signing secret (optional)")
     event_types: list[str] = Field(
         default=["consolidation.completed"],
-        description="List of event types to deliver. Supported: 'retain.completed', 'consolidation.completed', 'memory_defense.triggered'.",
+        description="List of event types to deliver. Supported: 'retain.completed', 'consolidation.completed', 'memory_defense.triggered', 'mental_model.refreshed'.",
     )
     enabled: bool = Field(default=True, description="Whether this webhook is active")
     http_config: WebhookHttpConfig = Field(
@@ -3652,12 +4611,16 @@ class WebhookListResponse(BaseModel):
     """Response model for listing webhooks."""
 
     items: list[WebhookResponse]
+    total: int = Field(description="Total number of webhooks on the bank (ignores limit/offset)")
+    limit: int = Field(description="Maximum number of webhooks returned in this page")
+    offset: int = Field(description="Offset this page started at")
 
 
 class WebhookDeliveryResponse(BaseModel):
     """Response model for a webhook delivery record."""
 
     id: str
+    event_id: str | None = None
     webhook_id: str | None
     url: str
     event_type: str
@@ -3693,6 +4656,7 @@ class WebhookDeliveryResponse(BaseModel):
 
         return cls(
             id=str(row["operation_id"]),
+            event_id=task_payload.get("event_id"),
             webhook_id=task_payload.get("webhook_id"),
             url=task_payload.get("url", ""),
             event_type=task_payload.get("event_type", ""),
@@ -3740,9 +4704,15 @@ def _make_audited_http(audit_logger_getter: Callable[[], AuditLogger | None]):
             @wraps(func)
             async def wrapper(*args, **kwargs):
                 al = audit_logger_getter()
+                if al is None:
+                    return await func(*args, **kwargs)
+                with al.destructive_op(action, "http", kwargs.get("bank_id"), kwargs.get("request_context")):
+                    return await _audited(al, *args, **kwargs)
+
+            async def _audited(al: AuditLogger, *args: Any, **kwargs: Any) -> Any:
                 # Cheap bank-independent pre-filter first, then the per-bank
                 # decision (audit_log_enabled is overridable per bank).
-                if al is None or not al.action_allowed(action):
+                if not al.action_allowed(action):
                     return await func(*args, **kwargs)
 
                 bank_id = kwargs.get("bank_id")
@@ -3769,7 +4739,12 @@ def _make_audited_http(audit_logger_getter: Callable[[], AuditLogger | None]):
 
                 try:
                     result = await func(*args, **kwargs)
-                    if hasattr(result, "model_dump"):
+                    if hasattr(result, "model_dump_json"):
+                        # One Rust pass to the JSON the row stores, instead of model_dump(mode="json")
+                        # building a Python dict of the whole response on the request path and the
+                        # writer re-encoding it. Same document either way.
+                        entry.response_json = result.model_dump_json()
+                    elif hasattr(result, "model_dump"):
                         entry.response = result.model_dump(mode="json")
                     elif isinstance(result, dict):
                         entry.response = result
@@ -3787,6 +4762,28 @@ def _make_audited_http(audit_logger_getter: Callable[[], AuditLogger | None]):
         return decorator
 
     return audited
+
+
+def _stop_claiming_on_sigterm(poller: "WorkerPoller", loop: asyncio.AbstractEventLoop) -> None:
+    """Have SIGTERM stop the embedded poller's intake at once, then run the server's handler.
+
+    uvicorn reaches the lifespan teardown, where the poller is shut down, only after
+    its own HTTP drain. Until then the poller would keep claiming new work that must
+    fit into what is left of the grace period, and its drain would start late (#6021).
+    uvicorn installs its handler before the lifespan starts, so this one wraps it.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return  # signal handlers can only be set from the main thread (e.g. not under a test client)
+    server_handler = signal.getsignal(signal.SIGTERM)
+    if not callable(server_handler):
+        return  # no server handling SIGTERM: the default kills the process, there is no drain to start early
+
+    def _on_sigterm(signum: int, frame: FrameType | None) -> None:
+        # call_soon_threadsafe is the signal-safe way into the loop.
+        loop.call_soon_threadsafe(poller.begin_shutdown)
+        server_handler(signum, frame)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
 
 def create_app(
@@ -3812,6 +4809,14 @@ def create_app(
         In that case, you should call memory.initialize() manually before starting the server
         and memory.close() when shutting down.
     """
+
+    # Arm profiling here as well as in main(): with `--workers N`, uvicorn spawns worker
+    # processes that import the app but never run main(), so arming only there profiles
+    # the supervisor -- which does nothing but waitpid() -- and reports an empty process
+    # while every request is served elsewhere. install() is idempotent.
+    from hindsight_api.profiling import install as _install_profiling
+
+    _install_profiling()
     # Load HTTP extension from environment if not provided
     if http_extension is None:
         http_extension = load_extension("HTTP", HttpExtension)
@@ -3828,18 +4833,34 @@ def create_app(
         import socket
 
         from hindsight_api.config import get_config
+        from hindsight_api.loop_lag import install as _install_loop_lag
         from hindsight_api.worker import WorkerPoller
 
         config = get_config()
+
+        # Started here rather than at import time because it needs a running loop, and it must run
+        # on the loop that actually serves requests — that is the only one whose lag says anything.
+        _install_loop_lag(config.loop_lag_report_seconds, metric=config.loop_lag_metric)
+
         poller = None
         poller_task = None
         loop_watchdog = None
 
-        # Initialize OpenTelemetry metrics
+        # Initialize OpenTelemetry metrics. Remember the collector we displace so
+        # shutdown can put it back: the collector is a module global, so an app
+        # that starts and stops otherwise leaves its own collector — holding a
+        # closed DB pool — installed for the rest of the process (#3780).
+        previous_metrics_collector = get_metrics_collector()
         try:
             prometheus_reader = initialize_metrics(service_name="hindsight-api", service_version="1.0.0")
             create_metrics_collector()
             app.state.prometheus_reader = prometheus_reader
+            if config.metrics_worker_label:
+                # With --workers N a scrape of /metrics reaches one random worker; make every
+                # worker's series part of every scrape (see hindsight_api.metrics_multiworker).
+                from hindsight_api.metrics_multiworker import start_worker_metrics
+
+                app.state.worker_metrics = start_worker_metrics(max(1, config.workers))
             logging.info("Metrics initialized - available at /metrics endpoint")
         except Exception as e:
             logging.warning(f"Failed to initialize metrics: {e}. Metrics will be disabled (using no-op collector).")
@@ -3856,6 +4877,12 @@ def create_app(
         if initialize_memory:
             await memory.initialize()
             logging.info("Memory system initialized")
+            # Startup leaves ~800k long-lived objects (models, config, pools). Left
+            # tracked, every full GC pass walks them all, which turns a request that
+            # allocates heavily (a 1000-memory graph read) into 2-3x its real cost.
+            # Freezing moves them out of the collector's view; they live forever anyway.
+            gc.collect()
+            gc.freeze()
 
             # Set up DB pool metrics after memory initialization
             metrics_collector = get_metrics_collector()
@@ -3882,7 +4909,9 @@ def create_app(
             # Convert default schema to None for SQL compatibility (no schema prefix)
             schema = None if config.database_schema == DEFAULT_DATABASE_SCHEMA else config.database_schema
             poller = WorkerPoller(
-                backend=memory._backend,
+                # Not `_backend` directly: it is Optional only because `close()` clears it, and
+                # this runs while the engine is live.
+                backend=memory._require_backend(),
                 worker_id=worker_id,
                 executor=memory.execute_task,
                 poll_interval_ms=config.worker_poll_interval_ms,
@@ -3891,8 +4920,10 @@ def create_app(
                 max_slots=config.worker_max_slots,
                 slot_reservations=config.worker_slot_reservations,
                 consolidation_bank_priority=config.worker_consolidation_bank_priority or None,
+                on_wall_timeout=memory.on_task_wall_timeout,
             )
             poller_task = asyncio.create_task(poller.run())
+            _stop_claiming_on_sigterm(poller, asyncio.get_running_loop())
             logging.info(f"Worker poller started (worker_id={worker_id})")
         elif config.worker_enabled and not memory._backend.supports_worker_poller:
             logging.warning(
@@ -3919,7 +4950,7 @@ def create_app(
 
         # Shutdown worker poller if running
         if poller is not None:
-            await poller.shutdown_graceful(timeout=30.0)
+            await poller.shutdown_graceful(timeout=config.worker_shutdown_drain_seconds)
             if poller_task is not None:
                 poller_task.cancel()
                 try:
@@ -3946,6 +4977,9 @@ def create_app(
         from hindsight_api.tracing import shutdown_tracing
 
         shutdown_tracing()
+
+        # Put back whatever collector was installed before startup (#3780).
+        reset_metrics_collector(previous_metrics_collector)
 
     from hindsight_api import __version__
     from hindsight_api.config import get_config
@@ -3976,7 +5010,12 @@ def create_app(
     app.state.memory = memory
     app.state.audit_logger = memory.audit_logger
 
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    # Compressing a recall response costs ~5% of the request's CPU. Tunable so a deployment
+    # that is CPU-bound rather than bandwidth-bound can raise the floor past its response size.
+    # A negative floor drops the middleware entirely.
+    gzip_min_size = get_config().gzip_min_size
+    if gzip_min_size >= 0:
+        app.add_middleware(OffloadingGZipMiddleware, minimum_size=gzip_min_size)
 
     # ---------------------------------------------------------------------------
     # Patch OpenAPI schema: align ValidationError with Pydantic v2 error format
@@ -3998,99 +5037,17 @@ def create_app(
 
     app.openapi = _patched_openapi  # type: ignore[assignment]
 
-    # Add unknown parameters detection middleware
-    @app.middleware("http")
-    async def unknown_params_middleware(request, call_next):
-        """Detect unknown query params and body fields, log warning and set response header."""
-        import inspect
+    # Unknown-param reporting and HTTP metrics used to be two
+    # `@app.middleware("http")` handlers. Both are gone: that decorator installs a
+    # Starlette BaseHTTPMiddleware, whose per-request child task and memory-stream
+    # hops cost ~3x the throughput of the whole endpoint on cheap routes. The
+    # reporting now happens in the route class (already resolved, nothing to
+    # re-discover) and the metrics in a pure-ASGI middleware installed below.
+    app.router.route_class = UnknownParamsRoute
 
-        from starlette.routing import Match
-
-        ignored_params: list[str] = []
-
-        # --- Query parameters ---
-        if request.query_params:
-            for route in app.routes:
-                match, _ = route.matches(request.scope)
-                if match == Match.FULL:
-                    endpoint = getattr(route, "endpoint", None)
-                    if endpoint:
-                        sig = inspect.signature(endpoint)
-                        declared = set(sig.parameters.keys())
-                        path_params = set(getattr(route, "param_convertors", {}).keys()) | set(
-                            request.path_params.keys()
-                        )
-                        known_query = declared - path_params
-                        for name in request.query_params:
-                            if name not in known_query and name not in path_params:
-                                ignored_params.append(name)
-                    break
-
-        # --- Body fields ---
-        body_ignored: list[str] = []
-        content_type = request.headers.get("content-type", "")
-        if request.method in ("POST", "PUT", "PATCH") and "application/json" in content_type:
-            try:
-                body_bytes = await request.body()
-                if body_bytes:
-                    body_json = json.loads(body_bytes)
-                    if isinstance(body_json, dict):
-                        for route in app.routes:
-                            match, _ = route.matches(request.scope)
-                            if match == Match.FULL:
-                                endpoint = getattr(route, "endpoint", None)
-                                if endpoint:
-                                    sig = inspect.signature(endpoint)
-                                    for param in sig.parameters.values():
-                                        ann = param.annotation
-                                        if isinstance(ann, type) and issubclass(ann, BaseModel):
-                                            known_fields = set(ann.model_fields.keys())
-                                            for field in ann.model_fields.values():
-                                                # Pydantic models can expose public JSON names via aliases
-                                                # (for example RetainRequest.async_ is sent as "async").
-                                                # Treat aliases as known fields so valid client payloads are
-                                                # not reported as ignored parameters.
-                                                if isinstance(field.alias, str):
-                                                    known_fields.add(field.alias)
-                                            for key in body_json:
-                                                if key not in known_fields:
-                                                    body_ignored.append(key)
-                                            break
-                                break
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                pass
-
-        all_ignored = ignored_params + body_ignored
-
-        response = await call_next(request)
-
-        if all_ignored:
-            ignored_str = ", ".join(all_ignored)
-            logger.warning(
-                "Unknown parameters ignored: [%s] for %s %s",
-                ignored_str,
-                request.method,
-                request.url.path,
-            )
-            response.headers["X-Ignored-Params"] = ignored_str
-
-        return response
-
-    # Add HTTP metrics middleware
-    @app.middleware("http")
-    async def http_metrics_middleware(request, call_next):
-        """Record HTTP request metrics."""
-        # Template id segments (bank ids, UUIDs, numeric ids) so the endpoint
-        # metric label stays bounded-cardinality.
-        path = normalize_http_endpoint(request.url.path)
-
-        status_code = [500]  # Default to 500, will be updated
-        metrics_collector = get_metrics_collector()
-
-        with metrics_collector.record_http_request(request.method, path, lambda: status_code[0]):
-            response = await call_next(request)
-            status_code[0] = response.status_code
-            return response
+    # Per-operation admission control, consulted by the `admit_for` dependency on
+    # the heavy routes. One controller per app so the limits are a process budget.
+    app.state.admission = build_controller_from_config(config)
 
     # Register all routes
     _register_routes(app)
@@ -4098,12 +5055,17 @@ def create_app(
     # Mount HTTP extension router if available
     if http_extension:
         extension_router = http_extension.get_router(memory)
+        # include_router does not apply the app's route_class to a router's own
+        # routes, so without this the extension loses the unknown-param reporting
+        # the old middleware gave it (it sat above the router).
+        use_unknown_params_routes(extension_router)
         app.include_router(extension_router, prefix="/ext", tags=["Extension"])
         logging.info("HTTP extension router mounted at /ext/")
 
         # Mount root router if provided (for well-known endpoints, etc.)
         root_router = http_extension.get_root_router(memory)
         if root_router:
+            use_unknown_params_routes(root_router)
             app.include_router(root_router)
             logging.info("HTTP extension root router mounted")
 
@@ -4113,10 +5075,57 @@ def create_app(
     # Request.is_disconnected(), so the only way to observe an abandoned request
     # is to own the raw ASGI receive channel from outside it (issue #2122).
     app.add_middleware(ClientDisconnectCancellationMiddleware)
+    # Pure ASGI, so unlike the BaseHTTPMiddleware it replaces it adds no task hop:
+    # records the request metrics and attaches X-Ignored-Params for the route class.
+    app.add_middleware(HttpObservabilityMiddleware)
 
     _instrument_app_for_tracing(app, config)
 
     return app
+
+
+# Endpoints whose HTTP span should be renamed after the Hindsight operation it
+# performs, as (method, path pattern with the bank id captured, operation name).
+# Matched against the concrete request path, so an extension that mounts these
+# routes under a different prefix is still recognised.
+_TRACED_OPERATION_ROUTES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("POST", re.compile(r"/banks/(?P<bank_id>[^/]+)/memories/recall/?$"), "recall"),
+    ("POST", re.compile(r"/banks/(?P<bank_id>[^/]+)/memories/dry-run-extract/?$"), "dry_run_extract"),
+    ("POST", re.compile(r"/banks/(?P<bank_id>[^/]+)/memories/?$"), "retain"),
+    ("POST", re.compile(r"/banks/(?P<bank_id>[^/]+)/reflect/?$"), "reflect"),
+    ("POST", re.compile(r"/banks/(?P<bank_id>[^/]+)/files/retain/?$"), "file_convert_retain"),
+)
+
+
+def _name_server_span_after_operation(span: "Span", scope: dict[str, Any]) -> None:
+    """
+    Rename the HTTP server span after the Hindsight operation the request runs.
+
+    Trace viewers name a trace after its root span, and the ASGI instrumentation's
+    root is an HTTP span named ``{method} {http.route}`` per OTel semantic
+    conventions. That makes every trace read as a URL template
+    ("POST /v1/default/banks/{bank_id}/memories") rather than as the operation it
+    performed, and buries the ``hindsight.*`` span that carries the real meaning
+    one level down where it can no longer title the trace.
+
+    Renaming only the operation endpoints keeps ordinary CRUD routes on their
+    semconv names, and ``http.route``/``http.request.method`` stay on the span
+    either way, so grouping by route is unaffected.
+    """
+    if not span.is_recording():
+        return
+    method = scope.get("method", "")
+    path = scope.get("path", "")
+    for route_method, pattern, operation in _TRACED_OPERATION_ROUTES:
+        if route_method != method:
+            continue
+        match = pattern.search(path)
+        if match is None:
+            continue
+        span.update_name(f"hindsight.{operation}")
+        span.set_attribute("hindsight.operation", operation)
+        span.set_attribute("hindsight.bank_id", match.group("bank_id"))
+        return
 
 
 def _instrument_app_for_tracing(app: FastAPI, config: HindsightConfig | StaticConfigProxy) -> None:
@@ -4147,6 +5156,10 @@ def _instrument_app_for_tracing(app: FastAPI, config: HindsightConfig | StaticCo
         FastAPIInstrumentor.instrument_app(
             app,
             excluded_urls=excluded_urls,
+            # Fires right after the server span is created, and the ASGI
+            # instrumentation never renames it afterwards (the route is already
+            # resolved at creation), so an update_name() here is the final name.
+            server_request_hook=_name_server_span_after_operation,
             # Two reasons, both load-bearing. Per-ASGI-message spans triple the
             # span count per request while saying nothing the request span
             # doesn't. And excluding "receive" makes the instrumentation pass the
@@ -4182,6 +5195,8 @@ def _register_routes(app: FastAPI):
         empty by default, so no other header reaches extension code unless an
         operator opts in.
         """
+        # Dependency-resolution start, read by api_recall to split `http_to_handler`.
+        request.scope.setdefault("hs_deps_t0", time.perf_counter())
         api_key = None
         if authorization:
             if authorization.lower().startswith("bearer "):
@@ -4189,7 +5204,51 @@ def _register_routes(app: FastAPI):
             else:
                 api_key = authorization.strip()
         extra_headers = collect_passthrough_headers(request.headers.raw, get_config().extension_passthrough_headers)
-        return RequestContext(api_key=api_key, extra_headers=extra_headers)
+        # One context per request, reused by every caller. The alias resolution on
+        # the route class builds one before FastAPI solves the endpoint's
+        # dependencies, and `authenticated_schema` is memoised on the object — so
+        # sharing it is what keeps a request to one tenant authentication.
+        cached = getattr(request.state, "hs_request_context", None)
+        if cached is not None:
+            return cached
+        context = RequestContext(api_key=api_key, extra_headers=extra_headers)
+        request.state.hs_request_context = context
+        return context
+
+    async def _resolve_bank_alias(request: Request, bank_id: str) -> str:
+        """Turn an aliased bank id from the path into the bank's canonical id.
+
+        Installed on ``app.state`` for the route class to call (see
+        :mod:`hindsight_api.api.unknown_params`), which is the one place every bank
+        endpoint passes through. It lives here, not there, because it needs this
+        app's engine and this request's tenant: aliases are per-schema, and the
+        schema comes from authenticating the caller.
+
+        Authentication is not extra work, only earlier work -- the endpoint's own
+        engine call authenticates too, and both reach the same cached contextvar.
+        """
+        # The engine authenticates the tenant and does the lookup: aliases are
+        # per-schema, and the schema comes from the caller's identity. This layer
+        # only supplies the request context, since API handlers do no data access.
+        return await app.state.memory.resolve_bank_alias(
+            bank_id,
+            request_context=get_request_context(request, request.headers.get("authorization")),
+        )
+
+    app.state.resolve_bank_alias = _resolve_bank_alias
+
+    async def _refuse_knowledge_bank(request: Request, bank_id: str) -> None:
+        """The route class's knowledge-bank refusal for memory-bank routes (see ``unknown_params``)."""
+        await app.state.memory.refuse_knowledge_bank(
+            bank_id,
+            request_context=get_request_context(request, request.headers.get("authorization")),
+        )
+
+    app.state.refuse_knowledge_bank = _refuse_knowledge_bank
+
+    from hindsight_api.knowledge.routes import build_router as _build_knowledge_router
+
+    app.include_router(_build_knowledge_router(get_request_context))
 
     def precheck_for(operation: PrecheckOperation):
         """
@@ -4226,9 +5285,10 @@ def _register_routes(app: FastAPI):
             validator = getattr(app.state.memory, "_operation_validator", None)
             if validator is None:
                 return
-            from hindsight_api.extensions import PrecheckContext
 
+            _t0_dep_auth = time.perf_counter()
             await app.state.memory._authenticate_tenant(request_context)
+            get_metrics_collector().record_recall_phase("dep_auth", time.perf_counter() - _t0_dep_auth)
             cl_header = request.headers.get("content-length")
             content_length: int | None = None
             if cl_header is not None:
@@ -4244,12 +5304,16 @@ def _register_routes(app: FastAPI):
                 request_context=request_context,
                 content_length=content_length,
             )
+            _t0_dep_precheck = time.perf_counter()
             result = await validator.precheck(ctx)
+            get_metrics_collector().record_recall_phase("dep_precheck", time.perf_counter() - _t0_dep_precheck)
             if not result.allowed:
                 raise HTTPException(
                     status_code=result.status_code,
                     detail=result.reason or "Operation not allowed",
                 )
+
+            request.scope["hs_deps_done"] = time.perf_counter()
 
         return _precheck_dep
 
@@ -4264,8 +5328,6 @@ def _register_routes(app: FastAPI):
     # A bank briefly closed to writes — a store migrating it between backends holds it for a few
     # seconds. 503 + Retry-After rather than a 500: nothing is broken, and the difference decides
     # whether a client retries or reports a failure to the user.
-    from ..engine.memories.base import StoreWriteUnavailable
-
     @app.exception_handler(StoreWriteUnavailable)
     async def store_write_unavailable_handler(request, exc: StoreWriteUnavailable):
         return JSONResponse(
@@ -4342,6 +5404,11 @@ def _register_routes(app: FastAPI):
         tags=["Monitoring"],
         operation_id="get_version",
     )
+    # Same handler under /v1, kept out of the OpenAPI spec (it is an alias, not a new operation).
+    # A reverse proxy that routes only /v1 to the API — the Helm chart's default ingress does —
+    # sends a bare /version to the control plane instead, so clients probing capabilities there
+    # silently saw "unsupported" (#5286). Clients try this path first.
+    @app.get("/v1/version", response_model=VersionResponse, include_in_schema=False)
     async def version_endpoint() -> VersionResponse:
         """
         Get API version and enabled features.
@@ -4367,6 +5434,8 @@ def _register_routes(app: FastAPI):
                 file_upload_api=config.enable_file_upload_api,
                 document_export_api=config.enable_document_export_api,
                 document_import_api=config.enable_document_import_api,
+                knowledge_banks=config.enable_kb,
+                sessions=config.enable_sessions,
                 audit_log=config.audit_log_enabled,
                 llm_trace=config.llm_trace_enabled,
                 store_document_text=config.store_document_text,
@@ -4384,7 +5453,19 @@ def _register_routes(app: FastAPI):
         from fastapi.responses import Response
         from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
-        metrics_data = generate_latest()
+        worker_metrics = getattr(app.state, "worker_metrics", None)
+        # Render off the event loop. generate_latest() (and WorkerMetrics.render, which also does
+        # blocking file I/O) are synchronous, and serialization cost scales with metric cardinality
+        # -- on a large registry it takes seconds. Awaiting it inline blocks the asyncio loop for
+        # that whole duration, so /health, WebSocket handshakes, and every other request this worker
+        # is handling stall until the scrape completes. Offloading to a worker thread doesn't make
+        # the render free -- it is pure Python, so it holds the GIL and only yields every
+        # sys.getswitchinterval() -- but the loop is descheduled in 5ms slices instead of frozen for
+        # the whole render, which is the difference between degraded and dead. Both paths are safe
+        # to call off-thread (generate_latest is designed to be scraped off-thread, and
+        # WorkerMetrics.render only reads a registry + per-worker snapshot files).
+        render = worker_metrics.render if worker_metrics is not None else generate_latest
+        metrics_data = await asyncio.to_thread(render)
         return Response(content=metrics_data, media_type=CONTENT_TYPE_LATEST)
 
     @app.get(
@@ -4394,67 +5475,103 @@ def _register_routes(app: FastAPI):
         description="Retrieve graph data for visualization, optionally filtered by type (world/experience/observation).",
         operation_id="get_graph",
         tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_graph(
+        http_request: Request,
         bank_id: str,
         type: str | None = None,
-        limit: int = Query(default=1000, ge=0),
-        q: str | None = None,
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of memories to return. Values above 5000 are trimmed to 5000."),
+            TRIM_TO_GRAPH,
+        ] = 1000,
+        q: str | None = Query(None, description=_MEMORY_Q_DESCRIPTION),
         tags: list[str] | None = Query(None),
-        tags_match: str = "all_strict",
+        tags_match: TagsMatch = "all_strict",
         document_id: str | None = None,
         chunk_id: str | None = None,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Get graph data from database, filtered by bank_id and optionally by type."""
         try:
-            data = await app.state.memory.get_graph_data(
-                bank_id,
-                type,
-                limit=limit,
-                q=q,
-                tags=tags,
-                tags_match=tags_match,
-                document_id=document_id,
-                chunk_id=chunk_id,
-                request_context=request_context,
+            # The control plane cancels this read whenever the user switches tab; on a
+            # big bank it is seconds of work and a multi-MB answer, and left running it
+            # competes with the read the user switched to.
+            data = await run_task_cancellable_on_disconnect(
+                http_request,
+                app.state.memory.get_graph_data(
+                    bank_id,
+                    type,
+                    limit=limit,
+                    q=q,
+                    tags=tags,
+                    tags_match=tags_match,
+                    document_id=document_id,
+                    chunk_id=chunk_id,
+                    request_context=request_context,
+                ),
+                operation="graph",
+                bank_id=bank_id,
             )
-            return data
+            # Built, but the client left while it was: skip serializing it.
+            token = get_scope_cancellation_token(http_request.scope)
+            if token is not None and token.cancelled:
+                raise HTTPException(status_code=_CLIENT_CLOSED_REQUEST_STATUS_CODE, detail=token.reason)
+            # The engine builds this dict to GraphDataResponse's shape (tests/test_graph_assembly.py
+            # holds it to that). Validating thousands of nodes against the model holds the event loop
+            # for a second or more (#5703); orjson encodes the same JSON in milliseconds.
+            return Response(content=orjson.dumps(data), media_type="application/json")
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/graph: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/graph")
 
     @app.get(
         "/v1/default/banks/{bank_id}/memories/list",
         response_model=ListMemoryUnitsResponse,
         summary="List memory units",
-        description="List memory units with pagination and optional full-text search. Supports filtering by type, source document, and linked entity ID. Results are sorted by most recent first (mentioned_at DESC, then created_at DESC).",
+        description=(
+            "List memory units with pagination and an optional substring filter (`q`). Supports filtering by type, "
+            "source document, linked entity ID, and a time window. Results are sorted by most recent first "
+            "(mentioned_at DESC, then created_at DESC) unless a time window selects another axis."
+        ),
         operation_id="list_memories",
         tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list(
         bank_id: str,
         type: str | None = None,
-        q: str | None = None,
+        q: str | None = Query(None, description=_MEMORY_Q_DESCRIPTION),
         consolidation_state: str | None = None,
         state: str | None = None,
         document_id: str | None = None,
         entity_id: str | None = None,
         tags: list[str] | None = Query(default=None),
         tags_match: TagsMatch = Query(default="any"),
-        limit: int = Query(default=100, ge=0),
+        time_field: MemoryTimeField | None = Query(
+            default=None,
+            description=(
+                "Time axis to filter and order by. `created_at` / `updated_at` = ingest and last-write "
+                "time; `mentioned_at` / `occurred_start` / `occurred_end` = event time. Defaults to "
+                "`created_at` when only `start_date`/`end_date` are given. " + _TIME_WINDOW_NOTE
+            ),
+        ),
+        start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
+        end_date: str | None = Query(None, description="Filter until this ISO datetime (exclusive)"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of memories to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """
-        List memory units for table view with optional full-text search.
+        List memory units for table view with an optional substring filter.
 
         Results are ordered by most recent first, using mentioned_at timestamp
         (when the memory was mentioned/learned), falling back to created_at.
@@ -4473,6 +5590,10 @@ def _register_routes(app: FastAPI):
             tags_match: How to combine tags: 'any' (OR, default) or 'all' (AND) both
                 also include untagged memories; 'any_strict'/'all_strict' exclude
                 untagged; 'exact' matches the tag set exactly.
+            time_field: Time axis to filter and order by; excludes memories with no
+                value on it.
+            start_date: Inclusive lower bound on time_field (ISO-8601).
+            end_date: Exclusive upper bound on time_field (ISO-8601).
             limit: Maximum number of results (default: 100)
             offset: Offset for pagination (default: 0)
         """
@@ -4487,10 +5608,14 @@ def _register_routes(app: FastAPI):
                 entity_id=entity_id,
                 tags=tags,
                 tags_match=tags_match,
+                time_field=time_field,
+                start_date=_parse_iso_datetime(start_date, "start_date"),
+                end_date=_parse_iso_datetime(end_date, "end_date"),
                 limit=limit,
                 offset=offset,
                 request_context=request_context,
             )
+            await _attach_to_memories(app.state.memory, bank_id, data.get("items") or [], request_context)
             return data
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -4499,11 +5624,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/memories/list: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories/list")
 
     async def _require_dry_run_enabled() -> None:
         """Feature-flag gate for dry-run extraction.
@@ -4556,33 +5677,176 @@ def _register_routes(app: FastAPI):
             # downstream sees the same shape it gets from the bank's stored config.
             if "entity_labels" in overrides:
                 overrides["entity_labels"] = [lg.model_dump() for lg in overrides["entity_labels"]]
+
             return await app.state.memory.extract_dry_run(
                 bank_id,
                 body.content,
                 context=body.context or "",
                 event_date=body.timestamp,
+                strategy=body.strategy,
                 overrides=overrides,
-                agent_name=body.agent_name,
                 request_context=request_context,
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except VisionNotSupportedError as e:
+            raise HTTPException(status_code=422, detail=str(e))
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories/dry-run-extract")
 
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/memories/dry-run-extract: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.post(
+        "/v1/default/banks/{bank_id}/prompts/preview",
+        response_model=PromptPreviewResponse,
+        summary="Preview an operation's prompts (no LLM call)",
+        description=(
+            "Render the exact system and user messages retain, consolidation or reflect would send "
+            "for this bank, without calling an LLM, reading memories, or changing anything. "
+            "Everything that shapes the prompt comes from the bank; the runtime data an operation "
+            "would be given is a fixed placeholder. Both messages are returned: retain and "
+            "consolidation keep their system prompt bank-agnostic (one provider-side cache serves "
+            "every bank) and carry the mission in the user message instead."
+        ),
+        operation_id="preview_prompt",
+        tags=["Banks"],
+    )
+    async def api_preview_prompt(
+        bank_id: str,
+        body: PromptPreviewRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            preview = await app.state.memory.preview_prompt(
+                bank_id,
+                body.operation,
+                strategy=body.strategy,
+                request_context=request_context,
+            )
+            return PromptPreviewResponse(
+                messages=[
+                    PromptMessageModel(
+                        role=m.role,
+                        blocks=[
+                            PromptBlockModel(
+                                text=b.text,
+                                source=b.source,
+                                field=b.field,
+                                section=b.section,
+                                heading=b.heading,
+                                active=b.active,
+                                value=b.value,
+                                kind=b.kind,
+                                choices=b.choices,
+                                editable=b.editable,
+                            )
+                            for b in m.blocks
+                        ],
+                    )
+                    for m in preview.messages
+                ],
+                strategy=preview.strategy,
+                strategies=preview.strategies,
+                run_settings=[
+                    RunSettingModel(field=r.field, value=r.value, kind=r.kind, editable=r.editable)
+                    for r in preview.run_settings
+                ],
+                response_schema=preview.response_schema,
+                skipped_reason=preview.skipped_reason,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/prompts/preview")
+
+    @app.post(
+        "/v1/default/banks/{bank_id}/memories/get",
+        summary="Get memory units by ID",
+        description=(
+            f"Get up to {MAX_MEMORY_IDS_PER_GET} memory units by ID in one request, each with the same fields "
+            "GET /memories/{memory_id} returns, keyed by ID. An ID that does not exist or is outside the "
+            "caller's access is listed in `missing` and does not stop the others. A malformed ID fails the "
+            "request with 400."
+        ),
+        operation_id="get_memories",
+        response_model=GetMemoryUnitsResponse,
+        response_model_exclude_unset=True,
+        tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_get_memories(
+        bank_id: str,
+        request: GetMemoryUnitsRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Get several memory units by ID."""
+        try:
+            found = await app.state.memory.get_memory_units(
+                bank_id=bank_id,
+                memory_ids=request.ids,
+                request_context=request_context,
+            )
+            await _attach_to_memories(app.state.memory, bank_id, list(found.items.values()), request_context)
+            return {"items": found.items, "missing": found.missing}
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories/get")
+
+    @app.post(
+        "/v1/default/banks/{bank_id}/memories/invalidate",
+        summary="Invalidate memory units",
+        description=(
+            f"Invalidate up to {MAX_MEMORY_IDS_PER_INVALIDATE} world/experience memories in one request, each "
+            "exactly as PATCH /memories/{memory_id} with state 'invalidated' does (archived, excluded from "
+            "recall, reversible one at a time with state 'valid'). The work runs in one transaction and "
+            "queues consolidation and graph maintenance once. Each ID gets a status; an unknown ID does not "
+            "stop the others. A malformed ID fails the request with 400."
+        ),
+        operation_id="invalidate_memories",
+        response_model=InvalidateMemoriesResponse,
+        tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    @audited("invalidate_memories")
+    async def api_invalidate_memories(
+        bank_id: str,
+        request: InvalidateMemoriesRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Invalidate several memory units by ID."""
+        try:
+            results = await app.state.memory.invalidate_memory_units(
+                bank_id=bank_id,
+                memory_ids=request.memory_ids,
+                reason=request.reason,
+                request_context=request_context,
+            )
+            return InvalidateMemoriesResponse(results=results)
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories/invalidate")
 
     @app.get(
         "/v1/default/banks/{bank_id}/memories/{memory_id}",
         summary="Get memory unit",
         description="Get a single memory unit by ID with all its metadata including entities and tags. Note: the 'history' field is deprecated and always returns an empty list - use GET /memories/{memory_id}/history instead.",
         operation_id="get_memory",
+        response_model=MemoryUnitResponse,
+        response_model_exclude_unset=True,
         tags=["Memory"],
     )
     async def api_get_memory(
@@ -4599,6 +5863,7 @@ def _register_routes(app: FastAPI):
             )
             if data is None:
                 raise HTTPException(status_code=404, detail=f"Memory unit '{memory_id}' not found")
+            await _attach_to_memories(app.state.memory, bank_id, [data], request_context)
             return data
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
@@ -4607,11 +5872,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/memories/{memory_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories/{memory_id}")
 
     @app.patch(
         "/v1/default/banks/{bank_id}/memories/{memory_id}",
@@ -4621,6 +5882,8 @@ def _register_routes(app: FastAPI):
         "consolidation, and graph maintenance but kept for audit (reversible). "
         "An observation id is resolved to the source fact behind it and that fact is curated.",
         operation_id="update_memory",
+        response_model=MemoryUnitResponse,
+        response_model_exclude_unset=True,
         tags=["Memory"],
     )
     @audited("update_memory")
@@ -4642,6 +5905,11 @@ def _register_routes(app: FastAPI):
                 if "occurred_end" in request.model_fields_set and request.occurred_end is None
                 else request.occurred_end
             )
+            mentioned_at = (
+                ""
+                if "mentioned_at" in request.model_fields_set and request.mentioned_at is None
+                else request.mentioned_at
+            )
             data = await app.state.memory.update_memory_unit(
                 bank_id=bank_id,
                 memory_id=memory_id,
@@ -4649,6 +5917,7 @@ def _register_routes(app: FastAPI):
                 context=request.context,
                 occurred_start=occurred_start,
                 occurred_end=occurred_end,
+                mentioned_at=mentioned_at,
                 new_fact_type=request.fact_type,
                 entities=request.entities,
                 resolve_entities=request.resolve_entities,
@@ -4658,6 +5927,7 @@ def _register_routes(app: FastAPI):
             )
             if data is None:
                 raise HTTPException(status_code=404, detail=f"Memory unit '{memory_id}' not found")
+            await _attach_to_memories(app.state.memory, bank_id, [data], request_context)
             return data
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
@@ -4666,11 +5936,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in PATCH /v1/default/banks/{bank_id}/memories/{memory_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/memories/{memory_id}")
 
     @app.get(
         "/v1/default/banks/{bank_id}/memories/{memory_id}/history",
@@ -4701,11 +5967,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/memories/{memory_id}/history: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories/{memory_id}/history")
 
     @app.post(
         "/v1/default/banks/{bank_id}/memories/recall",
@@ -4727,22 +5989,31 @@ def _register_routes(app: FastAPI):
         http_request: Request,
         request_context: RequestContext = Depends(get_request_context),
         _precheck: None = Depends(precheck_for(PrecheckOperation.RECALL)),
+        _admit: None = Depends(admit_for(PrecheckOperation.RECALL)),
     ):
         """Run a recall and return results with trace."""
         import time
 
-        handler_start = time.time()
+        handler_start = time.perf_counter()
         metrics = get_metrics_collector()
-
-        # Validate query length to prevent expensive operations on oversized queries
-        max_query_tokens = get_config().recall_max_query_tokens
-        encoding = _get_tiktoken_encoding()
-        query_tokens = len(encoding.encode(request.query))
-        if query_tokens > max_query_tokens:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Query too long: {query_tokens} tokens exceeds maximum of {max_query_tokens}. Please shorten your query.",
-            )
+        # Everything before this line — routing, body parsing, dependency resolution (auth among
+        # them) — is outside every timer the endpoint sets, so `pre=` cannot see it and a cost
+        # there reads as unattributed request time.
+        _asgi_t0 = http_request.scope.get("hs_asgi_t0")
+        if _asgi_t0 is not None:
+            metrics.record_recall_phase("http_to_handler", handler_start - _asgi_t0)
+            # Split it: middleware+routing, dependency resolution, then body read + validation.
+            # `http_to_handler` was a third of a recall with only its auth call timed, so the rest
+            # of it — Starlette routing, the two dependencies, and reading the request body off the
+            # socket — was a single opaque block.
+            _deps_t0 = http_request.scope.get("hs_deps_t0")
+            _deps_done = http_request.scope.get("hs_deps_done")
+            if _deps_t0 is not None:
+                metrics.record_recall_phase("mw_and_routing", _deps_t0 - _asgi_t0)
+            if _deps_t0 is not None and _deps_done is not None:
+                metrics.record_recall_phase("deps_total", _deps_done - _deps_t0)
+            if _deps_done is not None:
+                metrics.record_recall_phase("body_parse", handler_start - _deps_done)
 
         try:
             # Default to all fact types if not specified
@@ -4774,12 +6045,12 @@ def _register_routes(app: FastAPI):
                 request.include.source_facts.max_tokens_per_observation if include_source_facts else -1
             )
 
-            pre_recall = time.time() - handler_start
+            pre_recall = time.perf_counter() - handler_start
             # Run recall with tracing (record metrics)
             with metrics.record_operation(
                 "recall", bank_id=bank_id, source="api", budget=request.budget.value, max_tokens=request.max_tokens
             ):
-                recall_start = time.time()
+                recall_start = time.perf_counter()
                 # Cancel the recall if the client disconnects: the engine checks
                 # request_context at each stage boundary and aborts abandoned
                 # work rather than running it to completion (issue #2122).
@@ -4794,6 +6065,8 @@ def _register_routes(app: FastAPI):
                         enable_trace=request.trace,
                         fact_type=fact_types,
                         prefer_observations=request.prefer_observations,
+                        prune=request.rerank.prune if request.rerank else None,
+                        dedup=request.rerank.dedup if request.rerank else None,
                         question_date=question_date,
                         include_entities=include_entities,
                         max_entity_tokens=max_entity_tokens,
@@ -4812,6 +6085,8 @@ def _register_routes(app: FastAPI):
                     operation="recall",
                     bank_id=bank_id,
                 )
+                engine_done = time.perf_counter()
+                metrics.record_recall_phase("engine_call", engine_done - recall_start, diagnostic=True)
 
             # Convert core MemoryFact objects to API RecallResult objects (excluding internal metrics)
             def _fact_to_result(fact: "MemoryFact") -> RecallResult:
@@ -4829,14 +6104,36 @@ def _register_routes(app: FastAPI):
                     chunk_id=fact.chunk_id,
                     tags=fact.tags,
                     source_fact_ids=fact.source_fact_ids,
+                    proof_count=fact.proof_count,
                     scores=fact.scores,
                 )
 
             recall_results = [_fact_to_result(fact) for fact in core_result.results]
+            await _attach_to_recall_results(
+                app.state.memory,
+                bank_id,
+                recall_results,
+                request_context,
+                carried={
+                    fact.id: (fact.document_id, fact.attachment_ids)
+                    for fact in core_result.results
+                    if fact.attachment_ids is not None
+                },
+            )
 
             # Convert chunks from engine to HTTP API format
             chunks_response = None
             if core_result.chunks:
+                # A chunk's images are named by the placeholders in its own text,
+                # so one lookup for the whole response resolves them all — no
+                # per-chunk query, and no second copy of the document→image edge.
+                referenced = [
+                    attachment_id
+                    for chunk_info in core_result.chunks.values()
+                    for attachment_id in iter_placeholder_ids(chunk_info.chunk_text or "")
+                ]
+                attachment_records = await app.state.memory.resolve_attachments(bank_id, referenced, request_context)
+
                 chunks_response = {}
                 for chunk_id, chunk_info in core_result.chunks.items():
                     chunks_response[chunk_id] = ChunkData(
@@ -4844,6 +6141,7 @@ def _register_routes(app: FastAPI):
                         text=chunk_info.chunk_text,
                         chunk_index=chunk_info.chunk_index,
                         truncated=chunk_info.truncated,
+                        attachments=chunk_attachments_of(bank_id, chunk_info.chunk_text or "", attachment_records),
                     )
 
             # Convert core EntityState objects to API EntityStateResponse objects
@@ -4876,8 +6174,13 @@ def _register_routes(app: FastAPI):
                 source_facts_truncated=core_result.source_facts_truncated,
             )
 
-            handler_duration = time.time() - handler_start
-            recall_duration = time.time() - recall_start
+            handler_duration = time.perf_counter() - handler_start
+            # END OF THE ENGINE CALL, not end of handler. Measured at the end, this window also
+            # covered response building, and `post_recall` — computed as the remainder — was then
+            # ~0 by construction. That made a slow response-assembly path unreadable: the line
+            # said pre=0 post=0 and put every millisecond into `recall`, whatever spent it.
+            metrics.record_recall_phase("post_engine", max(0.0, time.perf_counter() - engine_done))
+            recall_duration = engine_done - recall_start
             post_recall = handler_duration - pre_recall - recall_duration
             if handler_duration > 1.0:
                 logging.info(
@@ -4894,7 +6197,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except (asyncio.TimeoutError, TimeoutError):
-            handler_duration = time.time() - handler_start
+            handler_duration = time.perf_counter() - handler_start
             logger.error(
                 f"[RECALL TIMEOUT] bank={bank_id} handler_duration={handler_duration:.3f}s - database query timed out"
             )
@@ -4903,9 +6206,11 @@ def _register_routes(app: FastAPI):
                 detail="Request timed out while searching memories. Try a shorter or more specific query.",
             )
         except Exception as e:
+            if (unavailable := _expected_failure(e)) is not None:
+                raise unavailable
             import traceback
 
-            handler_duration = time.time() - handler_start
+            handler_duration = time.perf_counter() - handler_start
             error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
             logger.error(
                 f"[RECALL ERROR] bank={bank_id} handler_duration={handler_duration:.3f}s error={str(e)}\n{error_detail}"
@@ -4933,21 +6238,25 @@ def _register_routes(app: FastAPI):
         http_request: Request,
         request_context: RequestContext = Depends(get_request_context),
         _precheck: None = Depends(precheck_for(PrecheckOperation.REFLECT)),
+        _admit: None = Depends(admit_for(PrecheckOperation.REFLECT)),
     ):
         metrics = get_metrics_collector()
 
         try:
-            # Handle deprecated context field by concatenating with query
-            query = request.query
-            if request.context:
+            # Handle deprecated context field by concatenating with query. An abstain request keeps
+            # it apart: its decision model is asked the question itself, about that context.
+            query, context = request.query, None
+            if request.context and request.abstain:
+                context = request.context
+            elif request.context:
                 query = f"{request.query}\n\nAdditional context: {request.context}"
 
             # Use the memory system's reflect_async method (record metrics)
             with metrics.record_operation("reflect", bank_id=bank_id, source="api", budget=request.budget.value):
-                # Cancel the reflect if the client disconnects: the agent loop
-                # checks request_context between iterations and the nested recall
-                # checks at its stage boundaries, so abandoned work stops instead
-                # of running to completion (issue #2122).
+                # Cancel the reflect if the client disconnects: the task is
+                # cancelled outright, so a closing call stuck in provider retries
+                # stops too (#5128), and the nested recall still checks at its
+                # stage boundaries for work in threads (#2122).
                 core_result = await run_cancellable_on_disconnect(
                     http_request,
                     request_context,
@@ -4955,7 +6264,7 @@ def _register_routes(app: FastAPI):
                         bank_id=bank_id,
                         query=query,
                         budget=request.budget,
-                        context=None,  # Deprecated, now concatenated with query
+                        context=context,  # concatenated with query, except for abstain
                         max_tokens=request.max_tokens,
                         response_schema=request.response_schema,
                         request_context=request_context,
@@ -4966,6 +6275,10 @@ def _register_routes(app: FastAPI):
                         fact_types=request.fact_types,
                         exclude_mental_models=request.exclude_mental_models,
                         exclude_mental_model_ids=request.exclude_mental_model_ids,
+                        reflect_search_observations_max_tokens_override=request.reflect_search_observations_max_tokens,
+                        reflect_search_observations_include_entities_override=request.reflect_search_observations_include_entities,
+                        abstain=request.abstain,
+                        reflect_search_mental_models_max_tokens_override=request.reflect_search_mental_models_max_tokens,
                     ),
                     operation="reflect",
                     bank_id=bank_id,
@@ -4977,6 +6290,7 @@ def _register_routes(app: FastAPI):
                 memories = []
                 mental_models = []
                 directives = []
+                carried: dict[str, tuple[str | None, list[str]]] = {}
                 for fact_type, facts in core_result.based_on.items():
                     if fact_type == "directives":
                         # Directives are dicts with id, name, content (not MemoryFact objects)
@@ -5008,8 +6322,18 @@ def _register_routes(app: FastAPI):
                                     context=fact.context,
                                     occurred_start=fact.occurred_start,
                                     occurred_end=fact.occurred_end,
+                                    mentioned_at=fact.mentioned_at,
+                                    document_id=fact.document_id,
+                                    chunk_id=fact.chunk_id,
+                                    tags=fact.tags,
+                                    metadata=fact.metadata,
                                 )
                             )
+                            if fact.attachment_ids is not None:
+                                carried[fact.id] = (fact.document_id, fact.attachment_ids)
+                # The evidence is what a client shows beside the answer, so it gets the
+                # attachments recall would have shown for the same memories.
+                await _attach_to_recall_results(app.state.memory, bank_id, memories, request_context, carried=carried)
                 based_on_result = ReflectBasedOn(memories=memories, mental_models=mental_models, directives=directives)
 
             # Build trace (tool_calls + llm_calls + observations) if tool_calls is requested
@@ -5022,11 +6346,15 @@ def _register_routes(app: FastAPI):
                         input=tc.input,
                         output=tc.output if include_output else None,
                         duration_ms=tc.duration_ms,
+                        started_at_ms=tc.started_at_ms,
                         iteration=tc.iteration,
                     )
                     for tc in core_result.tool_trace
                 ]
-                llm_calls = [ReflectLLMCall(scope=lc.scope, duration_ms=lc.duration_ms) for lc in core_result.llm_trace]
+                llm_calls = [
+                    ReflectLLMCall(scope=lc.scope, duration_ms=lc.duration_ms, started_at_ms=lc.started_at_ms)
+                    for lc in core_result.llm_trace
+                ]
                 trace_result = ReflectTrace(
                     tool_calls=tool_calls,
                     llm_calls=llm_calls,
@@ -5034,8 +6362,10 @@ def _register_routes(app: FastAPI):
 
             return ReflectResponse(
                 text=core_result.text,
+                abstained=core_result.abstained,
                 based_on=based_on_result,
                 structured_output=core_result.structured_output,
+                structured_output_error=core_result.structured_output_error,
                 usage=core_result.usage,
                 trace=trace_result,
             )
@@ -5046,11 +6376,29 @@ def _register_routes(app: FastAPI):
             raise
         except LLMNotAvailableError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        except ReflectNoAnswerError as e:
+            # The loop ran but produced no answer (a done call with an empty answer,
+            # a final synthesis that returned nothing). Reflect used to substitute a
+            # placeholder sentence and return 200, which read as a real answer to
+            # every caller and got stored as one (#2959). There is nothing to
+            # return, so this is a failure like any other.
+            logger.warning("Reflect produced no answer in bank %s: %s", bank_id, e)
+            raise HTTPException(status_code=500, detail=str(e))
         except ReflectToolCallError as e:
             # The configured model/transport can't drive reflect's tool-calling loop.
             # The request itself is fine, so this is a server-side (500) failure, not a
             # 4xx -- but log at warning, not error: it's a misconfiguration, not a bug.
             logger.warning("Reflect tool-calling failure in bank %s: %s", bank_id, e)
+            raise HTTPException(status_code=500, detail=str(e))
+        except ReflectToolExecutionError as e:
+            # A retrieval tool raised, so the loop could not finish gathering the
+            # evidence it was asked for. Answering anyway would return a confident
+            # reply built on a partial (often empty) evidence set, which callers
+            # store as a real answer (#2894). Returning the failure lets them retry.
+            # A tool whose recall the store shed is "not now", so it gets the same 503 as recall.
+            if (unavailable := _expected_failure(e)) is not None:
+                raise unavailable
+            logger.warning("Reflect retrieval failure in bank %s: %s", bank_id, e)
             raise HTTPException(status_code=500, detail=str(e))
         except TimeoutError as e:
             logger.error("Timeout in /v1/default/banks/%s/reflect: %s", bank_id, e)
@@ -5059,11 +6407,7 @@ def _register_routes(app: FastAPI):
                 detail=str(e) or "Reflect operation timed out. Consider reducing the budget or simplifying the query.",
             )
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/reflect: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/reflect")
 
     @app.get(
         "/v1/default/banks",
@@ -5078,7 +6422,11 @@ def _register_routes(app: FastAPI):
     )
     async def api_list_banks(
         q: str | None = Query(None, description="Case-insensitive substring filter on bank ID or name (e.g. 'alice')"),
-        limit: int = Query(default=100, ge=0, description="Maximum number of banks to return"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of banks to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -5091,11 +6439,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, "/v1/default/banks")
 
     @app.get(
         "/v1/default/banks/{bank_id}/stats",
@@ -5104,6 +6448,7 @@ def _register_routes(app: FastAPI):
         description="Get statistics about nodes and links for a specific agent",
         operation_id="get_agent_stats",
         tags=["Banks"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_stats(
         bank_id: str,
@@ -5146,17 +6491,15 @@ def _register_routes(app: FastAPI):
                 pending_consolidation=stats["pending_consolidation"],
                 failed_consolidation=stats.get("failed_consolidation", 0),
                 total_observations=stats["total_observations"],
+                # .get(): a row cached by an older build has no paused count.
+                paused_mental_models=stats.get("paused_mental_models", 0),
             )
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/stats: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/stats")
 
     @app.post(
         "/v1/default/banks/{bank_id}/health/llm",
@@ -5191,11 +6534,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/health/llm: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/health/llm")
 
     @app.get(
         "/v1/default/banks/{bank_id}/stats/memories-timeseries",
@@ -5204,6 +6543,7 @@ def _register_routes(app: FastAPI):
         description="Memories ingested over a period, bucketed by time and broken down by fact type.",
         operation_id="get_memories_timeseries",
         tags=["Banks"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_memories_timeseries(
         bank_id: str,
@@ -5229,11 +6569,62 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/stats/memories-timeseries")
 
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/stats/memories-timeseries: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.get(
+        "/v1/default/banks/{bank_id}/stats/summary",
+        response_model=StatsSummaryResponse,
+        summary="Memories over a window, summed up",
+        description="Aggregates of a bank's memories and documents between two dates, computed in the database: "
+        "counts per UTC hour by fact type, documents and their coding agents, the most mentioned entities, "
+        "the strongest observation and the first memory. No memory list crosses the wire. Every answer but the "
+        "hours is optional: null when the memory store can't give it within bounded work.",
+        operation_id="get_stats_summary",
+        tags=["Banks"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_stats_summary(
+        bank_id: str,
+        start_date: datetime = Query(description="ISO-8601, inclusive."),
+        end_date: datetime = Query(description="ISO-8601, exclusive."),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            data = await app.state.memory.get_stats_summary(
+                bank_id,
+                start=start_date if start_date.tzinfo else start_date.replace(tzinfo=timezone.utc),
+                end=end_date if end_date.tzinfo else end_date.replace(tzinfo=timezone.utc),
+                request_context=request_context,
+            )
+            agg = data.aggregates
+            strongest, first = agg.strongest_observation, agg.first_memory
+            return StatsSummaryResponse(
+                bank_id=data.bank_id,
+                start_date=data.start_date,
+                end_date=data.end_date,
+                hours=[MemoryTimeseriesBucket(**h.as_dict()) for h in data.hours],
+                documents=agg.documents,
+                harnesses=None
+                if agg.harnesses is None
+                else [SummaryCount(name=h.name, count=h.count) for h in agg.harnesses],
+                entities=None
+                if agg.entities is None
+                else [SummaryCount(name=e.name, count=e.count) for e in agg.entities],
+                strongest_observation=SummaryMemory(
+                    text=strongest.text, time=strongest.time, proof_count=strongest.proof_count
+                )
+                if strongest
+                else None,
+                first_memory=SummaryMemory(text=first.text, time=first.time) if first else None,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/stats/summary")
 
     @app.get(
         "/v1/default/banks/{bank_id}/entities",
@@ -5242,17 +6633,37 @@ def _register_routes(app: FastAPI):
         description="List all entities (people, organizations, etc.) known by the bank, ordered by mention count. Supports pagination.",
         operation_id="list_entities",
         tags=["Entities"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list_entities(
         bank_id: str,
-        limit: int = Query(default=100, ge=0, description="Maximum number of entities to return"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of entities to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
+        tags: list[str] | None = Query(
+            default=None,
+            description=(
+                "Only count memories carrying these tags. An entity is returned only when a matching "
+                "memory mentions it, and its mention count and dates cover the matching memories only."
+            ),
+        ),
+        tags_match: TagsMatch = Query(default="any", description="How `tags` match (same modes as listing memories)."),
+        tag_groups: str | None = Query(default=None, description=_TAG_GROUPS_QUERY_DESCRIPTION),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """List entities for a memory bank with pagination."""
         try:
             data = await app.state.memory.list_entities(
-                bank_id, limit=limit, offset=offset, request_context=request_context
+                bank_id,
+                tags=tags,
+                tags_match=tags_match,
+                tag_groups=_parse_tag_groups_query(tag_groups, tags),
+                limit=limit,
+                offset=offset,
+                request_context=request_context,
             )
             return EntityListResponse(
                 items=[EntityListItem(**e) for e in data["items"]],
@@ -5265,11 +6676,66 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/entities")
 
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/entities: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.get(
+        "/v1/default/banks/{bank_id}/observations/tree",
+        response_model=ObservationTreeFolder,
+        summary="Get the observation tree",
+        description=(
+            "The bank's observations, everything it has learned, as a bundle of markdown files an agent can list, read and grep "
+            "like any folder, or that can be exported and mounted. Observations are grouped by the entities they "
+            "are about into a bounded tree of topics: each topic is one file listing every observation in it, "
+            "and each folder has an `index.md` with its topics and best-supported observations. The bundle "
+            "follows the Open Knowledge Format (https://okf.md/spec/). Built on request, deterministically, so "
+            "a file keeps its path as the bank changes. Experimental."
+        ),
+        operation_id="get_observation_tree",
+        tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_get_observation_tree(
+        http_request: Request,
+        bank_id: str,
+        tags: list[str] | None = Query(
+            default=None,
+            description="Only group observations carrying these tags (the scope), as in recall.",
+        ),
+        tags_match: TagsMatch = Query(default="any", description="How `tags` match (same modes as recall)."),
+        tag_groups: str | None = Query(default=None, description=_TAG_GROUPS_QUERY_DESCRIPTION),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Return the observation tree for a bank, optionally for one tag scope."""
+        try:
+            # Abandoned when the user leaves the tab: stop reading the bank for a reader that left.
+            tree = await run_task_cancellable_on_disconnect(
+                http_request,
+                app.state.memory.get_observation_tree(
+                    bank_id,
+                    tags=tags,
+                    tags_match=tags_match,
+                    tag_groups=_parse_tag_groups_query(tag_groups, tags),
+                    request_context=request_context,
+                ),
+                operation="observation_tree",
+                bank_id=bank_id,
+            )
+            # Built, but the client left while it was: skip serializing it.
+            token = get_scope_cancellation_token(http_request.scope)
+            if token is not None and token.cancelled:
+                raise HTTPException(status_code=_CLIENT_CLOSED_REQUEST_STATUS_CODE, detail=token.reason)
+            # Validated and encoded off the event loop, like the build: for a large bank this is
+            # seconds of CPU that would otherwise hold every other request on this worker. Returned
+            # as a ready body so FastAPI does not validate and encode it a second time on the loop.
+            return Response(
+                content=await asyncio.to_thread(_observation_tree_json, tree), media_type="application/json"
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/observations/tree")
 
     @app.get(
         "/v1/default/banks/{bank_id}/entities/graph",
@@ -5278,28 +6744,47 @@ def _register_routes(app: FastAPI):
         description="Return a graph of entities (nodes) and their co-occurrences (edges) for visualization.",
         operation_id="get_entity_graph",
         tags=["Entities"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_entity_graph(
         bank_id: str,
-        limit: int = Query(default=1000, ge=0, description="Maximum number of co-occurrence edges to return"),
+        limit: Annotated[
+            int,
+            Query(
+                ge=0,
+                description="Maximum number of co-occurrence edges to return. Values above 5000 are trimmed to 5000.",
+            ),
+            TRIM_TO_GRAPH,
+        ] = 1000,
         min_count: int = Query(default=1, description="Minimum cooccurrence_count to include an edge"),
+        tags: list[str] | None = Query(
+            default=None,
+            description=(
+                "Only count memories carrying these tags. Edges and node mention counts are "
+                "computed from the matching memories only."
+            ),
+        ),
+        tags_match: TagsMatch = Query(default="any", description="How `tags` match (same modes as listing memories)."),
+        tag_groups: str | None = Query(default=None, description=_TAG_GROUPS_QUERY_DESCRIPTION),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Return entity co-occurrence graph for a bank."""
         try:
             return await app.state.memory.get_entity_graph(
-                bank_id, limit=limit, min_count=min_count, request_context=request_context
+                bank_id,
+                limit=limit,
+                min_count=min_count,
+                tags=tags,
+                tags_match=tags_match,
+                tag_groups=_parse_tag_groups_query(tag_groups, tags),
+                request_context=request_context,
             )
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/entities/graph: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/entities/graph")
 
     @app.get(
         "/v1/default/banks/{bank_id}/entities/{entity_id}",
@@ -5310,11 +6795,29 @@ def _register_routes(app: FastAPI):
         tags=["Entities"],
     )
     async def api_get_entity(
-        bank_id: str, entity_id: str, request_context: RequestContext = Depends(get_request_context)
+        bank_id: str,
+        entity_id: str,
+        tags: list[str] | None = Query(
+            default=None,
+            description=(
+                "Only count memories carrying these tags. The entity is a 404 when no matching memory "
+                "mentions it; its mention count and dates cover the matching memories only."
+            ),
+        ),
+        tags_match: TagsMatch = Query(default="any", description="How `tags` match (same modes as listing memories)."),
+        tag_groups: str | None = Query(default=None, description=_TAG_GROUPS_QUERY_DESCRIPTION),
+        request_context: RequestContext = Depends(get_request_context),
     ):
         """Get entity details with observations."""
         try:
-            entity = await app.state.memory.get_entity(bank_id, entity_id, request_context=request_context)
+            entity = await app.state.memory.get_entity(
+                bank_id,
+                entity_id,
+                tags=tags,
+                tags_match=tags_match,
+                tag_groups=_parse_tag_groups_query(tag_groups, tags),
+                request_context=request_context,
+            )
 
             if entity is None:
                 raise HTTPException(status_code=404, detail=f"Entity {entity_id} not found")
@@ -5338,11 +6841,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/entities/{entity_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/entities/{entity_id}")
 
     @app.post(
         "/v1/default/banks/{bank_id}/entities/{entity_id}/regenerate",
@@ -5376,29 +6875,63 @@ def _register_routes(app: FastAPI):
         description="List user-curated living documents that stay current.",
         operation_id="list_mental_models",
         tags=["Mental Models"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list_mental_models(
         bank_id: str,
         tags_filter: list[str] | None = Query(None, alias="tags", description="Filter by tags"),
         tags_match: Literal["any", "all", "exact"] = Query("any", description="How to match tags"),
-        detail: Literal["metadata", "content", "full"] = Query(
-            "full",
-            description="Detail level: 'metadata' (names/tags only), 'content' (adds content/config), 'full' (includes reflect_response)",
+        detail: Literal["basic", "metadata", "content", "full"] = Query(
+            "metadata",
+            description=(
+                "Detail level: 'basic' (names/tags, no staleness — skips a scan of each model's memories), "
+                "'metadata' (names/tags/staleness — the default), "
+                "'content' (adds content/config), 'full' (includes reflect_response). "
+                "Content is opt-in: it is returned only when explicitly requested."
+            ),
         ),
-        limit: int = Query(100, ge=1, le=1000),
+        limit: Annotated[
+            int,
+            Query(
+                ge=1, description="Maximum number of mental models to return. Values above 1000 are trimmed to 1000."
+            ),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(0, ge=0),
+        exclude_pages: bool = Query(
+            False,
+            description="Leave out the mental models that hold page content (list standalone models only).",
+        ),
+        # deprecated-name: old spelling of exclude_pages, kept for existing callers. Remove in 2.x.
+        exclude_knowledge_pages: bool = Query(False, deprecated=True, description="Deprecated: use exclude_pages."),
         request_context: RequestContext = Depends(get_request_context),
     ):
-        """List mental models for a bank."""
+        """List mental models for a bank.
+
+        Defaults to metadata only (id, name, tags, staleness, timestamps).
+        Content is now opt-in via ``detail=content``/``full`` rather than the
+        default: returning every model's synthesized content by default bloated
+        callers' context and let a single list pull a whole bank's synthesized
+        knowledge in bulk. To read one model, prefer
+        GET .../mental-models/{id} (get_mental_model).
+
+        Note that ``detail=content``/``full`` still validates as one
+        ``LIST_MENTAL_MODELS`` bank read, not as one read per returned model —
+        the default is what keeps bulk content off the wire, not the
+        authorization surface.
+        """
         try:
             page = await app.state.memory.list_mental_models(
                 bank_id=bank_id,
                 tags=tags_filter,
                 tags_match=tags_match,
-                detail=detail,
+                # 'basic' is 'metadata' minus is_stale: the staleness check scans every
+                # model's scope, which dominates the request on large banks (#6258).
+                detail="metadata" if detail == "basic" else detail,
                 limit=limit,
                 offset=offset,
-                with_staleness=True,
+                with_staleness=detail != "basic",
+                exclude_pages=exclude_pages or exclude_knowledge_pages,
                 request_context=request_context,
             )
             return MentalModelListResponse(
@@ -5412,11 +6945,58 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/mental-models")
 
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/mental-models: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.get(
+        "/v1/default/banks/{bank_id}/mental-models/search",
+        response_model=MentalModelSearchResponse,
+        summary="Hybrid search over mental models (BM25 + vector)",
+        description=(
+            "Hybrid search across all of a bank's mental models, including the ones that back pages: "
+            "a full-text (BM25) match and a vector-similarity match, Reciprocal-Rank-Fusion fused. "
+            "No reranker — tuned for latency."
+        ),
+        operation_id="search_mental_models",
+        tags=["Mental Models"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_search_mental_models(
+        http_request: Request,
+        bank_id: str,
+        q: str = Query(..., description="Search query", min_length=1),
+        limit: Annotated[
+            int, Query(ge=1, description="Maximum results to return. Values above 50 are trimmed to 50."), trim_to(50)
+        ] = 10,
+        tag_filter: PageTagFilter = Depends(_page_tag_filter),
+        min_scores: MinScores | None = Depends(_page_min_scores),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Return mental models ranked by fused BM25 + vector relevance."""
+        try:
+            results = await run_cancellable_on_disconnect(
+                http_request,
+                request_context,
+                app.state.memory.search_mental_models(
+                    bank_id=bank_id,
+                    query=q,
+                    limit=limit,
+                    tag_filter=tag_filter,
+                    min_scores=min_scores,
+                    request_context=request_context,
+                ),
+                operation="search_mental_models",
+                bank_id=bank_id,
+            )
+            return MentalModelSearchResponse(
+                results=[MentalModelSearchResult(**r) for r in results],
+                total=len(results),
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/mental-models/search")
 
     @app.get(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
@@ -5429,9 +7009,16 @@ def _register_routes(app: FastAPI):
     async def api_get_mental_model(
         bank_id: str,
         mental_model_id: str,
-        detail: Literal["metadata", "content", "full"] = Query(
+        # 'basic' is accepted so both mental-model endpoints share one detail enum:
+        # the Rust client names an inline query enum by its title, so two different
+        # value sets under "Detail" collapse into one type that rejects the other's
+        # values. A single read only checks staleness at 'full', so 'basic' == 'metadata'.
+        detail: Literal["basic", "metadata", "content", "full"] = Query(
             "full",
-            description="Detail level: 'metadata' (names/tags only), 'content' (adds content/config), 'full' (includes reflect_response)",
+            description=(
+                "Detail level: 'basic'/'metadata' (names/tags only), 'content' (adds content/config), "
+                "'full' (includes reflect_response and is_stale)"
+            ),
         ),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -5440,11 +7027,30 @@ def _register_routes(app: FastAPI):
             mental_model = await app.state.memory.get_mental_model(
                 bank_id=bank_id,
                 mental_model_id=mental_model_id,
-                detail=detail,
+                detail="metadata" if detail == "basic" else detail,
                 request_context=request_context,
             )
             if mental_model is None:
                 raise HTTPException(status_code=404, detail=f"Mental model '{mental_model_id}' not found")
+
+            # The refresh stores its evidence by id only. Resolve the attachments
+            # behind those memories on read, the same per-fact edge reflect's
+            # based_on carries, so a page can show the images it was built from
+            # without storing a copy of them.
+            based_on = (mental_model.get("reflect_response") or {}).get("based_on")
+            if isinstance(based_on, dict):
+                await _attach_to_memories(
+                    app.state.memory,
+                    bank_id,
+                    [
+                        fact
+                        for fact_type in ("world", "experience", "observation")
+                        for fact in based_on.get(fact_type) or []
+                    ],
+                    request_context,
+                    # Stored ids, not store rows: nothing carried their attachment ids.
+                    read_uncarried=True,
+                )
 
             return MentalModelResponse(**mental_model)
         except (AuthenticationError, HTTPException):
@@ -5454,11 +7060,7 @@ def _register_routes(app: FastAPI):
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/mental-models/{mental_model_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/mental-models/{mental_model_id}")
 
     @app.get(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/history",
@@ -5489,13 +7091,7 @@ def _register_routes(app: FastAPI):
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(
-                f"Error in GET /v1/default/banks/{bank_id}/mental-models/{mental_model_id}/history: {error_detail}"
-            )
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/mental-models/{mental_model_id}/history")
 
     @app.post(
         "/v1/default/banks/{bank_id}/mental-models",
@@ -5516,12 +7112,12 @@ def _register_routes(app: FastAPI):
     ):
         """Create a mental model (async - returns operation_id)."""
         try:
-            # 1. Create the mental model with placeholder content
+            # 1. Create the mental model with an empty body; the async refresh fills it
             mental_model = await app.state.memory.create_mental_model(
                 bank_id=bank_id,
                 name=body.name,
                 source_query=body.source_query,
-                content="Generating content...",
+                content="",
                 mental_model_id=body.id if body.id else None,
                 tags=body.tags if body.tags else None,
                 max_tokens=body.max_tokens,
@@ -5542,17 +7138,19 @@ def _register_routes(app: FastAPI):
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/mental-models: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/mental-models")
 
     @app.post(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/refresh",
         response_model=AsyncOperationSubmitResponse,
         summary="Refresh mental model",
-        description="Submit an async task to re-run the source query through reflect and update the content.",
+        description=(
+            "Submit an async task to re-run the source query through reflect and update the content. "
+            'With no body the refresh runs in the model\'s own `trigger.mode`. Send `{"mode": "full"}` '
+            "for a full refresh: the content is regenerated from scratch this once (to clear the drift "
+            "delta edits accumulate) while the stored trigger keeps its mode. Unlike clearing the model "
+            "first, a full refresh that fails leaves the previous content in place."
+        ),
         operation_id="refresh_mental_model",
         tags=["Mental Models"],
     )
@@ -5560,6 +7158,7 @@ def _register_routes(app: FastAPI):
     async def api_refresh_mental_model(
         bank_id: str,
         mental_model_id: str,
+        request: RefreshMentalModelRequest | None = None,
         request_context: RequestContext = Depends(get_request_context),
         _precheck: None = Depends(precheck_for(PrecheckOperation.MENTAL_MODEL_REFRESH)),
     ):
@@ -5568,6 +7167,7 @@ def _register_routes(app: FastAPI):
             result = await app.state.memory.submit_async_refresh_mental_model(
                 bank_id=bank_id,
                 mental_model_id=mental_model_id,
+                mode=request.mode if request else None,
                 request_context=request_context,
             )
             return AsyncOperationSubmitResponse(operation_id=result["operation_id"], status="queued")
@@ -5580,13 +7180,7 @@ def _register_routes(app: FastAPI):
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(
-                f"Error in POST /v1/default/banks/{bank_id}/mental-models/{mental_model_id}/refresh: {error_detail}"
-            )
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/mental-models/{mental_model_id}/refresh")
 
     @app.post(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/dry-run-refresh",
@@ -5634,14 +7228,9 @@ def _register_routes(app: FastAPI):
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(
-                f"Error in POST /v1/default/banks/{bank_id}/mental-models/{mental_model_id}/"
-                f"dry-run-refresh: {error_detail}"
+            raise _internal_error(
+                e, f"POST /v1/default/banks/{bank_id}/mental-models/{mental_model_id}/dry-run-refresh"
             )
-            raise HTTPException(status_code=500, detail=str(e))
 
     @app.post(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/clear",
@@ -5677,13 +7266,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(
-                f"Error in POST /v1/default/banks/{bank_id}/mental-models/{mental_model_id}/clear: {error_detail}"
-            )
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/mental-models/{mental_model_id}/clear")
 
     @app.patch(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
@@ -5709,7 +7292,13 @@ def _register_routes(app: FastAPI):
                 source_query=body.source_query,
                 max_tokens=body.max_tokens,
                 tags=body.tags,
-                trigger=body.trigger.model_dump() if body.trigger else None,
+                # Only the fields the client actually set: the engine patches them over
+                # the model's current trigger. A full dump would carry this model's own
+                # defaults (mode="full", exclude_mental_models=False, no cron) into every
+                # update, so changing one setting silently reset the rest — which for a
+                # page meant losing delta mode and its observation-only scope.
+                # Same fix as #3506, which corrected only the page routes.
+                trigger=body.trigger.model_dump(exclude_unset=True) if body.trigger else None,
                 request_context=request_context,
             )
             if mental_model is None:
@@ -5720,11 +7309,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in PATCH /v1/default/banks/{bank_id}/mental-models/{mental_model_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/mental-models/{mental_model_id}")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
@@ -5756,72 +7341,104 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in DELETE /v1/default/banks/{bank_id}/mental-models/{mental_model_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/mental-models/{mental_model_id}")
 
     # =========================================================================
-    # KNOWLEDGE BASE ENDPOINTS (folders + pages, markdown)
+    # PAGES ENDPOINTS (folders + pages, markdown)
     # =========================================================================
     # A hierarchy of folders and pages over mental models. Pages render to markdown
-    # documents (markdown body + YAML frontmatter); see api/page_markdown.py. The static
+    # documents (markdown body + YAML frontmatter); see engine/page_markdown.py. The static
     # sub-paths (/tree, /folders, /pages, /graph, /export) are declared before
     # the /pages/{id} and /nodes/{id} path-parameter routes so they win.
 
     @app.get(
+        "/v1/default/banks/{bank_id}/pages/tree",
+        response_model=PageTreeResponse,
+        summary="Get the page tree",
+        description="Return a bank's pages as a nested tree of folders and pages.",
+        operation_id="get_page_tree",
+        tags=["Pages"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    @app.get(
         "/v1/default/banks/{bank_id}/knowledge-base/tree",
-        response_model=KnowledgeTreeResponse,
-        summary="Get the knowledge-base tree",
-        description="Return the knowledge base as a nested tree of folders and pages.",
+        summary="Get the page tree (deprecated path)",
+        description="Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/tree`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageTreeResponse,
         operation_id="get_knowledge_base_tree",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
-    async def api_knowledge_base_tree(
+    async def api_page_tree(
         bank_id: str,
+        tag_filter: PageTagFilter = Depends(_page_tag_filter),
+        # Own title, so generated clients give it its own type rather than merging it
+        # with the mental-model endpoints' wider "Detail" enum.
+        detail: Literal["basic", "metadata"] = Query(
+            "metadata",
+            title="Page Tree Detail",
+            description=(
+                "Detail level: 'basic' (no staleness — skips a scan of each page's memories), "
+                "'metadata' (adds is_stale — the default)."
+            ),
+        ),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Return the folder/page tree for a bank."""
         try:
-            nodes = await app.state.memory.list_knowledge_nodes(
-                bank_id=bank_id, with_staleness=True, request_context=request_context
+            nodes = await app.state.memory.list_page_nodes(
+                bank_id=bank_id,
+                with_staleness=detail != "basic",
+                tag_filter=tag_filter,
+                request_context=request_context,
             )
-            return KnowledgeTreeResponse(roots=_build_knowledge_tree(nodes))
+            return PageTreeResponse(roots=_build_page_tree(nodes))
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/knowledge-base/tree: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/pages/tree")
 
     @app.post(
-        "/v1/default/banks/{bank_id}/knowledge-base/folders",
-        response_model=KnowledgeNode,
+        "/v1/default/banks/{bank_id}/pages/folders",
+        response_model=PageNode,
         status_code=201,
-        summary="Create a knowledge-base folder",
+        summary="Create a folder",
         description="Create a folder, optionally nested under a parent folder.",
+        operation_id="create_page_folder",
+        tags=["Pages"],
+    )
+    @app.post(
+        "/v1/default/banks/{bank_id}/knowledge-base/folders",
+        summary="Create a folder (deprecated path)",
+        description="Deprecated alias of `POST /v1/default/banks/{bank_id}/pages/folders`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageNode,
+        status_code=201,
         operation_id="create_knowledge_folder",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_create_knowledge_folder(
+    @audited("create_page_folder", request_param="body")
+    async def api_create_page_folder(
         bank_id: str,
         body: CreateFolderRequest,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Create a folder node."""
         try:
-            node = await app.state.memory.create_knowledge_folder(
+            node = await app.state.memory.create_page_folder(
                 bank_id=bank_id,
                 name=body.name,
                 parent_id=body.parent_id,
                 request_context=request_context,
             )
-            return _knowledge_node_model(node)
+            return _page_node_model(node)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except OperationValidationError as e:
@@ -5829,39 +7446,48 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/knowledge-base/folders: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/pages/folders")
 
     @app.post(
-        "/v1/default/banks/{bank_id}/knowledge-base/pages",
-        response_model=CreateKnowledgePageResponse,
+        "/v1/default/banks/{bank_id}/pages",
+        response_model=CreatePageResponse,
         status_code=201,
-        summary="Create a knowledge-base page",
+        summary="Create a page",
         description="Create a page (a mental model + tree node). Content is generated asynchronously; "
         "use the returned operation_id to track completion.",
+        operation_id="create_page",
+        tags=["Pages"],
+    )
+    @app.post(
+        "/v1/default/banks/{bank_id}/knowledge-base/pages",
+        summary="Create a page (deprecated path)",
+        description="Deprecated alias of `POST /v1/default/banks/{bank_id}/pages`; same request and response. "
+        "Removed in 2.x.",
+        response_model=CreatePageResponse,
+        status_code=201,
         operation_id="create_knowledge_page",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_create_knowledge_page(
+    @audited("create_page", request_param="body")
+    async def api_create_page(
         bank_id: str,
         body: CreatePageRequest,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Create a page node (async content generation)."""
         try:
-            node = await app.state.memory.create_knowledge_page(
+            node = await app.state.memory.create_page(
                 bank_id=bank_id,
                 name=body.name,
                 source_query=body.source_query,
-                content="Generating content...",
+                content="",
                 parent_id=body.parent_id,
                 tags=body.tags if body.tags else None,
                 max_tokens=body.max_tokens,
                 # Only what the client actually set: the engine merges these over the
-                # knowledge-page defaults, and a full dump would drown them in this model's
+                # page defaults, and a full dump would drown them in this model's
                 # own field defaults (mode="full", exclude_mental_models=False) — which is
                 # how every page created with a trigger lost its delta refresh (#3506).
                 trigger=body.trigger.model_dump(exclude_unset=True) if body.trigger else None,
@@ -5874,7 +7500,7 @@ def _register_routes(app: FastAPI):
                 mental_model_id=node["mental_model_id"],
                 request_context=request_context,
             )
-            return CreateKnowledgePageResponse(
+            return CreatePageResponse(
                 page_id=node["id"],
                 mental_model_id=node["mental_model_id"],
                 operation_id=result["operation_id"],
@@ -5886,82 +7512,114 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/knowledge-base/pages: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/pages")
 
     @app.get(
-        "/v1/default/banks/{bank_id}/knowledge-base/export",
-        response_model=KnowledgePageBundleResponse,
-        summary="Export the knowledge base as a markdown bundle",
+        "/v1/default/banks/{bank_id}/pages/export",
+        response_model=PageBundleResponse,
+        summary="Export the pages as a markdown bundle",
         description="Return a portable markdown bundle: a nested index.md, one <id>.md per page, and history logs.",
+        operation_id="export_pages",
+        tags=["Pages"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    @app.get(
+        "/v1/default/banks/{bank_id}/knowledge-base/export",
+        summary="Export the pages as a markdown bundle (deprecated path)",
+        description="Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/export`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageBundleResponse,
         operation_id="export_knowledge_base",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
-    async def api_export_knowledge_base(
+    async def api_export_pages(
         bank_id: str,
         request_context: RequestContext = Depends(get_request_context),
     ):
-        """Export a bank's knowledge base as a flat markdown bundle."""
+        """Export a bank's pages as a flat markdown bundle."""
         try:
-            export = await app.state.memory.export_knowledge_base(bank_id=bank_id, request_context=request_context)
+            export = await app.state.memory.export_pages(bank_id=bank_id, request_context=request_context)
             files = [
-                KnowledgePageBundleFile(
-                    path=page_markdown.INDEX_FILENAME, content=page_markdown.render_index(export.nodes)
-                )
+                PageBundleFile(path=page_markdown.INDEX_FILENAME, content=page_markdown.render_index(export.nodes))
             ]
             for page in export.pages:
                 files.append(
-                    KnowledgePageBundleFile(
+                    PageBundleFile(
                         path=page_markdown.page_filename(page.node_id),
                         content=page_markdown.render_document(page.page),
                     )
                 )
                 if page.history:
                     files.append(
-                        KnowledgePageBundleFile(
+                        PageBundleFile(
                             path=page_markdown.log_filename(page.node_id),
                             content=page_markdown.render_log(page.page, page.history),
                         )
                     )
-            return KnowledgePageBundleResponse(files=files)
+            return PageBundleResponse(files=files)
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/knowledge-base/export: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/pages/export")
 
     @app.get(
-        "/v1/default/banks/{bank_id}/knowledge-base/search",
-        response_model=KnowledgePageSearchResponse,
-        summary="Hybrid search over knowledge pages (BM25 + vector)",
+        "/v1/default/banks/{bank_id}/pages/search",
+        response_model=PageSearchResponse,
+        summary="Hybrid search over pages (BM25 + vector)",
         description=(
-            "Doc-level hybrid search across a bank's knowledge pages: a full-text (BM25) match "
+            "Doc-level hybrid search across a bank's pages: a full-text (BM25) match "
             "and a vector-similarity match, Reciprocal-Rank-Fusion fused. No reranker — tuned for latency."
         ),
+        operation_id="search_pages",
+        tags=["Pages"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    @app.get(
+        "/v1/default/banks/{bank_id}/knowledge-base/search",
+        summary="Hybrid search over pages (BM25 + vector) (deprecated path)",
+        description="Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/search`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageSearchResponse,
         operation_id="search_knowledge_base",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
-    async def api_search_knowledge_base(
+    async def api_search_pages(
+        http_request: Request,
         bank_id: str,
         q: str = Query(..., description="Search query", min_length=1),
-        limit: int = Query(10, ge=1, le=50, description="Maximum results to return"),
+        limit: Annotated[
+            int, Query(ge=1, description="Maximum results to return. Values above 50 are trimmed to 50."), trim_to(50)
+        ] = 10,
+        tag_filter: PageTagFilter = Depends(_page_tag_filter),
+        min_scores: MinScores | None = Depends(_page_min_scores),
         request_context: RequestContext = Depends(get_request_context),
     ):
-        """Return knowledge pages ranked by fused BM25 + vector relevance."""
+        """Return pages ranked by fused BM25 + vector relevance."""
         try:
-            results = await app.state.memory.search_knowledge_pages(
-                bank_id=bank_id, query=q, limit=limit, request_context=request_context
+            results = await run_cancellable_on_disconnect(
+                http_request,
+                request_context,
+                app.state.memory.search_pages(
+                    bank_id=bank_id,
+                    query=q,
+                    limit=limit,
+                    tag_filter=tag_filter,
+                    min_scores=min_scores,
+                    request_context=request_context,
+                ),
+                operation="search_pages",
+                bank_id=bank_id,
             )
-            return KnowledgePageSearchResponse(
-                results=[KnowledgePageSearchResult(**r) for r in results],
+            return PageSearchResponse(
+                results=[PageSearchResult(**r) for r in results],
                 total=len(results),
             )
         except OperationValidationError as e:
@@ -5969,57 +7627,70 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/knowledge-base/search: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/pages/search")
 
     @app.get(
-        "/v1/default/banks/{bank_id}/knowledge-base/pages/{page_id}",
-        response_model=KnowledgePageResponse,
-        summary="Get a knowledge-base page",
+        "/v1/default/banks/{bank_id}/pages/{page_id}",
+        response_model=PageResponse,
+        summary="Get a page",
         description="Return a single page as a markdown document (frontmatter + markdown body).",
+        operation_id="get_page",
+        tags=["Pages"],
+    )
+    @app.get(
+        "/v1/default/banks/{bank_id}/knowledge-base/pages/{page_id}",
+        summary="Get a page (deprecated path)",
+        description="Deprecated alias of `GET /v1/default/banks/{bank_id}/pages/{page_id}`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageResponse,
         operation_id="get_knowledge_page",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_get_knowledge_page(
+    async def api_get_page(
         bank_id: str,
         page_id: str,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Get a single page as a markdown document."""
         try:
-            node = await app.state.memory.get_knowledge_page(
-                bank_id=bank_id, page_id=page_id, request_context=request_context
-            )
+            node = await app.state.memory.get_page(bank_id=bank_id, page_id=page_id, request_context=request_context)
             if node is None:
-                raise HTTPException(status_code=404, detail=f"Knowledge page '{page_id}' not found")
-            return _knowledge_page_response(node)
+                raise HTTPException(status_code=404, detail=f"Page '{page_id}' not found")
+            return _page_response(node)
         except (AuthenticationError, HTTPException):
             raise
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/knowledge-base/pages/{page_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/pages/{page_id}")
 
     @app.patch(
-        "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
-        response_model=KnowledgeNode,
-        summary="Rename/move a knowledge-base node or update a page's options",
+        "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
+        response_model=PageNode,
+        summary="Rename/move a page node or update a page's options",
         description="Rename a node (set `name`), move it under another folder (set `parent_id`, null "
         "for the root), and/or update a page's options (`source_query`, `tags`, `max_tokens`, `trigger`). "
         "Changing `source_query` schedules an async refresh so the page rebuilds against the new question. "
         "`trigger` is applied as a patch: the fields you send are updated and the rest keep the page's "
         "current values.",
+        operation_id="update_page_node",
+        tags=["Pages"],
+    )
+    @app.patch(
+        "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
+        summary="Rename/move a page node or update a page's options (deprecated path)",
+        description="Deprecated alias of `PATCH /v1/default/banks/{bank_id}/pages/nodes/{node_id}`; same request and response. "
+        "Removed in 2.x.",
+        response_model=PageNode,
         operation_id="update_knowledge_node",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_update_knowledge_node(
+    @audited("update_page_node", request_param="body")
+    async def api_update_page_node(
         bank_id: str,
         node_id: str,
         body: UpdateNodeRequest,
@@ -6027,52 +7698,46 @@ def _register_routes(app: FastAPI):
     ):
         """Rename/move a node and/or update a page's options."""
         try:
-            updated: dict[str, Any] | None = None
-            did_change = False
-            if body.name is not None:
-                did_change = True
-                updated = await app.state.memory.rename_knowledge_node(
-                    bank_id=bank_id, node_id=node_id, name=body.name, request_context=request_context
-                )
             # parent_id is applied only when present in the body, so passing null
-            # moves the node to the root (distinct from "not provided").
-            if "parent_id" in body.model_fields_set:
-                did_change = True
-                updated = await app.state.memory.move_knowledge_node(
-                    bank_id=bank_id, node_id=node_id, new_parent_id=body.parent_id, request_context=request_context
-                )
-            # Page options live on the backing mental model; each applies only when
-            # present in the body (so tags=[] clears, distinct from "not provided").
-            page_fields = {"source_query", "tags", "max_tokens", "trigger"} & body.model_fields_set
-            if page_fields:
-                did_change = True
-                updated = await app.state.memory.update_knowledge_page(
+            # moves the node to the root (distinct from "not provided"), which is
+            # what KEEP_PARENT stands in for. Page options live on the backing
+            # mental model and take the opposite convention: null there means "not
+            # changing this", while an empty VALUE is a real change (tags=[] clears
+            # them). So a body that is null all the way down changes nothing at all,
+            # and the engine rejects it with a 400 before reading anything — a no-op
+            # authorizes no operation, and would otherwise hand the node's metadata
+            # to a caller the validator never got to judge.
+            # One call, one transaction: a rename must not survive the move that
+            # fails after it, which is what left clients retrying against a tree
+            # they never asked for.
+            updated = await app.state.memory.update_page_node(
+                bank_id=bank_id,
+                node_id=node_id,
+                name=body.name,
+                parent_id=body.parent_id if "parent_id" in body.model_fields_set else KEEP_PARENT,
+                # Each page option defaults to None on the model, so an absent field
+                # and an explicit null are the same "not supplied" the engine expects.
+                source_query=body.source_query,
+                tags=body.tags,
+                max_tokens=body.max_tokens,
+                # Only the trigger fields the client stated: the engine patches them over
+                # the page's current trigger, and a full dump would carry this model's own
+                # defaults (mode="full", exclude_mental_models=False) into every update.
+                trigger=(body.trigger.model_dump(exclude_unset=True) if body.trigger else None),
+                request_context=request_context,
+            )
+            if updated is None:
+                raise HTTPException(status_code=404, detail=f"Page node '{node_id}' not found")
+            # A new source query means the content is stale — rebuild it. Scheduled
+            # only once the patch has committed, so a refresh is never queued for a
+            # change that rolled back.
+            if body.source_query is not None and updated.get("mental_model_id"):
+                await app.state.memory.submit_async_refresh_mental_model(
                     bank_id=bank_id,
-                    page_id=node_id,
-                    source_query=body.source_query if "source_query" in page_fields else None,
-                    tags=body.tags if "tags" in page_fields else None,
-                    max_tokens=body.max_tokens if "max_tokens" in page_fields else None,
-                    # Only the trigger fields the client stated: the engine patches them over
-                    # the page's current trigger, and a full dump would carry this model's own
-                    # defaults (mode="full", exclude_mental_models=False) into every update.
-                    trigger=(body.trigger.model_dump(exclude_unset=True) if body.trigger else None),
+                    mental_model_id=updated["mental_model_id"],
                     request_context=request_context,
                 )
-                # A new source query means the content is stale — rebuild it.
-                if updated is not None and "source_query" in page_fields and updated.get("mental_model_id"):
-                    await app.state.memory.submit_async_refresh_mental_model(
-                        bank_id=bank_id,
-                        mental_model_id=updated["mental_model_id"],
-                        request_context=request_context,
-                    )
-            if not did_change:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Provide name, parent_id, source_query, tags, max_tokens, and/or trigger to update",
-                )
-            if updated is None:
-                raise HTTPException(status_code=404, detail=f"Knowledge node '{node_id}' not found")
-            return _knowledge_node_model(updated)
+            return _page_node_model(updated)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except (AuthenticationError, HTTPException):
@@ -6080,42 +7745,45 @@ def _register_routes(app: FastAPI):
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in PATCH /v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/pages/nodes/{node_id}")
 
     @app.delete(
-        "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
-        summary="Delete a knowledge-base node",
+        "/v1/default/banks/{bank_id}/pages/nodes/{node_id}",
+        summary="Delete a page node",
         description="Delete a folder or page and its whole subtree (pages' mental models are removed too).",
+        operation_id="delete_page_node",
+        tags=["Pages"],
+    )
+    @app.delete(
+        "/v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}",
+        summary="Delete a page node (deprecated path)",
+        description="Deprecated alias of `DELETE /v1/default/banks/{bank_id}/pages/nodes/{node_id}`; same request and response. "
+        "Removed in 2.x.",
         operation_id="delete_knowledge_node",
         tags=["Knowledge Base"],
+        # Old path, kept for existing callers. Remove in 2.x.
+        deprecated=True,
     )
-    async def api_delete_knowledge_node(
+    @audited("delete_page_node", request_param=None)
+    async def api_delete_page_node(
         bank_id: str,
         node_id: str,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Delete a node and its subtree."""
         try:
-            deleted = await app.state.memory.delete_knowledge_node(
+            deleted = await app.state.memory.delete_page_node(
                 bank_id=bank_id, node_id=node_id, request_context=request_context
             )
             if not deleted:
-                raise HTTPException(status_code=404, detail=f"Knowledge node '{node_id}' not found")
+                raise HTTPException(status_code=404, detail=f"Page node '{node_id}' not found")
             return {"status": "deleted"}
         except (AuthenticationError, HTTPException):
             raise
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in DELETE /v1/default/banks/{bank_id}/knowledge-base/nodes/{node_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/pages/nodes/{node_id}")
 
     # =========================================================================
     # DIRECTIVES ENDPOINTS
@@ -6128,6 +7796,7 @@ def _register_routes(app: FastAPI):
         description="List directive definitions. Unlike reflect, an omitted tag filter returns all directives.",
         operation_id="list_directives",
         tags=["Directives"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list_directives(
         bank_id: str,
@@ -6141,7 +7810,11 @@ def _register_routes(app: FastAPI):
             description="How tagged directives match the requested scope. Untagged/global directives are included.",
         ),
         active_only: bool = Query(True, description="Only return active directives"),
-        limit: int = Query(100, ge=1, le=1000),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of directives to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(0, ge=0),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -6167,11 +7840,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/directives: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/directives")
 
     @app.get(
         "/v1/default/banks/{bank_id}/directives/{directive_id}",
@@ -6198,14 +7867,12 @@ def _register_routes(app: FastAPI):
             return DirectiveResponse(**directive)
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/directives/{directive_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/directives/{directive_id}")
 
     @app.post(
         "/v1/default/banks/{bank_id}/directives",
@@ -6240,11 +7907,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/directives: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/directives")
 
     @app.patch(
         "/v1/default/banks/{bank_id}/directives/{directive_id}",
@@ -6278,14 +7941,12 @@ def _register_routes(app: FastAPI):
             return DirectiveResponse(**directive)
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in PATCH /v1/default/banks/{bank_id}/directives/{directive_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/directives/{directive_id}")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/directives/{directive_id}",
@@ -6312,34 +7973,68 @@ def _register_routes(app: FastAPI):
             return {"status": "deleted"}
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in DELETE /v1/default/banks/{bank_id}/directives/{directive_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/directives/{directive_id}")
 
     @app.get(
         "/v1/default/banks/{bank_id}/documents",
         response_model=ListDocumentsResponse,
         summary="List documents",
-        description="List documents with pagination and optional search, most recently written first (`updated_at` descending). Documents are the source content from which memory units are extracted.",
+        description=(
+            "List documents with pagination, optional search, and an optional time window. Most recently "
+            "written first (`updated_at` descending) unless `time_field` selects another axis. Documents "
+            "are the source content from which memory units are extracted."
+        ),
         operation_id="list_documents",
         tags=["Documents"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list_documents(
         bank_id: str,
         q: str | None = Query(
-            None, description="Case-insensitive substring filter on document ID (e.g. 'report' matches 'report-2024')"
+            None,
+            description=(
+                "Case-insensitive substring filter on document ID or document text (e.g. 'report' matches "
+                "'report-2024' or any document containing 'report'). Meant for browsing and inspection, not "
+                "for high-volume or latency-sensitive workloads — use recall for that. Matches are capped: "
+                "past the cap, `total` is a lower bound and `total_is_estimate` is true. A store-owned backend "
+                "may match approximately; each item's `matched_fields` says what matched."
+            ),
         ),
         tags: list[str] | None = Query(None, description="Filter documents by tags"),
-        tags_match: str = Query(
-            "any_strict", description="How to match tags: 'any', 'all', 'any_strict', 'all_strict'"
+        tags_match: TagsMatch = Query(
+            "any_strict", description="How to match tags: 'any', 'all', 'any_strict', 'all_strict', 'exact'"
         ),
-        limit: int = Query(default=100, ge=0),
+        tag_groups: str | None = Query(default=None, description=_TAG_GROUPS_QUERY_DESCRIPTION),
+        time_field: DocumentTimeField | None = Query(
+            default=None,
+            description=(
+                "Time axis to filter and order by: `created_at` (when the document first arrived) or "
+                "`updated_at` (its last write, the default ordering). Every write, a tag change included, moves a document up the "
+                "`updated_at` order, so page by `created_at` (or `cursor`) for an order that holds still. "
+                + _TIME_WINDOW_NOTE
+            ),
+        ),
+        start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
+        end_date: str | None = Query(None, description="Filter until this ISO datetime (exclusive)"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of documents to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0),
+        cursor: str | None = Query(
+            None,
+            description=(
+                "The previous page's `next_cursor`: resumes right after it, with the same filters, instead of "
+                "counting `offset` rows from the start. Use it to walk every page of a large bank. Not combined "
+                "with `offset`."
+            ),
+        ),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """
@@ -6347,11 +8042,16 @@ def _register_routes(app: FastAPI):
 
         Args:
             bank_id: Memory Bank ID (from path)
-            q: Case-insensitive substring filter on document ID
+            q: Case-insensitive substring filter on document ID or text (unindexed, for browsing)
             tags: Filter documents by tags
-            tags_match: How to match tags (any, all, any_strict, all_strict)
+            tags_match: How to match tags (any, all, any_strict, all_strict, exact)
+            tag_groups: JSON compound tag filter (same shape as recall); not with tags
+            time_field: Time axis to filter and order by (created_at, updated_at)
+            start_date: Inclusive lower bound on time_field (ISO-8601)
+            end_date: Exclusive upper bound on time_field (ISO-8601)
             limit: Maximum number of results (default: 100)
             offset: Offset for pagination (default: 0)
+            cursor: The previous page's next_cursor
         """
         try:
             data = await app.state.memory.list_documents(
@@ -6359,21 +8059,24 @@ def _register_routes(app: FastAPI):
                 search_query=q,
                 tags=tags,
                 tags_match=tags_match,
+                tag_groups=_parse_tag_groups_query(tag_groups, tags),
+                time_field=time_field,
+                start_date=_parse_iso_datetime(start_date, "start_date"),
+                end_date=_parse_iso_datetime(end_date, "end_date"),
                 limit=limit,
                 offset=offset,
+                cursor=cursor,
                 request_context=request_context,
             )
             return data
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/documents: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/documents")
 
     @app.get(
         "/v1/default/banks/{bank_id}/documents/{document_id:path}/chunks",
@@ -6386,7 +8089,11 @@ def _register_routes(app: FastAPI):
     async def api_list_document_chunks(
         bank_id: str,
         document_id: str,
-        limit: int = Query(default=100, ge=1, le=1000, description="Maximum number of chunks to return"),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of chunks to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -6409,17 +8116,347 @@ def _register_routes(app: FastAPI):
             )
             if result is None:
                 raise HTTPException(status_code=404, detail="Document not found")
+            items = result.get("items") or []
+            by_chunk = await app.state.memory.attachments_for_chunks(
+                bank_id,
+                [c["chunk_id"] for c in items if c.get("chunk_id")],
+                request_context,
+                # The page already holds each chunk's text; a store-owned bank resolves from it.
+                carried_texts={
+                    c["chunk_id"]: (c.get("document_id"), c.get("chunk_text")) for c in items if c.get("chunk_id")
+                },
+            )
+            for chunk in items:
+                records = by_chunk.get(chunk.get("chunk_id"))
+                if records:
+                    chunk["attachments"] = [_attachment_payload(bank_id, record) for record in records]
             return result
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/documents/{document_id}/chunks")
 
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/documents/{document_id}/chunks: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.post(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}",
+        response_model=SessionAppendResponse,
+        summary="Append to a live session",
+        description=(
+            "Send the messages of a live session since the last append, and get back Hindsight's thoughts. "
+            "The session is created on its first append.\n\n"
+            "Safe to retry: each message carries the client's own `id`, and a message already stored is "
+            "skipped. Messages are stored in the order sent, after the session's earlier ones.\n\n"
+            "Each message is stored as a turn of the session, numbered by `seq`. "
+            "With `thoughts` on, each moment (a user's request, or a batch of the agent's work) is checked "
+            "against memory in the background. The append never waits for it: a thought comes back with a "
+            "later append (one with no messages only fetches thoughts). `acked_thought` is the `seq` of the last "
+            "thought this client delivered; the response carries the thoughts after it."
+        ),
+        operation_id="append_session",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_append_session(
+        bank_id: str,
+        session_id: str = FastAPIPath(min_length=1, max_length=256),
+        request: SessionAppendRequest = Body(...),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        # GET .../sessions/search is the search route, so a session by that name could never be read.
+        if session_id == "search":
+            raise HTTPException(status_code=400, detail="'search' is reserved; pick another session id")
+        try:
+            return await app.state.memory.sessions.append(bank_id, session_id, request, request_context=request_context)
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions",
+        response_model=SessionListResponse,
+        summary="List sessions",
+        description="The bank's sessions, most recently active first.",
+        operation_id="list_sessions",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_list_sessions(
+        bank_id: str,
+        q: str | None = Query(
+            default=None,
+            description='Case-insensitive match on the session id; a note number ("#123" or "123") '
+            "also finds the session that got that note",
+        ),
+        limit: Annotated[
+            int, Query(ge=0, description="Max sessions to return. Values above 500 are trimmed to 500."), trim_to(500)
+        ] = 50,
+        offset: int = Query(default=0, ge=0),
+        start_date: str | None = Query(
+            None,
+            description="Keep the sessions last updated (new messages, a check, a settings change) from this ISO datetime (inclusive)",
+        ),
+        end_date: str | None = Query(None, description="Keep the sessions last updated before this ISO datetime"),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.list(
+                bank_id,
+                limit=limit,
+                offset=offset,
+                q=q,
+                start=_parse_iso_datetime(start_date, "start_date"),
+                end=_parse_iso_datetime(end_date, "end_date"),
+                request_context=request_context,
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions/search",
+        response_model=SessionSearchResponse,
+        summary="Search sessions",
+        description="The turns of the bank's sessions whose words match `q`, best first (BM25 on the server's "
+        "text-search backend), each with the words around the match. Read the turns around a hit with "
+        "`GET .../sessions/{session_id}/turns`. Text search only: no embeddings.",
+        operation_id="search_sessions",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_search_sessions(
+        bank_id: str,
+        q: str = Query(min_length=1, max_length=2000, description="The words to find."),
+        session_ids: list[str] | None = Query(default=None, description="Only these sessions."),
+        start_date: datetime | None = Query(default=None, description="Only turns from this time on (inclusive)."),
+        end_date: datetime | None = Query(default=None, description="Only turns before this time."),
+        role: Literal["user", "assistant"] | None = Query(
+            default=None, description="Only what the user said, or only what the assistant said."
+        ),
+        limit: Annotated[
+            int, Query(ge=1, description="Max hits to return. Values above 100 are trimmed to 100."), trim_to(100)
+        ] = 25,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.search(
+                bank_id,
+                TurnSearch(query=q, limit=limit, session_ids=session_ids, start=start_date, end=end_date, role=role),
+                request_context=request_context,
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/search")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions/activity",
+        response_model=SessionActivity,
+        summary="Session activity over time",
+        description="How many turns were said (the user's prompts by default, `role=any` for every turn) and "
+        "how many thoughts were written, by the agent's verdict, per time bucket, across the bank's sessions "
+        "or one of them: what a chart of the days needs, in one call. Only buckets with something in them "
+        "are listed.",
+        operation_id="get_session_activity",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_session_activity(
+        bank_id: str,
+        session_id: str | None = Query(default=None, description="Only this session."),
+        role: Literal["user", "assistant", "tool", "any"] = Query(
+            default="user", description="Whose turns to time: `user` (the prompts) or `any` for every turn."
+        ),
+        start_date: datetime | None = Query(default=None, description="From this time on (inclusive)."),
+        end_date: datetime | None = Query(default=None, description="Before this time."),
+        bucket_minutes: int = Query(default=5, ge=1, le=60, description="Each bucket's length, in minutes."),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.activity(
+                bank_id,
+                session_id=session_id,
+                role=None if role == "any" else role,
+                start=start_date,
+                end=end_date,
+                bucket_minutes=bucket_minutes,
+                request_context=request_context,
+            )
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/activity")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}",
+        response_model=SessionDetail,
+        summary="Get a session",
+        description="The session's summary, the request the agent is working on, its latest moments, and its "
+        "thoughts with what the agent made of each.",
+        operation_id="get_session",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_get_session(
+        bank_id: str,
+        session_id: str,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.get(bank_id, session_id, request_context=request_context)
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}/turns",
+        response_model=SessionTurnsResponse,
+        summary="Read a session's turns",
+        description="The session's turns in `seq` order, each typed by its role: what the user said, what the "
+        "assistant said and the tools it called, and each tool's output. Turns a save deleted "
+        "(`drop_saved_turns`) are not there.",
+        operation_id="list_session_turns",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_list_session_turns(
+        bank_id: str,
+        session_id: str,
+        from_seq: int = Query(default=1, ge=1, description="The first turn to return."),
+        to_seq: int | None = Query(default=None, ge=1, description="The last turn to return."),
+        limit: Annotated[
+            int, Query(ge=1, description="Max turns to return. Values above 1000 are trimmed to 1000."), TRIM_TO_PAGE
+        ] = 100,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.read_turns(
+                bank_id, session_id, from_seq=from_seq, to_seq=to_seq, limit=limit, request_context=request_context
+            )
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}/turns")
+
+    @app.patch(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}",
+        response_model=SessionSummary,
+        summary="Change a session's flags",
+        description="Turn `document`, `thoughts`, `drop_saved_turns` or `index_tool_output` on or off. The flags "
+        "left out stay as they are.",
+        operation_id="update_session",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_update_session(
+        bank_id: str,
+        session_id: str,
+        request: SessionUpdateRequest = Body(...),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.update(bank_id, session_id, request, request_context=request_context)
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}")
+
+    @app.delete(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}",
+        response_model=DeleteResponse,
+        summary="Delete a session",
+        description="Delete the session, with its moments, thoughts and turns. The document it saved into "
+        "the bank stays (delete it as a document); memories extracted from it are not touched.",
+        operation_id="delete_session",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_delete_session(
+        bank_id: str,
+        session_id: str,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            await app.state.memory.sessions.delete(bank_id, session_id, request_context=request_context)
+            return DeleteResponse(success=True, message=f"Session '{session_id}' deleted")
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/documents/{document_id:path}/history",
+        response_model=DocumentHistoryResponse,
+        summary="Get document change history",
+        description=(
+            "What each change to a document did, newest first: every retain, append and reprocess "
+            "(facts added and removed), every fact edit, invalidation, restore, delete, retag and "
+            "per-fact observation clear (observations removed), and every consolidation run (observations created, updated and removed). "
+            "Observations are rebuilt, not versioned, so this is the only record of the ones a change "
+            "removed. Ids and counts only, with each id list capped at 100.\n\n"
+            "Rebuilt from the bank's async operations, which carry these events: it reaches back only as "
+            "far as operations are kept (HINDSIGHT_API_OPERATION_RETENTION_DAYS, unlimited by default), and "
+            "a change that ran without an operation is not in it — a synchronous retain (async=false), or a "
+            "fact edit, delete or retag while auto-consolidation is off. A fact edit, delete or retag is "
+            "recorded on the consolidation operation it queues. Clearing every observation in the bank is "
+            "not listed. total, limit and offset count operations, not events."
+        ),
+        operation_id="get_document_history",
+        tags=["Documents"],
+    )
+    async def api_get_document_history(
+        bank_id: str,
+        document_id: str,
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of operations to read. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
+        offset: int = Query(default=0, ge=0, description="Offset for pagination, in operations"),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            result = await app.state.memory.get_document_history(
+                bank_id, document_id, limit=limit, offset=offset, request_context=request_context
+            )
+            if result is None:
+                raise HTTPException(status_code=404, detail="Document not found")
+            return result
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/documents/{document_id}/history")
 
     @app.post(
         "/v1/default/banks/{bank_id}/documents/{document_id:path}/reprocess",
@@ -6462,11 +8499,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/documents/{document_id}/reprocess: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/documents/{document_id}/reprocess")
 
     @app.get(
         "/v1/default/banks/{bank_id}/documents/{document_id:path}",
@@ -6490,17 +8523,20 @@ def _register_routes(app: FastAPI):
             document = await app.state.memory.get_document(document_id, bank_id, request_context=request_context)
             if not document:
                 raise HTTPException(status_code=404, detail="Document not found")
+            # A store-owned bank's record carries its own copy of the attachment names; taken
+            # off so the payload is the same shape on either backend. The names below come from
+            # the attachment rows themselves, which carry them on every backend now.
+            document.pop("attachment_filenames", None)
+            by_document = await app.state.memory.attachments_for_documents(bank_id, [document_id], request_context)
+            if by_document.get(document_id):
+                document["attachments"] = [_attachment_payload(bank_id, record) for record in by_document[document_id]]
             return document
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/documents/{document_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/documents/{document_id}")
 
     @app.get(
         "/v1/default/banks/{bank_id}/tags",
@@ -6511,6 +8547,7 @@ def _register_routes(app: FastAPI):
         "Use `source=mental_models` to list tags used on mental models instead of memories.",
         operation_id="list_tags",
         tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list_tags(
         bank_id: str,
@@ -6523,7 +8560,11 @@ def _register_routes(app: FastAPI):
             default="memories",
             description="Where to read tags from: 'memories' (memory_units, default) or 'mental_models'.",
         ),
-        limit: int = Query(default=100, ge=0, description="Maximum number of tags to return"),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of tags to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -6566,11 +8607,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/tags: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/tags")
 
     @app.get(
         "/v1/default/chunks/{chunk_id:path}",
@@ -6591,27 +8628,48 @@ def _register_routes(app: FastAPI):
             chunk = await app.state.memory.get_chunk(chunk_id, request_context=request_context)
             if not chunk:
                 raise HTTPException(status_code=404, detail="Chunk not found")
+            # This route is not bank-scoped in its path; the chunk carries the bank
+            # it belongs to, and attachments_for_chunks authorizes against it.
+            chunk_bank = chunk.get("bank_id")
+            if chunk_bank:
+                by_chunk = await app.state.memory.attachments_for_chunks(
+                    chunk_bank,
+                    [chunk_id],
+                    request_context,
+                    carried_texts={chunk_id: (chunk.get("document_id"), chunk.get("chunk_text"))},
+                )
+                if by_chunk.get(chunk_id):
+                    chunk["attachments"] = [_attachment_payload(chunk_bank, record) for record in by_chunk[chunk_id]]
             return chunk
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/chunks/{chunk_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/chunks/{chunk_id}")
 
     @app.patch(
         "/v1/default/banks/{bank_id}/documents/{document_id:path}",
         response_model=UpdateDocumentResponse,
         summary="Update document",
         description="Update mutable fields on a document without re-processing its content.\n\n"
-        "**Tags** (`tags`): Propagated to all associated memory units. Observations derived from "
-        "those units are invalidated and queued for re-consolidation under the new tags. "
-        "Co-source memories from other documents that shared those observations are also reset.\n\n"
-        "At least one field must be provided.",
+        "**Tags** (`tags`): The array REPLACES the document's tags, it is not merged into them — "
+        "send the complete set you want the document to end up with, and any tag you leave out is "
+        "dropped. An empty array (`[]`) therefore clears every tag.\n\n"
+        "**Partial tag change** (`add_tags`, `remove_tags`): adds or removes only the listed tags and "
+        'keeps the rest, e.g. `{"add_tags": ["team-c"], "remove_tags": ["team-a"]}`. '
+        "Removals apply first. Cannot be combined with `tags` (422). A request with none of `tags`, "
+        "`add_tags`, `remove_tags` or `observation_scopes` is rejected (422).\n\n"
+        "The new tags are propagated to all associated memory units.\n\n"
+        "**Observation scopes** (`observation_scopes`): Replaces how the document's memories are "
+        "scoped during consolidation, with the same values retain accepts. Use it to move a bank "
+        "whose documents were retained under per-session tags to `shared` without re-extracting "
+        "anything. It is also what a later reprocess of the document retains with.\n\n"
+        "A memory is re-consolidated only when the change moves the observation scopes it resolves "
+        "to: its observations are deleted and it is queued again, along with co-source memories from "
+        "other documents that shared those observations. A change that resolves to the same scopes "
+        "(a tag change under `shared`, `combined` over one tag vs `[[that tag]]`, re-sending the "
+        "current values) keeps every observation and queues nothing.",
         operation_id="update_document",
         tags=["Documents"],
     )
@@ -6628,15 +8686,21 @@ def _register_routes(app: FastAPI):
         Args:
             bank_id: Memory Bank ID (from path)
             document_id: Document ID (from path)
-            body: Fields to update (tags, metadata, context)
+            body: Fields to update (tags, add_tags, remove_tags, observation_scopes)
         """
-        if body.tags is None:
-            raise HTTPException(status_code=422, detail="At least one field (tags) must be provided")
+        if body.tags is None and body.add_tags is None and body.remove_tags is None and body.observation_scopes is None:
+            raise HTTPException(
+                status_code=422,
+                detail="At least one field (tags, add_tags, remove_tags, observation_scopes) must be provided",
+            )
         try:
             result = await app.state.memory.update_document(
                 document_id,
                 bank_id,
                 tags=body.tags,
+                add_tags=body.add_tags,
+                remove_tags=body.remove_tags,
+                observation_scopes=body.observation_scopes,
                 request_context=request_context,
             )
             if not result:
@@ -6647,11 +8711,60 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/documents/{document_id}")
 
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in PATCH /v1/default/banks/{bank_id}/documents/{document_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.post(
+        "/v1/default/banks/{bank_id}/documents/delete",
+        response_model=DeleteDocumentsResponse,
+        summary="Delete documents in bulk",
+        description="Delete every document that matches a filter — `document_ids`, `id_prefix`, `tags` and/or "
+        "`metadata` (all given filters must match; at least one is required) — with the same cascade as "
+        "deleting one document: its memory units, their links, and the observations built on them.\n\n"
+        "With `dry_run: true` nothing changes and the response carries the counts the delete would remove: "
+        "documents, memory units, observations, and surviving facts from other documents that go back to "
+        "consolidation. Counts are over the whole selection, so an observation built on two selected documents "
+        "counts once.\n\n"
+        "Otherwise the delete runs as one background operation: it returns an `operation_id` to poll at "
+        "GET /v1/default/banks/{bank_id}/operations/{operation_id}, whose result_metadata carries the same counts "
+        "as batches complete. It works through the documents in batches and queues one graph maintenance at "
+        "the end, instead of one per document. Re-sending the request is safe: documents already gone are "
+        "skipped. This operation cannot be undone.",
+        operation_id="delete_documents",
+        tags=["Documents"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    @audited("delete_documents", request_param="body")
+    async def api_delete_documents(
+        bank_id: str,
+        body: DeleteDocumentsRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Preview or queue a bulk document delete."""
+        selector = DocumentSelector(
+            document_ids=body.document_ids,
+            id_prefix=body.id_prefix,
+            tags=body.tags,
+            tags_match=body.tags_match,
+            metadata=body.metadata,
+        )
+        if selector.is_empty():
+            raise HTTPException(status_code=422, detail="Select documents by document_ids, id_prefix, tags or metadata")
+        try:
+            if body.dry_run:
+                counts = await app.state.memory.preview_delete_documents(
+                    bank_id, selector, request_context=request_context
+                )
+                return DeleteDocumentsResponse(dry_run=True, counts=counts)
+            submission = await app.state.memory.submit_delete_documents_async(
+                bank_id, selector, request_context=request_context
+            )
+            return DeleteDocumentsResponse(dry_run=False, operation_id=submission["operation_id"])
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/documents/delete")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/documents/{document_id:path}",
@@ -6694,11 +8807,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/documents/{document_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/documents/{document_id}")
 
     @app.get(
         "/v1/default/banks/{bank_id}/operations",
@@ -6707,6 +8816,7 @@ def _register_routes(app: FastAPI):
         description="Get a list of async operations for a specific agent, with optional filtering by status and operation type. Results are sorted by most recent first.",
         operation_id="list_operations",
         tags=["Operations"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list_operations(
         bank_id: str,
@@ -6717,7 +8827,11 @@ def _register_routes(app: FastAPI):
             default=None,
             description="Filter by operation type: retain, consolidation, refresh_mental_model, file_convert_retain, webhook_delivery",
         ),
-        limit: int = Query(default=20, ge=1, le=100, description="Maximum number of operations to return"),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of operations to return. Values above 100 are trimmed to 100."),
+            trim_to(100),
+        ] = 20,
         offset: int = Query(default=0, ge=0, description="Number of operations to skip"),
         exclude_parents: bool = Query(default=False, description="Exclude parent batch operations from results"),
         request_context: RequestContext = Depends(get_request_context),
@@ -6745,11 +8859,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/operations: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/operations")
 
     @app.get(
         "/v1/default/banks/{bank_id}/operations/{operation_id}",
@@ -6787,17 +8897,19 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/operations/{operation_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/operations/{operation_id}")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/operations/{operation_id}",
         response_model=CancelOperationResponse,
-        summary="Cancel a pending async operation",
-        description="Cancel a pending async operation by removing it from the queue",
+        summary="Cancel a pending or in-flight async operation",
+        description=(
+            "Cancel a queued or running async operation. A 'pending' operation is never started. "
+            "A 'processing' one is cancelled cooperatively: the row is marked 'cancelled' immediately "
+            "and the worker running it stops at its next checkpoint, so work already in flight may "
+            "finish the batch it is on. This also clears operations stranded in 'processing' by a "
+            "crashed worker. Returns 409 for operations that already reached a terminal state."
+        ),
         operation_id="cancel_operation",
         tags=["Operations"],
     )
@@ -6805,7 +8917,7 @@ def _register_routes(app: FastAPI):
     async def api_cancel_operation(
         bank_id: str, operation_id: str, request_context: RequestContext = Depends(get_request_context)
     ):
-        """Cancel a pending async operation."""
+        """Cancel a pending or in-flight async operation."""
         try:
             # Validate UUID format
             try:
@@ -6822,17 +8934,16 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/operations/{operation_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/operations/{operation_id}")
 
     @app.post(
         "/v1/default/banks/{bank_id}/operations/{operation_id}/retry",
         response_model=RetryOperationResponse,
         summary="Retry a failed async operation",
-        description="Re-queue a failed async operation so the worker picks it up again",
+        description=(
+            "Re-queue a failed or cancelled async operation so the worker picks it up again. "
+            "On a deferred operation (pending with a future next_retry_at), runs it now."
+        ),
         operation_id="retry_operation",
         tags=["Operations"],
     )
@@ -6856,11 +8967,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/operations/{operation_id}/retry: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/operations/{operation_id}/retry")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/operations/{operation_id}/delete",
@@ -6890,65 +8997,44 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/operations/{operation_id}/delete")
 
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(
-                f"Error in DELETE /v1/default/banks/{bank_id}/operations/{operation_id}/delete: {error_detail}"
-            )
-            raise HTTPException(status_code=500, detail=str(e))
+    # The bank "profile" (disposition traits + mission) is no longer a surface of
+    # its own: both live in the bank configuration, which
+    # ``_get_bank_profile_authenticated`` already treated as the source of truth by
+    # overlaying it on top of the legacy DB columns. The three endpoints below are
+    # retired — they stay in the spec (so generated SDK methods are not deleted out
+    # from under callers) but always answer 410 with the config call to use instead.
+    # Their request bodies and `request_context` are declared but unused on purpose:
+    # dropping the body would change the generated signatures, which is the breakage
+    # this shape exists to avoid, and keeping the dependency means an unauthenticated
+    # caller still gets 401 rather than learning the route is gone.
+    _PROFILE_RETIRED_DETAIL = (
+        "The bank profile endpoints have been removed. Disposition traits and the reflect mission are bank "
+        "configuration: read them from GET /v1/default/banks/{bank_id}/config as `disposition_skepticism`, "
+        "`disposition_literalism`, `disposition_empathy` and `reflect_mission`, and write them with "
+        "PATCH /v1/default/banks/{bank_id}/config. The `name` field this endpoint also returned was a "
+        "display-only label; read it from GET /v1/default/banks."
+    )
 
     @app.get(
         "/v1/default/banks/{bank_id}/profile",
         response_model=BankProfileResponse,
-        summary="Get memory bank profile",
-        description="Get disposition traits and mission for a memory bank. Returns 404 if the bank does not exist.",
+        summary="Get memory bank profile (removed — use GET .../config)",
+        description=f"**Removed.** {_PROFILE_RETIRED_DETAIL}",
         operation_id="get_bank_profile",
         tags=["Banks"],
         deprecated=True,
     )
     async def api_get_bank_profile(bank_id: str, request_context: RequestContext = Depends(get_request_context)):
-        """Get memory bank profile (disposition + mission)."""
-        try:
-            # Read endpoints must not have create-as-side-effect: a client
-            # holding onto a stale bank_id (e.g., a UI polling after the user
-            # changed context) would otherwise silently re-create the bank in
-            # an unrelated tenant. Surface a missing bank as 404.
-            profile = await app.state.memory.get_bank_profile(
-                bank_id, request_context=request_context, create_if_missing=False
-            )
-            if profile is None:
-                raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' not found")
-            # Convert DispositionTraits object to dict for Pydantic
-            disposition_dict = (
-                profile["disposition"].model_dump()
-                if hasattr(profile["disposition"], "model_dump")
-                else dict(profile["disposition"])
-            )
-            mission = profile.get("mission") or ""
-            return BankProfileResponse(
-                bank_id=bank_id,
-                name=profile["name"],
-                disposition=DispositionTraits(**disposition_dict),
-                mission=mission,
-                background=mission,  # Backwards compat
-            )
-        except OperationValidationError as e:
-            raise HTTPException(status_code=e.status_code, detail=e.reason)
-        except (AuthenticationError, HTTPException):
-            raise
-        except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/profile: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+        """Removed bank-profile read — always 410, pointing at the bank config API."""
+        raise HTTPException(status_code=410, detail=_PROFILE_RETIRED_DETAIL)
 
     @app.put(
         "/v1/default/banks/{bank_id}/profile",
         response_model=BankProfileResponse,
-        summary="Update memory bank disposition",
-        description="Update bank's disposition traits (skepticism, literalism, empathy)",
+        summary="Update memory bank disposition (removed — use PATCH .../config)",
+        description=f"**Removed.** {_PROFILE_RETIRED_DETAIL}",
         operation_id="update_bank_disposition",
         tags=["Banks"],
         deprecated=True,
@@ -6956,44 +9042,19 @@ def _register_routes(app: FastAPI):
     async def api_update_bank_disposition(
         bank_id: str, request: UpdateDispositionRequest, request_context: RequestContext = Depends(get_request_context)
     ):
-        """Update bank disposition traits."""
-        try:
-            # Update disposition
-            await app.state.memory.update_bank_disposition(
-                bank_id, request.disposition.model_dump(), request_context=request_context
-            )
-
-            # Get updated profile
-            profile = await app.state.memory.get_bank_profile(bank_id, request_context=request_context)
-            disposition_dict = (
-                profile["disposition"].model_dump()
-                if hasattr(profile["disposition"], "model_dump")
-                else dict(profile["disposition"])
-            )
-            mission = profile.get("mission") or ""
-            return BankProfileResponse(
-                bank_id=bank_id,
-                name=profile["name"],
-                disposition=DispositionTraits(**disposition_dict),
-                mission=mission,
-                background=mission,  # Backwards compat
-            )
-        except OperationValidationError as e:
-            raise HTTPException(status_code=e.status_code, detail=e.reason)
-        except (AuthenticationError, HTTPException):
-            raise
-        except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/profile: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+        """Removed disposition write — always 410, pointing at the bank config API."""
+        raise HTTPException(status_code=410, detail=_PROFILE_RETIRED_DETAIL)
 
     @app.post(
         "/v1/default/banks/{bank_id}/background",
         response_model=BackgroundResponse,
-        summary="Add/merge memory bank background (deprecated)",
-        description="Deprecated: Use PUT /mission instead. This endpoint now updates the mission field.",
+        summary="Add/merge memory bank background (removed — use PATCH .../config)",
+        description=(
+            "**Removed.** The bank background was folded into the reflect mission. Write it with "
+            "PATCH /v1/default/banks/{bank_id}/config as `reflect_mission`. That call replaces the value "
+            "rather than merging into it, so read the current mission from GET .../config first if you "
+            "relied on this endpoint's append behaviour."
+        ),
         operation_id="add_bank_background",
         tags=["Banks"],
         deprecated=True,
@@ -7001,23 +9062,142 @@ def _register_routes(app: FastAPI):
     async def api_add_bank_background(
         bank_id: str, request: AddBackgroundRequest, request_context: RequestContext = Depends(get_request_context)
     ):
-        """Deprecated: Add or merge bank background. Now updates mission field."""
+        """Removed background merge — always 410, pointing at the bank config API."""
+        raise HTTPException(
+            status_code=410,
+            detail=(
+                "The bank background endpoint has been removed. The background was folded into the reflect "
+                "mission: write it with PATCH /v1/default/banks/{bank_id}/config as `reflect_mission`. That "
+                "call replaces the value rather than merging into it, so read the current mission from "
+                "GET /v1/default/banks/{bank_id}/config first if you relied on this endpoint's append behaviour."
+            ),
+        )
+
+    async def _alias_response(bank_id: str, request_context: RequestContext) -> BankAliasesResponse:
+        """The bank's aliases, shaped for the wire. Shared by all three alias routes,
+        which each answer with the whole list so a client never has to re-fetch."""
+        aliases = await app.state.memory.list_bank_aliases(bank_id, request_context=request_context)
+        return BankAliasesResponse(
+            bank_id=bank_id,
+            aliases=[BankAliasEntry(alias=a.alias, primary=a.primary) for a in aliases],
+        )
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/aliases",
+        response_model=BankAliasesResponse,
+        summary="List the bank's aliases",
+        description=(
+            "Extra bank ids that reach this bank. Every endpoint accepts an alias wherever it "
+            "accepts a bank id, so callers can be moved onto a new id in phases while the old one "
+            "keeps working."
+        ),
+        operation_id="list_bank_aliases",
+        tags=["Banks"],
+    )
+    async def api_list_bank_aliases(bank_id: str, request_context: RequestContext = Depends(get_request_context)):
+        """List the extra ids this bank answers to."""
         try:
-            result = await app.state.memory.merge_bank_mission(
-                bank_id, request.content, request_context=request_context
-            )
-            mission = result.get("mission") or ""
-            return BackgroundResponse(mission=mission, background=mission)
+            return await _alias_response(bank_id, request_context)
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/aliases")
 
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/background: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.post(
+        "/v1/default/banks/{bank_id}/aliases",
+        response_model=BankAliasesResponse,
+        status_code=201,
+        summary="Add an alias to the bank",
+        description=(
+            "Give the bank another id to answer to. Nothing is copied or moved: the bank keeps its "
+            "own id and all of its data, and the alias is only a second way to reach it — which is "
+            "what makes it a zero-downtime alternative to renaming.\n\n"
+            "Returns 409 if the name is already a bank or another alias."
+        ),
+        operation_id="create_bank_alias",
+        tags=["Banks"],
+    )
+    @audited("create_bank_alias")
+    async def api_create_bank_alias(
+        bank_id: str, request: CreateBankAliasRequest, request_context: RequestContext = Depends(get_request_context)
+    ):
+        """Add an extra id that reaches this bank."""
+        try:
+            await app.state.memory.create_bank_alias(
+                bank_id, request.alias, primary=request.primary, request_context=request_context
+            )
+            return await _alias_response(bank_id, request_context)
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/aliases")
+
+    @app.patch(
+        "/v1/default/banks/{bank_id}/aliases/{alias}",
+        response_model=BankAliasesResponse,
+        summary="Show this alias in place of the bank id",
+        description=(
+            "Present the bank under one of its aliases. Purely cosmetic: the bank keeps its own "
+            "`bank_id`, which every other part of the system — authorisation, metering, exports, "
+            "audit logs — continues to use.\n\n"
+            "Promoting an alias demotes whichever one was shown before, so a bank is presented "
+            "under at most one alias. Send `primary: false` to go back to showing its own id."
+        ),
+        operation_id="set_bank_alias_primary",
+        tags=["Banks"],
+    )
+    @audited("set_bank_alias_primary")
+    async def api_set_bank_alias_primary(
+        bank_id: str,
+        alias: str,
+        request: SetBankAliasPrimaryRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Choose which id this bank is displayed under."""
+        try:
+            if not await app.state.memory.set_bank_alias_primary(
+                bank_id, alias, request.primary, request_context=request_context
+            ):
+                raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' has no alias '{alias}'")
+            return await _alias_response(bank_id, request_context)
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/aliases/{alias}")
+
+    @app.delete(
+        "/v1/default/banks/{bank_id}/aliases/{alias}",
+        response_model=BankAliasesResponse,
+        summary="Remove an alias from the bank",
+        description=(
+            "Stop an id reaching this bank. The bank and its memories are untouched; only the extra "
+            "name goes away, and callers still using it get the same 404 (or new empty bank) they "
+            "would have got before it existed."
+        ),
+        operation_id="delete_bank_alias",
+        tags=["Banks"],
+    )
+    @audited("delete_bank_alias")
+    async def api_delete_bank_alias(
+        bank_id: str, alias: str, request_context: RequestContext = Depends(get_request_context)
+    ):
+        """Detach one alias from this bank."""
+        try:
+            if not await app.state.memory.delete_bank_alias(bank_id, alias, request_context=request_context):
+                raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' has no alias '{alias}'")
+            return await _alias_response(bank_id, request_context)
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/aliases/{alias}")
 
     @app.put(
         "/v1/default/banks/{bank_id}",
@@ -7062,11 +9242,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}")
 
     @app.patch(
         "/v1/default/banks/{bank_id}",
@@ -7112,11 +9288,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in PATCH /v1/default/banks/{bank_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}")
 
     @app.delete(
         "/v1/default/banks/{bank_id}",
@@ -7144,11 +9316,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in DELETE /v1/default/banks/{bank_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}")
 
     # =====================================================================
     # Bank Template Import / Export
@@ -7164,6 +9332,23 @@ def _register_routes(app: FastAPI):
         "Use dry_run=true to validate the manifest without applying changes.",
         operation_id="import_bank_template",
         tags=["Bank Templates"],
+        # Keep parsing and validation in the handler so malformed JSON and
+        # template errors retain the API's established 400 response format,
+        # while publishing the typed manifest schema for OpenAPI clients.
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "title": "Manifest",
+                            "description": "Bank template manifest",
+                            "$ref": "#/components/schemas/BankTemplateManifest",
+                        }
+                    }
+                },
+            }
+        },
     )
     @audited("import_bank_template", request_param=None)
     async def api_import_bank_template(
@@ -7174,7 +9359,7 @@ def _register_routes(app: FastAPI):
     ):
         """Import a bank template manifest."""
         try:
-            # Parse raw JSON and validate against the Pydantic model manually
+            # Parse and validate against the Pydantic model manually
             # so we can return clean error messages instead of raw 422s.
             raw_body = await request.json()
             from pydantic import ValidationError
@@ -7222,11 +9407,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/import: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/import")
 
     @app.get(
         "/v1/default/banks/{bank_id}/export",
@@ -7236,6 +9417,7 @@ def _register_routes(app: FastAPI):
         "The exported manifest can be imported into another bank to replicate the setup.",
         operation_id="export_bank_template",
         tags=["Bank Templates"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_export_bank_template(
         bank_id: str,
@@ -7244,26 +9426,37 @@ def _register_routes(app: FastAPI):
         """Export a bank's config and mental models as a template manifest."""
         try:
             # Read endpoint: do not auto-create on missing bank.
-            profile = await app.state.memory.get_bank_profile(
-                bank_id, request_context=request_context, create_if_missing=False
-            )
+            profile = await app.state.memory.get_bank_profile(bank_id, request_context=request_context)
             if profile is None:
                 raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' not found")
+            # The template carries the bank's whole config: an admin export, not narrowed
+            # to a tag scope, so scoped callers are refused like the full bank export.
+            await app.state.memory._refuse_bank_wide_if_scoped(bank_id, request_context, "export the bank template")
 
             # Get bank-specific config overrides (not the fully resolved config,
             # so the template only contains what was explicitly set on this bank)
             await app.state.memory._authenticate_tenant(request_context)
-            bank_overrides = await app.state.memory._config_resolver._load_bank_config(bank_id)
+            # Fresh, not cached: this exports what is stored ON the bank, and a template taken
+            # right after a config edit must not carry the values that edit replaced.
+            bank_overrides = await app.state.memory._config_resolver._load_bank_config(bank_id, cached=False)
 
-            # Filter to only BankTemplateConfig fields (exclude credentials, static fields)
-            template_config_fields = set(BankTemplateConfig.model_fields.keys())
-            filtered_overrides = {k: v for k, v in bank_overrides.items() if k in template_config_fields}
-            bank_config = BankTemplateConfig(**filtered_overrides) if filtered_overrides else None
+            bank_config = _bank_template_config_from_overrides(bank_overrides)
 
             # Get mental models (limit=None — an export that stopped at the
-            # default page size would silently drop the rest of the bank)
+            # default page size would silently drop the rest of the bank).
+            # detail="config" because a template carries how a model is built,
+            # never what it currently says: the loop below reads source_query,
+            # tags, max_tokens and trigger and nothing else. Asking for content
+            # would pull every model's synthesized body across the wire, and
+            # report a read of it, for a field this endpoint discards.
+            # Pages are left out: a template carries no pages, and their
+            # models would come back on import as standalone mental models.
             mental_models_raw = await app.state.memory.list_mental_models(
-                bank_id=bank_id, limit=None, request_context=request_context
+                bank_id=bank_id,
+                limit=None,
+                detail="config",
+                exclude_pages=True,
+                request_context=request_context,
             )
             template_mental_models: list[BankTemplateMentalModel] = []
             for mm in mental_models_raw.items:
@@ -7307,11 +9500,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/export: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/export")
 
     # =====================================================================
     # Document Transfer (Export / Import between banks — no LLM re-extraction)
@@ -7359,15 +9548,24 @@ def _register_routes(app: FastAPI):
         "GET /v1/default/banks/{bank_id}/operations/{operation_id}. On completion the operation's result_metadata "
         "carries download_url (fetch the ZIP from GET /v1/default/files/download/{key}), storage_key, byte_size, "
         "and filename. Pass document_id query params to export specific documents, or omit to export the whole "
-        "bank; include_observations=true also carries consolidated observations (whole-bank export only).",
+        "bank; include_observations=true carries consolidated observations and include_knowledge_base=true carries "
+        "Mental Models plus Pages (all whole-bank export only).",
         operation_id="export_documents",
         tags=["Document Transfer"],
+        # Superseded by POST /v1/default/banks/{bank_id}/transfer/export, which
+        # carries the same document subsets plus the bank's own config and
+        # history. Kept working unchanged for existing callers.
+        deprecated=True,
     )
     async def api_export_documents(
         bank_id: str,
         document_id: list[str] | None = Query(default=None, description="Document id(s) to export; omit for all"),
         include_observations: bool = Query(
             default=False, description="Also export consolidated observations (restored on import; whole-bank only)"
+        ),
+        include_knowledge_base: bool = Query(
+            default=False,
+            description="Also export Mental Models and Pages (restored on import; whole-bank only)",
         ),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -7379,9 +9577,7 @@ def _register_routes(app: FastAPI):
                     detail="Document export API is disabled. "
                     "Set HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API=true to enable.",
                 )
-            profile = await app.state.memory.get_bank_profile(
-                bank_id, request_context=request_context, create_if_missing=False
-            )
+            profile = await app.state.memory.get_bank_profile(bank_id, request_context=request_context)
             if profile is None:
                 raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' not found")
 
@@ -7391,6 +9587,7 @@ def _register_routes(app: FastAPI):
                     request_context,
                     list(document_id) if document_id else None,
                     include_observations=include_observations,
+                    include_knowledge_base=include_knowledge_base,
                 )
             except ValueError as e:
                 # e.g. include_observations combined with a document_id subset.
@@ -7401,12 +9598,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            logger.error(
-                f"Error in POST /v1/default/banks/{bank_id}/document-transfer/export: {traceback.format_exc()}"
-            )
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/document-transfer/export")
 
     @app.post(
         "/v1/default/banks/{bank_id}/document-transfer",
@@ -7420,6 +9612,10 @@ def _register_routes(app: FastAPI):
         "result_metadata. Use on_conflict to control existing document ids: skip (default), replace, or new-id.",
         operation_id="import_documents",
         tags=["Document Transfer"],
+        # Superseded by POST /v1/default/banks/{bank_id}/transfer/import with
+        # mode=merge, which is this endpoint's behaviour under the unified
+        # vocabulary. Kept working unchanged for existing callers.
+        deprecated=True,
     )
     @audited("import_documents", request_param=None)
     async def api_import_documents(
@@ -7440,10 +9636,10 @@ def _register_routes(app: FastAPI):
                 raise HTTPException(
                     status_code=400, detail=f"Invalid on_conflict '{on_conflict}' (expected skip|replace|new-id)"
                 )
-            archive_bytes = await file.read()
             try:
+                # The upload's spooled file, not its bytes: the archive is read entry by entry.
                 submission = await app.state.memory.import_documents_async(
-                    bank_id, archive_bytes, request_context, on_conflict
+                    bank_id, file.file, request_context, on_conflict
                 )
             except ValueError as e:
                 # Invalid archive / unsupported schema version — fail fast.
@@ -7454,10 +9650,356 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/document-transfer")
 
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/document-transfer: {traceback.format_exc()}")
-            raise HTTPException(status_code=500, detail=str(e))
+    # =====================================================================
+    # Bank Transfer (unified export / import)
+    # =====================================================================
+    #
+    # One archive format and one vocabulary for every transfer: what used to be
+    # the document-transfer pair plus the admin-only `hindsight-admin export-bank`
+    # / `import-bank`. Three booleans choose what travels:
+    #
+    #   include_data        documents, facts, observations, entities and links,
+    #                       attachments (bytes included), the curation archive,
+    #                       the operations log, the maintenance queues, and what
+    #                       the bank synthesized from all of it: mental models,
+    #                       their refresh history and the page tree
+    #   include_bank_config the bank row (per-bank config), directives, webhooks
+    #   include_history     audit_log and llm_requests
+    #
+    # Mental models and pages are data, not configuration: their
+    # evidence cites memory units by id, so they are only coherent alongside the
+    # facts they were derived from.
+    #
+    # The older endpoints stay, and keep their exact request and response shapes.
+
+    @app.post(
+        "/v1/default/banks/{bank_id}/transfer/export",
+        response_model=BankTransferSubmitResponse,
+        status_code=202,
+        summary="Export a bank (async)",
+        description="Submit an async export of a bank as a transfer ZIP archive. Three flags choose what the "
+        "archive carries: include_data (documents, facts, observations, attachments and their bytes, the "
+        "curation archive, the operations log and the maintenance queues), include_bank_config (bank config, "
+        "mental models and their history, pages), include_bank_config (the bank's config "
+        "overrides, directives and webhooks) and include_history "
+        "(audit_log, llm_requests). Embeddings and database ids are never carried — importing re-embeds with "
+        "the target bank's model and re-resolves entities, so an archive moves between instances configured "
+        "with different embedding models. Returns an operation_id; poll "
+        "GET /v1/default/banks/{bank_id}/operations/{operation_id}, then fetch the archive from the "
+        "download_url in its result_metadata. Pass document_id to export specific documents instead of the "
+        "whole bank (a document subset carries no bank-level sections).",
+        operation_id="export_bank_transfer",
+        tags=["Bank Transfer"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_bank_transfer_export(
+        bank_id: str,
+        include_data: bool = Query(default=True, description="Carry the memories and everything backing them"),
+        include_bank_config: bool = Query(
+            default=True, description="Carry the bank's config overrides, directives and webhooks"
+        ),
+        include_history: bool = Query(default=False, description="Carry audit_log and llm_requests"),
+        document_id: list[str] | None = Query(default=None, description="Document id(s); omit for the whole bank"),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Submit an async bank export."""
+        try:
+            if not get_config().enable_document_export_api:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Bank export API is disabled. Set HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API=true to enable.",
+                )
+            if not (include_data or include_bank_config or include_history):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Nothing to export: set at least one of include_data, include_bank_config, include_history",
+                )
+            profile = await app.state.memory.get_bank_profile(bank_id, request_context=request_context)
+            if profile is None:
+                raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' not found")
+
+            from hindsight_api.engine.transfer import TransferScope
+
+            try:
+                if document_id:
+                    # A subset of documents is not a bank: the bank-level sections
+                    # describe the whole of it, and observations can span documents
+                    # outside the subset.
+                    if include_bank_config or include_history:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="include_bank_config and include_history are only supported for a whole-bank "
+                            "export (omit document_id)",
+                        )
+                    submission = await app.state.memory.submit_export_documents_async(
+                        bank_id,
+                        request_context,
+                        list(document_id),
+                    )
+                else:
+                    submission = await app.state.memory.submit_bank_export_async(
+                        bank_id,
+                        request_context,
+                        scope=TransferScope(
+                            data=include_data,
+                            bank_config=include_bank_config,
+                            history=include_history,
+                        ),
+                    )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            return BankTransferSubmitResponse(operation_id=submission["operation_id"])
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/transfer/export")
+
+    @app.post(
+        "/v1/default/banks/{bank_id}/transfer/import",
+        response_model=BankTransferSubmitResponse,
+        status_code=202,
+        summary="Import a bank (async)",
+        description="Submit a transfer archive (produced by the export endpoint) for import. Runs as a "
+        "background operation: facts are re-embedded with the target bank's embedding model and entities are "
+        "re-resolved — no LLM extraction, so the import costs no tokens and invents no new facts.\n\n"
+        "Two modes. `restore` (default) writes a whole bank into target_bank_id, which must NOT already exist "
+        "— it restores a bank rather than merging into one, and is how a bank is moved between instances or "
+        "copied under a new id. `merge` folds an archive's documents into this bank, with document_conflict "
+        "deciding what happens to ids that already exist (skip, replace, new-id).\n\n"
+        "The include flags narrow what is restored to a subset of what the archive holds; they cannot add "
+        "what the producer did not export. Returns an operation_id; poll "
+        "GET /v1/default/banks/{bank_id}/operations/{operation_id} for status and per-component counts. The "
+        "operation is recorded against {bank_id} even in restore mode, because the target bank does not exist "
+        "yet.",
+        operation_id="import_bank_transfer",
+        tags=["Bank Transfer"],
+    )
+    @audited("import_bank_transfer", request_param=None)
+    async def api_bank_transfer_import(
+        bank_id: str,
+        file: UploadFile = File(..., description="Transfer ZIP archive"),
+        mode: str = Query(default="restore", description="restore (into a fresh bank) | merge (into this bank)"),
+        target_bank_id: str | None = Query(
+            default=None, description="restore mode: the bank to create; defaults to the archive's source bank"
+        ),
+        document_conflict: str = Query(default="skip", description="merge mode: skip | replace | new-id"),
+        # Optional rather than defaulted, so "not passed" is distinguishable from
+        # "passed the default": merge mode takes documents only, and accepting a
+        # scope flag there would silently do nothing (rejected below instead).
+        include_data: bool | None = Query(
+            default=None, description="restore mode: carry the memories and everything backing them (default true)"
+        ),
+        include_bank_config: bool | None = Query(
+            default=None,
+            description="restore mode: restore the bank's config overrides, directives and webhooks (default true)",
+        ),
+        include_history: bool | None = Query(
+            default=None, description="restore mode: carry audit_log and llm_requests (default false)"
+        ),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Submit a transfer archive for async import."""
+        try:
+            if not get_config().enable_document_import_api:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Bank import API is disabled. Set HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API=true to enable.",
+                )
+            if mode not in ("restore", "merge"):
+                raise HTTPException(status_code=400, detail=f"Invalid mode '{mode}' (expected restore|merge)")
+            if document_conflict not in ("skip", "replace", "new-id"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid document_conflict '{document_conflict}' (expected skip|replace|new-id)",
+                )
+            # The upload's spooled file, not its bytes: the archive is read entry by entry.
+            archive = file.file
+
+            from hindsight_api.engine.transfer import TransferScope
+
+            try:
+                if mode == "merge":
+                    if target_bank_id:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="target_bank_id is only valid in restore mode; merge imports into {bank_id}",
+                        )
+                    # A merge takes the archive's documents and nothing else, so a
+                    # scope flag here would be accepted and then do nothing —
+                    # refuse it rather than quietly ignore a caller who asked for
+                    # the bank's config.
+                    if include_data is not None or include_bank_config is not None or include_history is not None:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="include_data / include_bank_config / include_history apply to mode=restore; "
+                            "a merge imports the archive's documents only",
+                        )
+                    submission = await app.state.memory.import_documents_async(
+                        bank_id, archive, request_context, document_conflict
+                    )
+                else:
+                    submission = await app.state.memory.submit_bank_import_async(
+                        bank_id,
+                        archive,
+                        request_context,
+                        target_bank_id=target_bank_id,
+                        scope=TransferScope(
+                            data=True if include_data is None else include_data,
+                            bank_config=True if include_bank_config is None else include_bank_config,
+                            history=False if include_history is None else include_history,
+                        ),
+                    )
+            except ValueError as e:
+                # Invalid archive, unsupported schema version, or a target bank
+                # that already exists — all caller errors.
+                raise HTTPException(status_code=400, detail=str(e))
+            return BankTransferSubmitResponse(operation_id=submission["operation_id"])
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/transfer/import")
+
+    @app.post(
+        "/v1/default/banks/{bank_id}/clone",
+        response_model=BankTransferSubmitResponse,
+        status_code=202,
+        summary="Clone a bank (async)",
+        description="Copy this bank into a new one, in a single call. The clone starts with the source's "
+        "memories as they are at clone time and evolves independently from then on: later retains, "
+        "consolidation and edits on either bank leave the other alone.\n\n"
+        "This is the export and import above run back to back on this instance, so nothing is re-extracted "
+        "and no LLM is called — facts are re-embedded and entities re-resolved, exactly as a restore does. "
+        "The same three flags choose what the clone inherits: include_data (documents, facts, observations, "
+        "attachments, the curation archive, the operations log, and the mental models and pages "
+        "synthesized from them), include_bank_config (the bank's config overrides, directives and "
+        "**webhooks**) and include_history (audit_log, llm_requests).\n\n"
+        "Note the webhooks: they travel with the bank's configuration, so a clone made with the default "
+        "flags will call the source's webhook endpoints. Pass include_bank_config=false, or delete them on "
+        "the clone, when they point at a per-bank consumer.\n\n"
+        "target_bank_id must not already exist. Returns an operation_id, recorded against the source bank "
+        "(the target does not exist yet); poll GET /v1/default/banks/{bank_id}/operations/{operation_id} for "
+        "status and the per-component counts.",
+        operation_id="clone_bank",
+        tags=["Bank Transfer"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    @audited("clone_bank", request_param=None)
+    async def api_clone_bank(
+        bank_id: str,
+        target_bank_id: str = Query(..., description="Bank to create; must not already exist"),
+        include_data: bool = Query(
+            default=True,
+            description="Copy the memories, what backs them, and the mental models and pages synthesized from them",
+        ),
+        include_bank_config: bool = Query(
+            default=True, description="Copy the bank's config overrides, directives and webhooks"
+        ),
+        include_history: bool = Query(default=False, description="Copy audit_log and llm_requests"),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Submit an async clone of a bank."""
+        try:
+            # A clone is an export and an import, so it is gated on both flags: with
+            # either half disabled the operator has turned off bulk bank copying.
+            config = get_config()
+            if not (config.enable_document_export_api and config.enable_document_import_api):
+                raise HTTPException(
+                    status_code=404,
+                    detail="Bank clone API is disabled. It requires both "
+                    "HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API and HINDSIGHT_API_ENABLE_DOCUMENT_IMPORT_API.",
+                )
+            if not (include_data or include_bank_config or include_history):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Nothing to clone: set at least one of include_data, include_bank_config, include_history",
+                )
+            profile = await app.state.memory.get_bank_profile(bank_id, request_context=request_context)
+            if profile is None:
+                raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' not found")
+
+            from hindsight_api.engine.transfer import TransferScope
+
+            try:
+                submission = await app.state.memory.submit_bank_clone_async(
+                    bank_id,
+                    target_bank_id,
+                    request_context,
+                    scope=TransferScope(
+                        data=include_data,
+                        bank_config=include_bank_config,
+                        history=include_history,
+                    ),
+                )
+            except ValueError as e:
+                # Target already exists, an invalid bank id, or cloning onto itself.
+                raise HTTPException(status_code=400, detail=str(e))
+            return BankTransferSubmitResponse(operation_id=submission["operation_id"])
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/clone")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/attachments/{attachment_id}",
+        summary="Fetch an attachment retained inline with a document",
+        description="Serve the bytes of an attachment retained as inline content. The id is the one "
+        "inside a placeholder token, and is returned on `attachments[].url` by recall and by the "
+        "document/chunk/memory reads — so an agent can show or reason over the original behind an "
+        "attachment-derived fact.\n\n"
+        "Bytes are served with the Content-Type the caller declared at retain. Access is authorized "
+        "against the bank; a missing attachment and an invisible bank both return 404, so the endpoint "
+        "cannot be used to probe what a bank holds.",
+        operation_id="get_bank_attachment",
+        tags=["Memory"],
+        # An explicit response_class stops FastAPI adding its default
+        # application/json media type next to the binary one, which made the
+        # generated clients decode the bytes as JSON text (#4292).
+        response_class=Response,
+        responses={200: {"content": {"application/octet-stream": _BINARY_SCHEMA}, "description": "Attachment bytes"}},
+    )
+    async def api_get_bank_attachment(
+        bank_id: str,
+        attachment_id: str,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Serve one of a bank's retained inline attachments."""
+
+        try:
+            attachment = await app.state.memory.retrieve_bank_attachment(bank_id, attachment_id, request_context)
+            if attachment is None:
+                raise HTTPException(status_code=404, detail="Attachment not found")
+            return Response(
+                content=attachment.data,
+                media_type=attachment.media_type,
+                headers={
+                    # Content-addressed: the bytes at this URL can never change, so
+                    # it is safe to cache indefinitely. Private, because the URL is
+                    # only meaningful with the bank's credentials.
+                    "Cache-Control": "private, max-age=31536000, immutable",
+                    # Serve exactly what the caller declared, and nothing else: the
+                    # accepted-type list is deliberately open, so a browser must not
+                    # be free to sniff a stored file into some *other* type. Note
+                    # the bytes are still served inline under their own declared
+                    # type — a bank writer who stores active content (SVG, HTML) can
+                    # have it execute in this origin, which is accepted here because
+                    # bank writers are trusted.
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/attachments/{attachment_id}")
 
     @app.get(
         "/v1/default/files/download/{key:path}",
@@ -7467,14 +10009,14 @@ def _register_routes(app: FastAPI):
         "download_url). Access is authorized against the bank the key belongs to.",
         operation_id="download_file",
         tags=["Document Transfer"],
-        responses={200: {"content": {"application/zip": {}}, "description": "Stored file"}},
+        response_class=Response,
+        responses={200: {"content": {"application/zip": _BINARY_SCHEMA}, "description": "Stored file"}},
     )
     async def api_download_file(
         key: str,
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Download a bank-scoped stored file (export archive) by storage key."""
-        from fastapi.responses import Response
 
         try:
             if not get_config().enable_document_export_api:
@@ -7484,34 +10026,41 @@ def _register_routes(app: FastAPI):
                     "Set HINDSIGHT_API_ENABLE_DOCUMENT_EXPORT_API=true to enable.",
                 )
             # Only bank-scoped keys are downloadable. Parse the bank id out of the
-            # "banks/{bank_id}/..." key (request validation, so it belongs here); the
-            # engine method then authorizes the caller against that bank and retrieves
-            # the file, so a caller can't fetch another tenant's or bank's archive
-            # (IDOR guard). The unguessable uuid in the key is defence in depth, not
-            # the access control.
+            # "tenants/{schema}/banks/{bank_id}/..." key — or the "banks/{bank_id}/..."
+            # layout written before keys carried the tenant (request validation, so it
+            # belongs here); the engine method then authorizes the caller against that
+            # bank, in their own tenant, and retrieves the file, so a caller can't fetch
+            # another tenant's or bank's archive (IDOR guard). The unguessable uuid in
+            # the key is defence in depth, not the access control.
             parts = key.split("/")
-            if ".." in parts or len(parts) < 2 or parts[0] != "banks" or not parts[1]:
+            if ".." in parts:
                 raise HTTPException(status_code=404, detail="File not found")
-            bank_id = parts[1]
-
-            data = await app.state.memory.retrieve_bank_file(bank_id, key, request_context)
-            if data is None:
+            if len(parts) > 4 and parts[0] == "tenants" and parts[2] == "banks" and parts[3]:
+                bank_id = unquote(parts[3])
+            elif len(parts) > 2 and parts[0] == "banks" and parts[1]:
+                bank_id = parts[1]
+            else:
                 raise HTTPException(status_code=404, detail="File not found")
 
-            return Response(
-                content=data,
+            file_info = await app.state.memory.retrieve_bank_file_stream(bank_id, key, request_context)
+            if file_info is None:
+                raise HTTPException(status_code=404, detail="File not found")
+
+            headers = {"Content-Disposition": content_disposition("attachment", f"{bank_id}-documents.zip")}
+            if file_info.size is not None:
+                headers["Content-Length"] = str(file_info.size)
+
+            return StreamingResponse(
+                file_info.stream,
                 media_type="application/zip",
-                headers={"Content-Disposition": f'attachment; filename="{bank_id}-documents.zip"'},
+                headers=headers,
             )
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            logger.error(f"Error in GET /v1/default/files/download/{key}: {traceback.format_exc()}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/files/download/{key}")
 
     @app.get(
         "/v1/bank-template-schema",
@@ -7548,11 +10097,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in DELETE /v1/default/banks/{bank_id}/observations: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/observations")
 
     @app.get(
         "/v1/default/banks/{bank_id}/observations/scopes",
@@ -7563,25 +10108,69 @@ def _register_routes(app: FastAPI):
             "under a scope: the exact set of tags it was consolidated with. Returns every distinct "
             "scope (tag order normalized) with the number of observations in it; the empty tag list "
             "is the global/untagged scope. Use a returned scope with the graph endpoint "
-            "(tags=<scope> & tags_match=exact) to filter observations to exactly that scope."
+            "(tags=<scope> & tags_match=exact) to filter observations to exactly that scope. "
+            "Paged: `total` reports every distinct scope in the bank."
         ),
         operation_id="list_observation_scopes",
         tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
-    async def api_list_observation_scopes(bank_id: str, request_context: RequestContext = Depends(get_request_context)):
+    async def api_list_observation_scopes(
+        bank_id: str,
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of scopes to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
+        offset: int = Query(default=0, ge=0, description="Offset for pagination"),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
         """List the distinct observation scopes (exact tag sets) for a bank."""
         try:
-            return await app.state.memory.list_observation_scopes(bank_id, request_context=request_context)
+            return await app.state.memory.list_observation_scopes(
+                bank_id, limit=limit, offset=offset, request_context=request_context
+            )
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/observations/scopes")
 
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/observations/scopes: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.post(
+        "/v1/default/banks/{bank_id}/consolidation-strategies/preview",
+        response_model=ConsolidationStrategiesPreview,
+        summary="Preview consolidation strategies",
+        description=(
+            "Report which of the bank's existing observation scopes each consolidation strategy would "
+            "apply to, for a draft `consolidation_strategies` value (nothing is saved). Uses the same "
+            "matching and first-strategy-wins rule as consolidation. Scans up to 10,000 distinct scopes; "
+            "`complete` is false beyond that and the counts are lower bounds. Scopes with no observations "
+            "yet do not exist and are not counted."
+        ),
+        operation_id="preview_consolidation_strategies",
+        tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_preview_consolidation_strategies(
+        bank_id: str,
+        request: ConsolidationStrategiesPreviewRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Preview a draft consolidation_strategies value against existing scopes."""
+        try:
+            return await app.state.memory.preview_consolidation_strategies(
+                bank_id,
+                [strategy.model_dump() for strategy in request.strategies],
+                sample_limit=request.sample_limit,
+                request_context=request_context,
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/consolidation-strategies/preview")
 
     @app.post(
         "/v1/default/banks/{bank_id}/consolidation/recover",
@@ -7606,11 +10195,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/consolidation/recover: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/consolidation/recover")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/memories/{memory_id}/observations",
@@ -7638,33 +10223,32 @@ def _register_routes(app: FastAPI):
             return ClearMemoryObservationsResponse(deleted_count=result["deleted_count"])
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(
-                f"Error in DELETE /v1/default/banks/{bank_id}/memories/{memory_id}/observations: {error_detail}"
-            )
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/memories/{memory_id}/observations")
 
     @app.get(
         "/v1/default/banks/{bank_id}/config",
         response_model=BankConfigResponse,
         summary="Get bank configuration",
         description="Get fully resolved configuration for a bank including all hierarchical overrides (global → tenant → bank). "
-        "The 'config' field contains all resolved config values. The 'overrides' field shows only bank-specific overrides.",
+        "The 'config' field contains all resolved config values. The 'overrides' field shows only bank-specific overrides. "
+        "Always available: HINDSIGHT_API_ENABLE_BANK_CONFIG_API gates only the write operations on this resource.",
         operation_id="get_bank_config",
         tags=["Banks"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_get_bank_config(bank_id: str, request_context: RequestContext = Depends(get_request_context)):
-        """Get configuration for a bank with all hierarchical overrides applied."""
-        if not get_config().enable_bank_config_api:
-            raise HTTPException(
-                status_code=404,
-                detail="Bank configuration API is disabled. Set HINDSIGHT_API_ENABLE_BANK_CONFIG_API=true to re-enable.",
-            )
+        """Get configuration for a bank with all hierarchical overrides applied.
+
+        Deliberately not gated on ``enable_bank_config_api``: that flag exists to stop
+        clients *changing* per-bank configuration, and a bank must always be able to
+        read its own resolved settings — it is the only surface exposing disposition
+        traits and the reflect mission since the profile endpoints were retired.
+        """
         try:
             state = await app.state.memory.get_bank_config(bank_id, request_context=request_context)
             return BankConfigResponse(bank_id=bank_id, config=state.config, overrides=state.overrides)
@@ -7673,11 +10257,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/config: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/config")
 
     @app.patch(
         "/v1/default/banks/{bank_id}/config",
@@ -7714,11 +10294,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in PATCH /v1/default/banks/{bank_id}/config: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/config")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/config",
@@ -7745,11 +10321,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in DELETE /v1/default/banks/{bank_id}/config: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/config")
 
     @app.post(
         "/v1/default/banks/{bank_id}/consolidate",
@@ -7772,6 +10344,7 @@ def _register_routes(app: FastAPI):
                 bank_id=bank_id,
                 request_context=request_context,
                 observation_scopes=observation_scopes,
+                caller_requested=True,
             )
             return ConsolidationResponse(
                 operation_id=result["operation_id"],
@@ -7782,11 +10355,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/consolidate: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/consolidate")
 
     # =========================================================================
     # Webhook Endpoints
@@ -7809,6 +10378,13 @@ def _register_routes(app: FastAPI):
             validate_url_syntax(url, allowlist)
         except WebhookURLError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    def _parse_webhook_id(webhook_id: str) -> uuid.UUID:
+        """Parse a webhook path parameter without turning client input into a 500."""
+        try:
+            return uuid.UUID(webhook_id)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid webhook ID") from None
 
     @app.post(
         "/v1/default/banks/{bank_id}/webhooks",
@@ -7864,31 +10440,39 @@ def _register_routes(app: FastAPI):
                 if hasattr(row["updated_at"], "isoformat")
                 else str(row["updated_at"]),
             )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in POST /v1/default/banks/{bank_id}/webhooks: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/webhooks")
 
     @app.get(
         "/v1/default/banks/{bank_id}/webhooks",
         response_model=WebhookListResponse,
         summary="List webhooks",
-        description="List all webhooks registered for a bank.",
+        description="List the webhooks registered for a bank, oldest first. "
+        "Paged: `total` reports every webhook on the bank.",
         operation_id="list_webhooks",
         tags=["Webhooks"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list_webhooks(
         bank_id: str,
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of webhooks to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
+        offset: int = Query(default=0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """List webhooks for a bank."""
         try:
-            rows = await app.state.memory.list_webhooks(
+            data = await app.state.memory.list_webhooks(
                 bank_id,
+                limit=limit,
+                offset=offset,
                 request_context=request_context,
             )
 
@@ -7917,15 +10501,18 @@ def _register_routes(app: FastAPI):
                     else str(row["updated_at"]),
                 )
 
-            return WebhookListResponse(items=[_parse_webhook_row(row) for row in rows])
+            return WebhookListResponse(
+                items=[_parse_webhook_row(row) for row in data["items"]],
+                total=data["total"],
+                limit=data["limit"],
+                offset=data["offset"],
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/webhooks: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/webhooks")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/webhooks/{webhook_id}",
@@ -7945,20 +10532,18 @@ def _register_routes(app: FastAPI):
         try:
             deleted = await app.state.memory.delete_webhook(
                 bank_id,
-                uuid.UUID(webhook_id),
+                _parse_webhook_id(webhook_id),
                 request_context=request_context,
             )
             if not deleted:
                 raise HTTPException(status_code=404, detail="Webhook not found")
             return DeleteResponse(success=True)
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in DELETE /v1/default/banks/{bank_id}/webhooks/{webhook_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"DELETE /v1/default/banks/{bank_id}/webhooks/{webhook_id}")
 
     @app.patch(
         "/v1/default/banks/{bank_id}/webhooks/{webhook_id}",
@@ -7978,7 +10563,8 @@ def _register_routes(app: FastAPI):
         """Update a webhook's fields (PATCH semantics — only sent fields are updated)."""
         try:
             set_clauses: list[str] = []
-            params: list = [uuid.UUID(webhook_id), bank_id]
+            parsed_webhook_id = _parse_webhook_id(webhook_id)
+            params: list = [parsed_webhook_id, bank_id]
 
             fields = request.model_fields_set
             if "url" in fields:
@@ -8003,7 +10589,7 @@ def _register_routes(app: FastAPI):
 
             row = await app.state.memory.update_webhook(
                 bank_id,
-                uuid.UUID(webhook_id),
+                parsed_webhook_id,
                 set_clauses=set_clauses,
                 params=params,
                 request_context=request_context,
@@ -8035,14 +10621,12 @@ def _register_routes(app: FastAPI):
                 if hasattr(row["updated_at"], "isoformat")
                 else str(row["updated_at"]),
             )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in PATCH /v1/default/banks/{bank_id}/webhooks/{webhook_id}: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/webhooks/{webhook_id}")
 
     @app.get(
         "/v1/default/banks/{bank_id}/webhooks/{webhook_id}/deliveries",
@@ -8055,7 +10639,11 @@ def _register_routes(app: FastAPI):
     async def api_list_webhook_deliveries(
         bank_id: str,
         webhook_id: str,
-        limit: int = Query(default=50, le=200, description="Maximum number of deliveries to return"),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of deliveries to return. Values above 200 are trimmed to 200."),
+            trim_to(200),
+        ] = 50,
         cursor: str | None = Query(default=None, description="Pagination cursor (created_at of last item)"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -8064,7 +10652,7 @@ def _register_routes(app: FastAPI):
             try:
                 rows = await app.state.memory.list_webhook_deliveries(
                     bank_id,
-                    uuid.UUID(webhook_id),
+                    _parse_webhook_id(webhook_id),
                     limit=limit,
                     cursor=cursor,
                     request_context=request_context,
@@ -8083,14 +10671,12 @@ def _register_routes(app: FastAPI):
                 ],
                 next_cursor=next_cursor,
             )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in GET /v1/default/banks/{bank_id}/webhooks/{webhook_id}/deliveries: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/webhooks/{webhook_id}/deliveries")
 
     @app.post(
         "/v1/default/banks/{bank_id}/memories",
@@ -8121,20 +10707,101 @@ def _register_routes(app: FastAPI):
     async def api_retain(
         bank_id: str,
         request: RetainRequest,
+        http_request: Request,
         request_context: RequestContext = Depends(get_request_context),
         _precheck: None = Depends(precheck_for(PrecheckOperation.RETAIN)),
+        _admit: None = Depends(admit_for(PrecheckOperation.RETAIN)),
     ):
         """Retain memories with optional async processing."""
         metrics = get_metrics_collector()
 
         try:
+            # Flatten any multimodal item to canonical placeholder text, and commit
+            # its images to content-addressed storage, BEFORE anything is submitted.
+            # Downstream — sync or async, the operations payload, every retry — then
+            # carries text only; raw screenshot bytes never enter the pipeline.
+            config = get_config()
+            # A document may re-reference its own attachments. Editing an article's
+            # wording in the control plane re-sends `original_text` as a plain
+            # string, placeholders and all; without this that edit would scrub them
+            # and silently delete every screenshot in the article. Only paid for
+            # when the caller actually wrote something placeholder-shaped.
+            allowed_by_document: dict[str, set[str]] = {}
+            names_by_document: dict[str, dict[str, str]] = {}
+            revisited = {
+                item.document_id
+                for item in request.items
+                if item.document_id and isinstance(item.content, str) and contains_placeholder_like(item.content)
+            }
+            if revisited:
+                existing = await app.state.memory.attachments_for_documents(bank_id, sorted(revisited), request_context)
+                allowed_by_document = {
+                    document_id: {record.short_id for record in records} for document_id, records in existing.items()
+                }
+                # The names those attachments already have. The edit re-sends only placeholders,
+                # so without these a store-owned document -- whose record's names are replaced on
+                # every write -- would lose them. A SQL bank merges the same names back itself.
+                names_by_document = {
+                    document_id: {record.short_id: record.filename for record in records if record.filename}
+                    for document_id, records in existing.items()
+                }
+
+            canonical_contents = [
+                canonicalize_item_content(
+                    item.content,
+                    item_index=index,
+                    config=config,
+                    allowed_attachment_ids=allowed_by_document.get(item.document_id or ""),
+                )
+                for index, item in enumerate(request.items)
+            ]
+            # The document each item's attachments belong to, decided here rather
+            # than inside the retain: an attachment is stored under its document's
+            # key, so the document needs an id before its bytes are written. The
+            # retain then uses the id chosen here instead of minting its own — the
+            # same thing the file-retain route does. Only an item that carries
+            # attachments needs one; the rest keep the behaviour they had.
+            item_document_ids = [
+                item.document_id or (f"retain_{uuid.uuid4()}" if canonical.attachments else None)
+                for item, canonical in zip(request.items, canonical_contents, strict=True)
+            ]
+            attachments_by_document: dict[str, list] = {}
+            for item_document_id, canonical in zip(item_document_ids, canonical_contents, strict=True):
+                if item_document_id and canonical.attachments:
+                    attachments_by_document.setdefault(item_document_id, []).extend(canonical.attachments)
+            # Short ids per document, for whatever this request actually wrote — what a
+            # refusal below has to take back out, as opposed to what the document already had.
+            ingress_attachments = await app.state.memory.store_retain_attachments(
+                bank_id, attachments_by_document, request_context
+            )
+
             # Group items by strategy
             strategy_groups: dict[str | None, list[dict]] = {}
-            for item in request.items:
+            for item, canonical, item_document_id in zip(
+                request.items, canonical_contents, item_document_ids, strict=True
+            ):
                 effective = item.strategy
                 if effective not in strategy_groups:
                     strategy_groups[effective] = []
-                content_dict: dict = {"content": item.content}
+                content_dict: dict = {"content": canonical.text}
+                # The names this item gave its attachments, recorded against the
+                # document rather than the blob — the same bytes can be attached
+                # under a different name elsewhere, and the blob row is written
+                # once, for whichever document got there first.
+                item_filenames = {
+                    short_attachment_id(attachment.attachment_hash): attachment.filename
+                    for attachment in canonical.attachments
+                    if attachment.filename
+                }
+                kept_names = names_by_document.get(item.document_id or "")
+                if kept_names:
+                    referenced = set(iter_placeholder_ids(canonical.text))
+                    item_filenames = {
+                        **{short_id: name for short_id, name in kept_names.items() if short_id in referenced},
+                        **item_filenames,
+                    }
+                if item_filenames:
+                    content_dict["attachment_filenames"] = item_filenames
                 if item.timestamp == "unset":
                     content_dict["event_date"] = None
                 elif item.timestamp:
@@ -8143,8 +10810,8 @@ def _register_routes(app: FastAPI):
                     content_dict["context"] = item.context
                 if item.metadata:
                     content_dict["metadata"] = item.metadata
-                if item.document_id:
-                    content_dict["document_id"] = item.document_id
+                if item_document_id:
+                    content_dict["document_id"] = item_document_id
                 if item.entities:
                     content_dict["entities"] = [{"text": e.text, "type": e.type or "CONCEPT"} for e in item.entities]
                     content_dict["resolve_entities"] = item.resolve_entities
@@ -8154,6 +10821,12 @@ def _register_routes(app: FastAPI):
                     content_dict["observation_scopes"] = item.observation_scopes
                 if item.update_mode is not None:
                     content_dict["update_mode"] = item.update_mode
+                # Carried on the item, not just used as the grouping key: reprocess
+                # rebuilds its retain call from retain_params, so a strategy that
+                # never reaches the content dict never reaches retain_params either
+                # — and the reprocess silently re-extracts under the bank default.
+                if item.strategy:
+                    content_dict["strategy"] = item.strategy
                 strategy_groups[effective].append(content_dict)
 
             if request.async_:
@@ -8173,6 +10846,7 @@ def _register_routes(app: FastAPI):
                         strategy=group_strategy,
                         request_context=request_context,
                         operation_id=request.operation_id,
+                        ingress_attachments=ingress_attachments,
                     )
                     all_operation_ids.append(result["operation_id"])
                     total_items_count += result["items_count"]
@@ -8188,9 +10862,6 @@ def _register_routes(app: FastAPI):
                 )
             else:
                 # Check if batch API is enabled - if so, require async mode
-                from hindsight_api.config import get_config
-
-                config = get_config()
                 if config.retain_batch_enabled:
                     raise HTTPException(
                         status_code=400,
@@ -8204,16 +10875,22 @@ def _register_routes(app: FastAPI):
 
                 # Synchronous processing: one batch per strategy group, aggregate results
                 total_items_count = 0
-                total_usage = TokenUsage(input_tokens=0, output_tokens=0, total_tokens=0)
-                with metrics.record_operation("retain", bank_id=bank_id, source="api"):
+                total_usage = TokenUsage()
+
+                # A coroutine rather than an inline loop so the whole thing can be run
+                # as one cancellable task below; the totals stay in the enclosing scope
+                # because the response is built from them.
+                async def _retain_groups() -> None:
+                    nonlocal total_items_count, total_usage
                     for group_strategy, contents in strategy_groups.items():
-                        result, usage = await app.state.memory.retain_batch_async(
+                        _, usage = await app.state.memory.retain_batch_async(
                             bank_id=bank_id,
                             contents=contents,
                             document_tags=request.document_tags,
                             strategy=group_strategy,
                             request_context=request_context,
                             return_usage=True,
+                            ingress_attachments=ingress_attachments,
                             outbox_callback_factory=app.state.memory._build_retain_outbox_callback_factory(
                                 bank_id=bank_id,
                                 operation_id=None,
@@ -8222,11 +10899,20 @@ def _register_routes(app: FastAPI):
                         )
                         total_items_count += len(contents)
                         if usage:
-                            total_usage = TokenUsage(
-                                input_tokens=total_usage.input_tokens + usage.input_tokens,
-                                output_tokens=total_usage.output_tokens + usage.output_tokens,
-                                total_tokens=total_usage.total_tokens + usage.total_tokens,
-                            )
+                            total_usage = total_usage + usage
+
+                with metrics.record_operation("retain", bank_id=bank_id, source="api"):
+                    # A sync retain has no operation row and no ack, so nothing else can
+                    # stop it once it starts: without this an abandoned one runs to
+                    # completion, holding an LLM slot and committing work nobody will
+                    # read (issue #4526). The async path is unaffected — it returns
+                    # before any extraction runs, and DELETE /operations/{id} stops it.
+                    await run_task_cancellable_on_disconnect(
+                        http_request,
+                        _retain_groups(),
+                        operation="retain",
+                        bank_id=bank_id,
+                    )
 
                 return RetainResponse.model_validate(
                     {
@@ -8243,6 +10929,14 @@ def _register_routes(app: FastAPI):
             # Caller reused an async retain operation_id that already belongs to
             # a different operation.
             raise HTTPException(status_code=409, detail=str(e))
+        except VisionNotSupportedError as e:
+            # The request is well-formed; the server's retain LLM cannot read the
+            # images it carries. 422 rather than 400 for that distinction.
+            raise HTTPException(status_code=422, detail=str(e))
+        except EmbeddingsUnavailableError as e:
+            # Stopped before extraction because the embeddings backend is down (#5999):
+            # retryable, not a server fault in the request.
+            raise HTTPException(status_code=503, detail=str(e), headers={"Retry-After": "60"})
         except (AuthenticationError, HTTPException):
             raise
         except ValueError as e:
@@ -8260,15 +10954,31 @@ def _register_routes(app: FastAPI):
                     status_code=422,
                     detail={"violations": [asdict(v) for v in e.violations]},
                 )
+            if (unavailable := _expected_failure(e)) is not None:
+                raise unavailable
             import traceback
 
-            # Create a summary of the input for debugging
+            # Create a summary of the input for debugging. The content and context are the
+            # caller's own text (personal data, not yet redacted), so they are logged only at
+            # DEBUG; by default the summary carries the content length (issue #7067).
+            with_preview = logger.isEnabledFor(logging.DEBUG)
             input_summary = []
             for i, item in enumerate(request.items):
-                content_preview = item.content[:100] + "..." if len(item.content) > 100 else item.content
-                input_summary.append(
-                    f"  [{i}] content={content_preview!r}, context={item.context}, timestamp={item.timestamp}"
-                )
+                # Summarize the block form structurally: the raw content may be a
+                # list whose image blocks hold megabytes of base64, and this string
+                # goes into a log line and an error body.
+                if isinstance(item.content, str):
+                    raw_preview = item.content
+                else:
+                    raw_preview = " ".join(
+                        block.text if isinstance(block, TextContentBlock) else f"<{block.source.media_type}>"
+                        for block in item.content
+                    )
+                line = f"  [{i}] content_length={len(raw_preview)}, timestamp={item.timestamp}"
+                if with_preview:
+                    content_preview = raw_preview[:100] + "..." if len(raw_preview) > 100 else raw_preview
+                    line += f", content={content_preview!r}, context={item.context}"
+                input_summary.append(line)
             input_debug = "\n".join(input_summary)
 
             error_detail = (
@@ -8446,11 +11156,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/files/retain: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/files/retain")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/memories",
@@ -8468,21 +11174,26 @@ def _register_routes(app: FastAPI):
     ):
         """Clear memories for a memory bank, optionally filtered by type."""
         try:
-            await app.state.memory.delete_bank(
+            result = await app.state.memory.delete_bank(
                 bank_id, fact_type=type, delete_bank_profile=False, request_context=request_context
             )
 
-            return DeleteResponse(success=True)
+            # Counted inside the delete's transaction — a client's before/after list diff races
+            # concurrent retains (#4307). Memory units only: unlike api_delete_bank, the bank's
+            # entities and documents survive a clear.
+            deleted = result.get("memory_units_deleted", 0)
+            scope = f" of type '{type}'" if type else ""
+            return DeleteResponse(
+                success=True,
+                message=f"Cleared {deleted} memory unit(s){scope} from bank '{bank_id}'",
+                deleted_count=deleted,
+            )
         except OperationValidationError as e:
             raise HTTPException(status_code=e.status_code, detail=e.reason)
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            error_detail = f"{str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            logger.error(f"Error in /v1/default/banks/{bank_id}/memories: {error_detail}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories")
 
     # ---- Audit Logs ----
     # Response models live in engine/audit.py so the MemoryEngine read methods
@@ -8500,6 +11211,7 @@ def _register_routes(app: FastAPI):
         operation_id="list_audit_logs",
         tags=["Audit"],
         response_model=AuditLogListResponse,
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list_audit_logs(
         bank_id: str,
@@ -8507,7 +11219,9 @@ def _register_routes(app: FastAPI):
         transport: str | None = Query(None, description="Filter by transport (http, mcp, system)"),
         start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
         end_date: str | None = Query(None, description="Filter until this ISO datetime (exclusive)"),
-        limit: int = Query(50, ge=1, le=500, description="Max items to return"),
+        limit: Annotated[
+            int, Query(ge=1, description="Max items to return. Values above 500 are trimmed to 500."), trim_to(500)
+        ] = 50,
         offset: int = Query(0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -8518,8 +11232,8 @@ def _register_routes(app: FastAPI):
                 request_context=request_context,
                 action=action,
                 transport=transport,
-                start_date=datetime.fromisoformat(start_date.replace("Z", "+00:00")) if start_date else None,
-                end_date=datetime.fromisoformat(end_date.replace("Z", "+00:00")) if end_date else None,
+                start_date=_parse_iso_datetime(start_date, "start_date"),
+                end_date=_parse_iso_datetime(end_date, "end_date"),
                 limit=limit,
                 offset=offset,
             )
@@ -8531,10 +11245,7 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            logger.error(f"Error listing audit logs: {traceback.format_exc()}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/audit-logs")
 
     @app.get(
         "/v1/default/banks/{bank_id}/audit-logs/stats",
@@ -8543,6 +11254,7 @@ def _register_routes(app: FastAPI):
         operation_id="audit_log_stats",
         tags=["Audit"],
         response_model=AuditLogStatsResponse,
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_audit_log_stats(
         bank_id: str,
@@ -8566,37 +11278,86 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/audit-logs/stats")
 
-            logger.error(f"Error getting audit log stats: {traceback.format_exc()}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.get(
+        "/v1/default/banks/{bank_id}/audit-logs/{log_id}",
+        summary="Get audit log entry",
+        description="Get one audit log entry with its full request and response bodies.",
+        operation_id="get_audit_log",
+        tags=["Audit"],
+        response_model=AuditLogEntry,
+        responses={404: {"description": "Bank or audit log entry not found"}},
+    )
+    async def api_get_audit_log(
+        bank_id: str,
+        log_id: str,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Get one audit log entry with its request/response bodies."""
+        try:
+            result = await app.state.memory.get_audit_log(bank_id, log_id, request_context=request_context)
+            if result is None:
+                raise HTTPException(status_code=404, detail=f"Audit log entry '{log_id}' not found")
+            return result
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/audit-logs/{log_id}")
 
     @app.get(
         "/v1/default/banks/{bank_id}/llm-requests",
         summary="List LLM request traces",
         description="List traced LLM requests for a bank, ordered by most recent first. "
-        "Requires LLM request tracing to be enabled (HINDSIGHT_API_LLM_TRACE_ENABLED).",
+        "Requires LLM request tracing to be enabled (HINDSIGHT_API_LLM_TRACE_ENABLED). "
+        "Each item's `input` and `output` are only a short preview, never the full text: a value longer than "
+        "2000 bytes of JSON is replaced by "
+        '`{"_truncated": true, "_original_bytes": N, "preview": "<first 2000 bytes>"}`. '
+        "Use GET /v1/default/banks/{bank_id}/llm-requests/{request_id} to read one request in full. "
+        "Requests older than HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS are deleted; `retention_days` "
+        "in the response says how many days are kept (null = forever).",
         operation_id="list_llm_requests",
         tags=["LLM Traces"],
         response_model=LLMRequestListResponse,
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_list_llm_requests(
         bank_id: str,
         status: str | None = Query(None, description="Filter by status (success, error)"),
         operation: str | None = Query(None, description="Filter by operation (retain, reflect, consolidation)"),
         scope: str | None = Query(None, description="Filter by call scope"),
+        call_type: LLMCallType | None = Query(
+            None,
+            description="Filter by kind of model call, told apart by scope: embedding (embedding_*), "
+            "rerank, decision (decision_*), or llm (every other scope)",
+        ),
         provider: str | None = Query(None, description="Filter by LLM provider"),
         trace_id: str | None = Query(None, description="Filter to one operation run (all LLM calls sharing a trace)"),
         document_id: str | None = Query(None, description="Filter to LLM calls that processed a given document"),
         memory_id: str | None = Query(
             None, description="Filter to the operation run(s) that produced or consumed a given memory_unit"
         ),
+        operation_id: str | None = Query(
+            None,
+            description="Filter to calls made by a background operation (and, for a batch, its sub-batches). "
+            "Calls traced before operation stamping existed carry no operation id.",
+        ),
+        otel_trace_id: str | None = Query(
+            None,
+            description="Filter to calls made inside a distributed (OpenTelemetry) trace, by its 32-character "
+            "hex trace id, e.g. the trace id of a W3C traceparent the request carried. Recorded on calls "
+            "made while a valid trace context was active, sampled or not.",
+        ),
         group: bool = Query(
             False, description="Paginate by operation run (trace) instead of by call; returns whole runs"
         ),
         start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
         end_date: str | None = Query(None, description="Filter until this ISO datetime (exclusive)"),
-        limit: int = Query(50, ge=1, le=500, description="Max items to return"),
+        limit: Annotated[
+            int, Query(ge=1, description="Max items to return. Values above 500 are trimmed to 500."), trim_to(500)
+        ] = 50,
         offset: int = Query(0, ge=0, description="Offset for pagination"),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -8608,13 +11369,16 @@ def _register_routes(app: FastAPI):
                 status=status,
                 operation=operation,
                 scope=scope,
+                call_type=call_type,
                 provider=provider,
                 trace_id=trace_id,
                 document_id=document_id,
                 memory_id=memory_id,
+                operation_id=operation_id,
+                otel_trace_id=otel_trace_id,
                 group=group,
-                start_date=datetime.fromisoformat(start_date.replace("Z", "+00:00")) if start_date else None,
-                end_date=datetime.fromisoformat(end_date.replace("Z", "+00:00")) if end_date else None,
+                start_date=_parse_iso_datetime(start_date, "start_date"),
+                end_date=_parse_iso_datetime(end_date, "end_date"),
                 limit=limit,
                 offset=offset,
             )
@@ -8626,23 +11390,29 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
-
-            logger.error(f"Error listing LLM requests: {traceback.format_exc()}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/llm-requests")
 
     @app.get(
         "/v1/default/banks/{bank_id}/llm-requests/stats",
         summary="LLM request statistics",
-        description="Get LLM request counts grouped by time bucket and status for charting.",
+        description="Get LLM request counts grouped by time bucket and status for charting. "
+        "Only requests within HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS are kept, so a period longer than "
+        "`retention_days` (in the response; null = kept forever) only covers the last `retention_days`.",
         operation_id="llm_request_stats",
         tags=["LLM Traces"],
         response_model=LLMRequestStatsResponse,
+        responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_llm_request_stats(
         bank_id: str,
         operation: str | None = Query(None, description="Filter by operation"),
-        period: str = Query("7d", description="Time period: 1d, 7d, or 30d"),
+        call_type: LLMCallType | None = Query(
+            None, description="Filter by kind of model call: llm, embedding, rerank or decision"
+        ),
+        period: str = Query("7d", description="Time period: 1d (by hour), 7d, or 30d (by day)"),
+        split_by: LLMStatsSplit | None = Query(
+            None, description="Also split each bucket by model or by operation (returned in `series`)"
+        ),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Get LLM request counts grouped by time bucket and status."""
@@ -8651,7 +11421,9 @@ def _register_routes(app: FastAPI):
                 bank_id,
                 request_context=request_context,
                 operation=operation,
+                call_type=call_type,
                 period=period,
+                split_by=split_by,
             )
             if result is None:
                 raise HTTPException(status_code=404, detail=f"Bank '{bank_id}' not found")
@@ -8661,7 +11433,32 @@ def _register_routes(app: FastAPI):
         except (AuthenticationError, HTTPException):
             raise
         except Exception as e:
-            import traceback
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/llm-requests/stats")
 
-            logger.error(f"Error getting LLM request stats: {traceback.format_exc()}")
-            raise HTTPException(status_code=500, detail=str(e))
+    @app.get(
+        "/v1/default/banks/{bank_id}/llm-requests/{request_id}",
+        summary="Get LLM request trace",
+        description="Get one traced LLM request with its full `input` and `output` (the list endpoint returns "
+        "only a preview of them). Same fields as an item of the list.",
+        operation_id="get_llm_request",
+        tags=["LLM Traces"],
+        response_model=LLMRequestEntry,
+        responses={404: {"description": "Bank or LLM request not found"}},
+    )
+    async def api_get_llm_request(
+        bank_id: str,
+        request_id: str,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Get one traced LLM request with its full input and output."""
+        try:
+            result = await app.state.memory.get_llm_request(bank_id, request_id, request_context=request_context)
+            if result is None:
+                raise HTTPException(status_code=404, detail=f"LLM request '{request_id}' not found")
+            return result
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/llm-requests/{request_id}")

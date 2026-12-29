@@ -12,6 +12,8 @@ Tests cover:
 
 import asyncio
 import json
+import os
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -36,16 +38,94 @@ async def _ensure_bank(pool, bank_id: str) -> None:
 pytestmark = pytest.mark.xdist_group("worker_tests")
 
 
+@pytest.fixture(scope="session")
+def isolated_ops_schema(pg0_db_url):
+    """A private, migrated Postgres schema for this file's claim tests.
+
+    ``WorkerPoller.claim_batch`` claims across the whole schema on the
+    connection's search_path, bounded by ``max_slots`` minus the reservations,
+    and ordered by ``created_at``. Sharing ``public`` with the rest of the suite
+    therefore makes an exact claim count unassertable: any concurrently running
+    test that leaves a claimable row (``status='pending'`` with a non-null
+    ``task_payload``) competes for the same batch, and older foreign rows
+    *displace* this file's own — filtering the result to our own bank sees the
+    shortfall but cannot prevent it (#3963).
+
+    That is not hypothetical. ``tests/test_operation_status.py`` writes exactly
+    such rows, and once ``pytest-split`` put it in the same shard the batch came
+    back one row short; with enough foreign rows it comes back with none of ours
+    at all.
+
+    So give this file its own schema, the way the claim-serialisation tests
+    already do (``test_claim_bank_serialization.py``): "the whole schema" is then
+    only its own rows. One schema per worker, created + migrated once and dropped
+    at session end. ``search_path`` is set on the pool in :func:`backend`, so
+    every unqualified table reference here resolves into it.
+    """
+    from hindsight_api.engine.db import create_database_backend
+    from hindsight_api.pg0 import resolve_database_url
+
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
+    schema = f"workerclaim_iso_{worker}"
+
+    async def _provision() -> str:
+        url = await resolve_database_url(pg0_db_url)
+        b = create_database_backend("postgresql")
+        await b.initialize(url, min_size=1, max_size=2)
+        try:
+            async with b.get_pool().acquire() as conn:
+                # Rebuild from scratch so a schema left by a crashed prior run
+                # can't carry stale state into this session.
+                await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                await conn.execute(f'CREATE SCHEMA "{schema}"')
+            # run_migrations is sync; call it with the loop running (as elsewhere
+            # in the suite) — it builds banks/async_operations/etc. in the schema.
+            b.run_migrations(url, schema=schema)
+        finally:
+            await b.shutdown()
+        return url
+
+    async def _drop(url: str) -> None:
+        b = create_database_backend("postgresql")
+        await b.initialize(url, min_size=1, max_size=2)
+        try:
+            async with b.get_pool().acquire() as conn:
+                await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await b.shutdown()
+
+    loop = asyncio.new_event_loop()
+    try:
+        url = loop.run_until_complete(_provision())
+    finally:
+        loop.close()
+
+    yield schema
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(_drop(url))
+    finally:
+        loop.close()
+
+
 @pytest_asyncio.fixture
-async def backend(pg0_db_url):
-    """Create a DatabaseBackend for worker tests."""
+async def backend(pg0_db_url, isolated_ops_schema):
+    """Create a DatabaseBackend whose pool is pinned to this file's private schema."""
     from hindsight_api.engine.db import create_database_backend
     from hindsight_api.pg0 import resolve_database_url
 
     resolved_url = await resolve_database_url(pg0_db_url)
 
+    async def _use_isolated_schema(conn):
+        # init runs once per new connection, setup runs on every acquire (after
+        # asyncpg's release-time RESET ALL), so this pins search_path for the
+        # pool's whole lifetime — every unqualified table resolves into the
+        # private schema, so claims and cleanup never see the shared public one.
+        await conn.execute(f'SET search_path TO "{isolated_ops_schema}", public')
+
     b = create_database_backend("postgresql")
-    await b.initialize(resolved_url, min_size=2, max_size=10, command_timeout=30)
+    await b.initialize(resolved_url, min_size=2, max_size=10, command_timeout=30, init_callback=_use_isolated_schema)
     yield b
     await b.shutdown()
 
@@ -58,29 +138,26 @@ async def pool(backend):
 
 @pytest_asyncio.fixture
 async def clean_operations(pool):
-    """Clean up this file's async_operations rows before and after each test.
+    """Clear this file's async_operations rows before and after each test.
 
-    Scoped to the worker-test bank prefixes. This used to be a global
-    ``DELETE FROM async_operations WHERE status = 'pending'`` to keep the
-    whole-schema ``WorkerPoller.claim_batch`` from picking up rows other tests
-    left behind — but under pytest-xdist this file shares the ``public`` schema
-    with every test running in parallel, so that global delete removed *other
-    workers'* in-flight operations mid-run. A refresh op, for instance, sits
-    ``pending`` for the brief window between ``_submit_async_operation``
-    committing it and ``SyncTaskBackend`` marking it ``completed``; deleting it
-    in that window makes ``get_operation_status`` read back ``not_found`` and
-    flakes an unrelated test.
+    Safe to be broad now: the pool is pinned to this file's private schema
+    (:func:`isolated_ops_schema`), so this only ever touches its own rows. It
+    must also *be* broad — a delete scoped to the worker-test bank prefixes
+    leaves rows from any other id a test invents, and those stay claimable for
+    the next test's ``claim_batch``.
 
-    The claim tests here don't need a globally empty table: they filter claims to
-    their own bank or assert only against ``max_slots``, so foreign pending rows
-    are harmless. (The claim-*serialisation* tests, which do need an exact view,
-    isolate themselves in a private schema instead — see
-    test_graph_maintenance_claim_serialization.py.)
+    This deliberately no longer runs against ``public``. The scoped form it
+    replaced was itself a fix for a global ``DELETE FROM async_operations WHERE
+    status = 'pending'`` that, under pytest-xdist, removed *other* workers'
+    in-flight operations mid-run (a refresh op sits ``pending`` for the window
+    between ``_submit_async_operation`` committing it and ``SyncTaskBackend``
+    marking it ``completed``; deleting it there made ``get_operation_status``
+    read back ``not_found`` and flaked an unrelated test). Owning the schema
+    removes the conflict at its source instead of trading one flake for another.
     """
-    scoped_delete = "DELETE FROM async_operations WHERE bank_id LIKE 'test-worker-%' OR bank_id LIKE 'test_worker_%'"
-    await pool.execute(scoped_delete)
+    await pool.execute("DELETE FROM async_operations")
     yield
-    await pool.execute(scoped_delete)
+    await pool.execute("DELETE FROM async_operations")
 
 
 def test_metric_operation_label_normalises_retain_variants():
@@ -129,6 +206,23 @@ class TestWorkerOperationMetrics:
         return collector
 
     @pytest.mark.asyncio
+    async def test_task_runs_marked_as_background_even_without_stage_holder(self):
+        """Every task the poller runs is marked background, so its LLM calls yield to
+        live requests. Run with no stage holder: the mark must not depend on one."""
+        from hindsight_api.worker.background import in_background_task
+
+        seen: list[bool] = []
+
+        async def executor(_task_dict):
+            seen.append(in_background_task())
+
+        # Own task, as the poller runs it, so the mark stays in that task's scope.
+        await asyncio.create_task(self._run(executor))
+
+        assert seen == [True]
+        assert not in_background_task(), "the mark must not leak out of the task"
+
+    @pytest.mark.asyncio
     async def test_executor_returning_normally_records_success(self):
         """Success is inferred from the executor returning without raising to the
         poller. This deliberately includes deterministic failures that
@@ -145,8 +239,20 @@ class TestWorkerOperationMetrics:
         collector.record_operation_result.assert_called_once()
         call = collector.record_operation_result.call_args
         assert call.args[0] == "retain"  # batch_retain normalised
-        assert call.kwargs["success"] is True
+        assert call.kwargs["outcome"] == "true"
         assert call.kwargs["source"] == "worker"
+
+    @pytest.mark.asyncio
+    async def test_worker_duration_stays_non_negative_when_the_wall_clock_steps_back(self, monkeypatch):
+        import itertools
+        import time
+
+        readings = itertools.count(1_790_897_894.0, -1.0)
+        monkeypatch.setattr(time, "time", lambda: next(readings))
+
+        collector = await self._run(AsyncMock())
+
+        assert collector.record_operation_result.call_args.kwargs["duration"] >= 0
 
     @pytest.mark.asyncio
     async def test_failure_records_failure(self):
@@ -155,7 +261,7 @@ class TestWorkerOperationMetrics:
 
         collector = await self._run(boom)
         collector.record_operation_result.assert_called_once()
-        assert collector.record_operation_result.call_args.kwargs["success"] is False
+        assert collector.record_operation_result.call_args.kwargs["outcome"] == "false"
 
     @pytest.mark.asyncio
     async def test_deferral_not_counted(self):
@@ -440,6 +546,8 @@ class TestWorkerPoller:
         for task in my_claims:
             assert task.operation_id is not None
             assert task.task_dict is not None
+            # When it was queued: the operation runs it executes report their wait from it.
+            assert task.queued_at is not None and task.queued_at.tzinfo is not None
 
         # Verify tasks are marked as processing with worker_id
         rows = await pool.fetch(
@@ -450,7 +558,125 @@ class TestWorkerPoller:
             assert row["status"] == "processing"
             assert row["worker_id"] == "test-worker-1"
 
+        # Runs opened by the executor carry the task's id and queue time.
+        from hindsight_api import operation_runs
+
+        runs = []
+        operation_runs.set_sink(runs.append)
+
+        async def run_one(task_dict):
+            with operation_runs.timed_operation("retain", bank_id):
+                pass
+
+        poller._executor = run_one
+        try:
+            await poller.execute_task(my_claims[0])  # runs in the background
+            for _ in range(100):
+                if runs:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            operation_runs.set_sink(None)
+        [run] = runs
+        assert run.task_id == my_claims[0].operation_id and run.queued_at == my_claims[0].queued_at
+
     @pytest.mark.asyncio
+    async def test_claimed_task_takes_its_bank_and_operation_from_the_row(self, pool, backend, clean_operations):
+        """The job runs for the bank, operation and schema its row was claimed from.
+
+        The row is the one source of truth; the payload only carries the task's arguments.
+        """
+        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker.poller import ClaimedTask
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        op_id = uuid.uuid4()
+        payload = {
+            "type": "test_task",
+            "bank_id": "some-other-bank",
+            "operation_id": str(uuid.uuid4()),
+            "_schema": "some_other_schema",
+        }
+        await pool.execute(
+            """
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload)
+            VALUES ($1, $2, 'test', 'pending', $3::jsonb)
+            """,
+            op_id,
+            bank_id,
+            json.dumps(payload),
+        )
+
+        executed: list[dict] = []
+
+        async def executor(task_dict):
+            executed.append(dict(task_dict))
+
+        poller = WorkerPoller(backend=backend, worker_id="test-worker-row", executor=executor)
+        claimed = [c for c in await poller.claim_batch() if c.operation_id == str(op_id)]
+        assert len(claimed) == 1
+        assert claimed[0].task_dict["bank_id"] == bank_id
+        assert claimed[0].task_dict["operation_id"] == str(op_id)
+
+        # A task claimed from the default schema (None) runs without the payload's schema.
+        await poller._execute_task_inner(
+            ClaimedTask(operation_id=str(op_id), task_dict=claimed[0].task_dict, schema=None)
+        )
+        assert len(executed) == 1
+        assert "_schema" not in executed[0]
+        assert executed[0]["bank_id"] == bank_id
+
+    @pytest.mark.asyncio
+    async def test_claim_batch_cannot_see_rows_outside_this_files_schema(self, pool, clean_operations):
+        """Rows in ``public`` are invisible here, so they can never crowd out our claims (#3963).
+
+        ``claim_batch`` takes at most ``max_slots`` minus the reservations, oldest
+        first, across the whole schema on the connection's search_path. That makes
+        an exact claim count unassertable while this file shares ``public`` with
+        the rest of the suite: any concurrently running test that leaves a
+        claimable row (``status='pending'`` with a non-null ``task_payload``)
+        competes for the same batch, and older foreign rows *displace* ours.
+        Filtering the result to our own bank sees the shortfall but cannot prevent
+        it — the isolation has to come from owning the schema.
+
+        That is not hypothetical: ``tests/test_operation_status.py`` writes exactly
+        such rows, and once ``pytest-split`` moved it into this shard the batch
+        came back a row short.
+
+        The row planted below is deliberately unclaimable (``task_payload`` NULL)
+        so this test can never itself become the neighbour it is guarding against.
+        What it pins is visibility: unqualify the table and it must resolve into
+        this file's private schema, never ``public``.
+        """
+        marker = uuid.uuid4()
+        await pool.execute(
+            "INSERT INTO public.banks (bank_id, name) VALUES ($1, $1) ON CONFLICT DO NOTHING",
+            f"test-worker-public-{marker.hex[:8]}",
+        )
+        try:
+            await pool.execute(
+                """
+                INSERT INTO public.async_operations (operation_id, bank_id, operation_type, status)
+                VALUES ($1, $2, 'retain', 'pending')
+                """,
+                marker,
+                f"test-worker-public-{marker.hex[:8]}",
+            )
+
+            # Unqualified: resolves through search_path into the private schema.
+            visible = await pool.fetchval("SELECT count(*) FROM async_operations WHERE operation_id = $1", marker)
+            assert visible == 0, "public rows are visible here — the pool is not pinned to the private schema"
+
+            # And the row really does exist, so the count above is isolation, not a failed insert.
+            in_public = await pool.fetchval(
+                "SELECT count(*) FROM public.async_operations WHERE operation_id = $1", marker
+            )
+            assert in_public == 1
+        finally:
+            await pool.execute("DELETE FROM public.async_operations WHERE operation_id = $1", marker)
+            await pool.execute("DELETE FROM public.banks WHERE bank_id = $1", f"test-worker-public-{marker.hex[:8]}")
+
     async def test_claim_batch_respects_max_slots(self, pool, backend, clean_operations):
         """Test that claim_batch respects the max_slots limit."""
         from hindsight_api.worker import WorkerPoller
@@ -786,6 +1012,135 @@ class TestWorkerPoller:
         assert abs((row["next_retry_at"] - defer_until).total_seconds()) < 1
 
     @pytest.mark.asyncio
+    async def test_a_lost_append_race_defers_and_counts_up(self, pool, backend, clean_operations):
+        """An append that lost its race is deferred, not failed (issue #5393).
+
+        Nothing was written — the precondition rejects the write whole — so the turn the append
+        carried is only safe if the operation survives to re-read the document. Failing it here is
+        what dropped it. The deferral count rises in `result_metadata`, which is what makes an
+        append that keeps conflicting a visible old pending operation rather than a vanished one.
+        """
+        from hindsight_api.engine.retain.types import ConcurrentAppendConflict
+        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker.poller import ClaimedTask
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        op_id = uuid.uuid4()
+        payload = json.dumps(
+            {
+                "type": "batch_retain",
+                "operation_id": str(op_id),
+                "bank_id": bank_id,
+                "contents": [{"document_id": "chat-1", "update_mode": "append"}],
+            }
+        )
+        await _ensure_bank(pool, bank_id)
+
+        async def losing_executor(task_dict):
+            raise ConcurrentAppendConflict("Document chat-1 was updated by a concurrent retain")
+
+        poller = WorkerPoller(backend=backend, worker_id="test-worker-1", executor=losing_executor)
+
+        for expected_count in (1, 2):
+            await pool.execute(
+                """
+                INSERT INTO async_operations
+                    (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at, retry_count)
+                VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now(), 0)
+                ON CONFLICT (operation_id) DO UPDATE
+                    SET status = 'processing', worker_id = 'test-worker-1', claimed_at = now()
+                """,
+                op_id,
+                bank_id,
+                payload,
+            )
+            claimed_task = ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None)
+            await poller.execute_task(claimed_task)
+            assert await poller.wait_for_active_tasks(timeout=5.0), "Task did not complete within timeout"
+
+            row = await pool.fetchrow(
+                "SELECT status, retry_count, error_message, next_retry_at, result_metadata "
+                "FROM async_operations WHERE operation_id = $1",
+                op_id,
+            )
+            assert row["status"] == "pending", "a lost append race must be requeued, not failed"
+            assert row["retry_count"] == 0, "a deferral must not spend a retry"
+            assert row["error_message"] is None
+            assert row["next_retry_at"] > datetime.now(UTC)
+            metadata = row["result_metadata"]
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            assert metadata["append_conflict_defers"] == expected_count
+
+    @pytest.mark.asyncio
+    async def test_a_store_shed_defers_counts_up_and_fails_at_the_cap(
+        self, pool, backend, clean_operations, monkeypatch
+    ):
+        """A retain the store sheds stays pending with its retries untouched (#6528) — until the
+        store has refused it so many times it is stuck, not busy, and then it fails saying so (#6529).
+        """
+        from hindsight_api.worker import WorkerPoller, poller as poller_module
+        from hindsight_api.worker.poller import ClaimedTask
+
+        monkeypatch.setattr(poller_module, "_STORE_BACKPRESSURE_MAX_DEFERS", 2)
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        op_id = uuid.uuid4()
+        payload = json.dumps({"type": "batch_retain", "operation_id": str(op_id), "bank_id": bank_id})
+        await _ensure_bank(pool, bank_id)
+
+        async def shedding_executor(task_dict):
+            raise RuntimeError("StatusCode.UNAVAILABLE: writes are shed while the fold catches up")
+
+        notified: list[str] = []
+
+        async def on_failure_the_engine_never_saw(task_dict, schema, message, stage):
+            notified.append(stage)
+
+        poller = WorkerPoller(
+            backend=backend,
+            worker_id="test-worker-1",
+            executor=shedding_executor,
+            on_wall_timeout=on_failure_the_engine_never_saw,
+        )
+
+        async def run_once():
+            await pool.execute(
+                """
+                INSERT INTO async_operations
+                    (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at, retry_count)
+                VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now(), 0)
+                ON CONFLICT (operation_id) DO UPDATE
+                    SET status = 'processing', worker_id = 'test-worker-1', claimed_at = now()
+                """,
+                op_id,
+                bank_id,
+                payload,
+            )
+            await poller.execute_task(ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None))
+            assert await poller.wait_for_active_tasks(timeout=5.0), "Task did not complete within timeout"
+            return await pool.fetchrow(
+                "SELECT status, retry_count, error_message, result_metadata FROM async_operations "
+                "WHERE operation_id = $1",
+                op_id,
+            )
+
+        for expected_count in (1, 2):
+            row = await run_once()
+            assert row["status"] == "pending", "a store shed must be deferred, not failed"
+            assert row["retry_count"] == 0, "a store shed must not spend a retry"
+            metadata = row["result_metadata"]
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            assert metadata["store_backpressure_defers"] == expected_count
+
+        row = await run_once()
+        assert row["status"] == "failed", "a store that never accepts the write must fail the task"
+        assert "kept shedding" in row["error_message"]
+        # The engine never saw the failure, so its notifications (consolidation webhook, failed
+        # refresh record) fire from here — once, and as a temporary failure that pauses nothing.
+        assert notified == ["store_backpressure.backoff"]
+
+    @pytest.mark.asyncio
     async def test_deferred_task_not_picked_up_until_exec_date(self, pool, backend, clean_operations):
         """A deferred task is invisible to claim_batch until next_retry_at <= NOW()."""
         from datetime import datetime, timedelta, timezone
@@ -1013,6 +1368,7 @@ class TestWorkerPoller:
         from datetime import UTC, datetime, timedelta
 
         from hindsight_api.engine.llm_interface import ProviderRateLimitResetError
+        from hindsight_api.models import RequestContext
         from hindsight_api.worker.exceptions import DeferOperation, RetryTaskAt
 
         retry_at = (datetime.now(UTC) + timedelta(hours=5)).replace(microsecond=0)
@@ -1021,12 +1377,15 @@ class TestWorkerPoller:
             raise ProviderRateLimitResetError(retry_at=retry_at, message="quota resets later")
 
         monkeypatch.setattr(memory, "_handle_batch_retain", quota_limited_retain)
+        # A retain job only runs for a bank that exists: one for a missing bank is skipped (#6344).
+        bank_id = f"test-provider-quota-defer-{uuid.uuid4().hex[:8]}"
+        await memory.ensure_bank_profile(bank_id, request_context=RequestContext(internal=True))
 
         with pytest.raises(DeferOperation) as exc_info:
             await memory.execute_task(
                 {
                     "type": "batch_retain",
-                    "bank_id": "test-provider-quota-defer",
+                    "bank_id": bank_id,
                     "contents": [{"content": "x"}],
                 }
             )
@@ -1267,6 +1626,91 @@ class TestWorkerRecovery:
         assert len(worker2_rows) == 2
         for row in worker2_rows:
             assert row["status"] == "processing"
+
+    @pytest.mark.asyncio
+    async def test_recover_own_tasks_spares_rows_claimed_after_cutoff(self, pool, backend, clean_operations):
+        """Recovery runs while the restarted worker is already claiming under the
+        same id (#5407): rows claimed after startup must stay 'processing', or they
+        would be handed back and run twice. Covers the batch-API path too."""
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        worker_id = "restarted-worker"
+        cutoff = await pool.fetchval("SELECT now()")
+
+        async def insert(claimed_at_sql: str, metadata: dict) -> uuid.UUID:
+            op_id = uuid.uuid4()
+            await pool.execute(
+                f"""
+                INSERT INTO async_operations
+                    (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at, result_metadata)
+                VALUES ($1, $2, 'test', 'processing', $3::jsonb, $4, {claimed_at_sql}, $5::jsonb)
+                """,
+                op_id,
+                bank_id,
+                json.dumps({"type": "test_task", "bank_id": bank_id}),
+                worker_id,
+                json.dumps(metadata),
+            )
+            return op_id
+
+        stale = await insert(f"'{cutoff.isoformat()}'::timestamptz - interval '1 minute'", {})
+        fresh = await insert(f"'{cutoff.isoformat()}'::timestamptz + interval '1 second'", {})
+        never_stamped = await insert("NULL", {})
+        stale_batch = await insert(f"'{cutoff.isoformat()}'::timestamptz - interval '1 minute'", {"batch_id": "b-old"})
+        fresh_batch = await insert(f"'{cutoff.isoformat()}'::timestamptz + interval '1 second'", {"batch_id": "b-new"})
+
+        poller = WorkerPoller(backend=backend, worker_id=worker_id, executor=lambda x: None)
+        assert await poller.recover_own_tasks(claimed_before=cutoff) == 3
+
+        rows = await pool.fetch("SELECT operation_id, status FROM async_operations WHERE bank_id = $1", bank_id)
+        status = {r["operation_id"]: r["status"] for r in rows}
+        assert status[stale] == "pending"
+        assert status[stale_batch] == "pending"
+        assert status[never_stamped] == "pending"
+        assert status[fresh] == "processing"
+        assert status[fresh_batch] == "processing"
+
+    @pytest.mark.asyncio
+    async def test_run_claims_before_recovery_finishes(self, pool, backend):
+        """A restarting worker must start claiming at once, not after walking every
+        tenant schema (#5407). Recovery runs in the background with the DB start time."""
+        from hindsight_api.worker import WorkerPoller
+
+        poller = WorkerPoller(backend=backend, worker_id="w-bg", executor=lambda x: None, poll_interval_ms=10)
+        recovery_started = asyncio.Event()
+        release_recovery = asyncio.Event()
+        seen_cutoff = []
+
+        async def slow_recovery(claimed_before=None):
+            seen_cutoff.append(claimed_before)
+            recovery_started.set()
+            await release_recovery.wait()
+            return 0
+
+        claimed = asyncio.Event()
+
+        async def claim_batch():
+            claimed.set()
+            return []
+
+        poller.recover_own_tasks = slow_recovery
+        poller.claim_batch = claim_batch
+        run = asyncio.create_task(poller.run())
+        try:
+            await asyncio.wait_for(claimed.wait(), timeout=5)
+            await asyncio.wait_for(recovery_started.wait(), timeout=5)
+            assert not release_recovery.is_set()
+            # A UTC-tagged DB time, comparable with timestamptz columns.
+            db_now = await pool.fetchval("SELECT now()")
+            assert seen_cutoff[0].tzinfo is not None
+            assert abs((db_now - seen_cutoff[0]).total_seconds()) < 60
+        finally:
+            poller._shutdown.set()
+            await asyncio.wait_for(run, timeout=5)
+        # Leaving run() cancels a recovery that is still going.
+        assert poller._recovery_task is not None and poller._recovery_task.cancelled()
 
     @pytest.mark.asyncio
     async def test_recover_own_tasks_returns_zero_when_no_stale_tasks(self, pool, backend, clean_operations):
@@ -1670,12 +2114,301 @@ class TestWorkerRecovery:
         assert parent_row["status"] == "pending"
 
 
+class TestBatchParentRecoveryCandidates:
+    """Discovery removes healthy backlog work without changing locked recovery."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("child_status", ["pending", "processing", "cancelled"])
+    async def test_unfinished_children_do_not_open_parent_transactions(
+        self, pool, backend, clean_operations, child_status
+    ):
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        parent_id = uuid.uuid4()
+        await pool.execute(
+            """INSERT INTO async_operations (operation_id, bank_id, operation_type, status)
+               VALUES ($1, $2, 'batch_retain', 'pending')""",
+            parent_id,
+            bank_id,
+        )
+        await pool.execute(
+            """INSERT INTO async_operations
+                   (operation_id, bank_id, operation_type, status, task_payload, result_metadata)
+               VALUES ($1, $2, 'retain', $3, '{}'::jsonb, $4::jsonb)""",
+            uuid.uuid4(),
+            bank_id,
+            child_status,
+            json.dumps({"parent_operation_id": str(parent_id)}),
+        )
+        before = await pool.fetchrow("SELECT * FROM async_operations WHERE operation_id = $1", parent_id)
+        poller = WorkerPoller(backend=backend, worker_id="candidate-worker", executor=AsyncMock())
+        with patch.object(backend, "acquire", wraps=backend.acquire) as acquire:
+            assert await poller._reconcile_orphaned_parents(None) == 0
+        # Only discovery acquires a connection; there is no per-parent transaction.
+        assert acquire.call_count == 1
+        after = await pool.fetchrow("SELECT * FROM async_operations WHERE operation_id = $1", parent_id)
+        assert after == before
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "relation",
+        ["canonical", "uppercase", "array", "array-object", "root-array", "null", "number", "object", "missing"],
+    )
+    async def test_discovery_preserves_exact_json_relation(self, pool, backend, clean_operations, relation):
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        parent_id = uuid.UUID("a" + uuid.uuid4().hex[1:])
+        parent_text = str(parent_id)
+        values = {
+            "canonical": parent_text,
+            "uppercase": parent_text.upper(),
+            "array": [parent_text],
+            "array-object": [{"parent_operation_id": parent_text}],
+            "null": None,
+            "number": 123,
+            "object": {"id": parent_text},
+        }
+        if relation == "root-array":
+            metadata = [{"parent_operation_id": parent_text}]
+        else:
+            metadata = {} if relation == "missing" else {"parent_operation_id": values[relation]}
+        await pool.execute(
+            """INSERT INTO async_operations (operation_id, bank_id, operation_type, status)
+               VALUES ($1, $2, 'batch_retain', 'pending')""",
+            parent_id,
+            bank_id,
+        )
+        await pool.execute(
+            """INSERT INTO async_operations
+                   (operation_id, bank_id, operation_type, status, task_payload, result_metadata)
+               VALUES ($1, $2, 'retain', 'pending', '{}'::jsonb, $3::jsonb)""",
+            uuid.uuid4(),
+            bank_id,
+            json.dumps(metadata),
+        )
+        # Compare discovery against the existing locked sibling lookup, including
+        # malformed JSON values that must never be cast blindly to UUID.
+        siblings = await pool.fetchval(
+            """SELECT count(*) FROM async_operations
+               WHERE bank_id = $1 AND result_metadata @> $2::jsonb""",
+            bank_id,
+            json.dumps({"parent_operation_id": parent_text}),
+        )
+        poller = WorkerPoller(backend=backend, worker_id="relation-worker", executor=AsyncMock())
+        repaired = await poller._reconcile_orphaned_parents(None)
+        assert repaired == (0 if siblings else 1)
+        assert await pool.fetchval("SELECT status FROM async_operations WHERE operation_id = $1", parent_id) == (
+            "pending" if siblings else "failed"
+        )
+
+    @pytest.mark.asyncio
+    async def test_other_bank_child_does_not_hide_orphan(self, pool, backend, clean_operations):
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        other_bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        await _ensure_bank(pool, other_bank_id)
+        parent_id, child_id = uuid.uuid4(), uuid.uuid4()
+        await pool.execute(
+            """INSERT INTO async_operations (operation_id, bank_id, operation_type, status)
+               VALUES ($1, $2, 'batch_retain', 'pending')""",
+            parent_id,
+            bank_id,
+        )
+        await pool.execute(
+            """INSERT INTO async_operations
+                   (operation_id, bank_id, operation_type, status, task_payload, result_metadata)
+               VALUES ($1, $2, 'retain', 'pending', '{}'::jsonb, $3::jsonb)""",
+            child_id,
+            other_bank_id,
+            json.dumps({"parent_operation_id": str(parent_id)}),
+        )
+        poller = WorkerPoller(backend=backend, worker_id="bank-worker", executor=AsyncMock())
+        assert await poller._reconcile_orphaned_parents(None) == 1
+        assert await pool.fetchval("SELECT status FROM async_operations WHERE operation_id = $1", child_id) == "pending"
+
+    @pytest.mark.asyncio
+    async def test_candidate_recheck_sees_retried_child(self, pool, backend, clean_operations):
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        parent_id, child_id = uuid.uuid4(), uuid.uuid4()
+        await pool.execute(
+            """INSERT INTO async_operations (operation_id, bank_id, operation_type, status)
+               VALUES ($1, $2, 'batch_retain', 'pending')""",
+            parent_id,
+            bank_id,
+        )
+        await pool.execute(
+            """INSERT INTO async_operations
+                   (operation_id, bank_id, operation_type, status, task_payload, result_metadata)
+               VALUES ($1, $2, 'retain', 'failed', '{}'::jsonb, $3::jsonb)""",
+            child_id,
+            bank_id,
+            json.dumps({"parent_operation_id": str(parent_id)}),
+        )
+        discover = backend.ops.fetch_reconcilable_batch_parents
+
+        async def retry_after_discovery(conn, table):
+            candidates = await discover(conn, table)
+            await pool.execute("UPDATE async_operations SET status = 'pending' WHERE operation_id = $1", child_id)
+            return candidates
+
+        poller = WorkerPoller(backend=backend, worker_id="retry-worker", executor=AsyncMock())
+        with patch.object(backend.ops, "fetch_reconcilable_batch_parents", side_effect=retry_after_discovery):
+            assert await poller._reconcile_orphaned_parents(None) == 0
+        assert (
+            await pool.fetchval("SELECT status FROM async_operations WHERE operation_id = $1", parent_id) == "pending"
+        )
+
+    @pytest.mark.asyncio
+    async def test_child_finishing_after_snapshot_is_recovered_next_pass(self, pool, backend, clean_operations):
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        parent_id, child_id = uuid.uuid4(), uuid.uuid4()
+        await pool.execute(
+            """INSERT INTO async_operations (operation_id, bank_id, operation_type, status)
+               VALUES ($1, $2, 'batch_retain', 'pending')""",
+            parent_id,
+            bank_id,
+        )
+        await pool.execute(
+            """INSERT INTO async_operations
+                   (operation_id, bank_id, operation_type, status, task_payload, result_metadata)
+               VALUES ($1, $2, 'retain', 'pending', '{}'::jsonb, $3::jsonb)""",
+            child_id,
+            bank_id,
+            json.dumps({"parent_operation_id": str(parent_id)}),
+        )
+        discover = backend.ops.fetch_reconcilable_batch_parents
+
+        async def finish_after_discovery(conn, table):
+            candidates = await discover(conn, table)
+            # Model a terminal child commit whose normal parent aggregation was
+            # lost. Discovery's old snapshot deliberately leaves it for recovery.
+            await pool.execute("UPDATE async_operations SET status = 'completed' WHERE operation_id = $1", child_id)
+            return candidates
+
+        poller = WorkerPoller(backend=backend, worker_id="snapshot-worker", executor=AsyncMock())
+        with patch.object(backend.ops, "fetch_reconcilable_batch_parents", side_effect=finish_after_discovery):
+            assert await poller._reconcile_orphaned_parents(None) == 0
+        assert await poller._reconcile_orphaned_parents(None) == 1
+        assert (
+            await pool.fetchval("SELECT status FROM async_operations WHERE operation_id = $1", parent_id) == "completed"
+        )
+
+    @pytest.mark.asyncio
+    async def test_competing_recovery_workers_repair_parent_once(self, pool, backend, clean_operations):
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        parent_id = uuid.uuid4()
+        await pool.execute(
+            """INSERT INTO async_operations (operation_id, bank_id, operation_type, status)
+               VALUES ($1, $2, 'batch_retain', 'pending')""",
+            parent_id,
+            bank_id,
+        )
+        discover = backend.ops.fetch_reconcilable_batch_parents
+        barrier = asyncio.Barrier(2)
+
+        async def concurrent_discovery(conn, table):
+            candidates = await discover(conn, table)
+            await barrier.wait()
+            return candidates
+
+        workers = [WorkerPoller(backend=backend, worker_id=f"competing-{i}", executor=AsyncMock()) for i in range(2)]
+        with patch.object(backend.ops, "fetch_reconcilable_batch_parents", side_effect=concurrent_discovery):
+            repairs = await asyncio.wait_for(
+                asyncio.gather(*(worker._reconcile_orphaned_parents(None) for worker in workers)), timeout=5
+            )
+        assert sorted(repairs) == [0, 1]
+
+    @pytest.mark.asyncio
+    async def test_discovery_and_recheck_use_supplied_tenant_schema(self, pool, backend, clean_operations):
+        from hindsight_api.worker import WorkerPoller
+
+        schema = f"recovery_{uuid.uuid4().hex[:8]}"
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await pool.execute("INSERT INTO public.banks (bank_id, name) VALUES ($1, $2)", bank_id, bank_id)
+        parent_id = uuid.uuid4()
+        await pool.execute(f'CREATE SCHEMA "{schema}"')
+        try:
+            await pool.execute(f'CREATE TABLE "{schema}".async_operations (LIKE public.async_operations INCLUDING ALL)')
+            await pool.execute(
+                f"""INSERT INTO "{schema}".async_operations (operation_id, bank_id, operation_type, status)
+                    VALUES ($1, $2, 'batch_retain', 'pending')""",
+                parent_id,
+                bank_id,
+            )
+            # A matching live child in public must not affect the tenant's orphan.
+            await pool.execute(
+                """INSERT INTO public.async_operations
+                       (operation_id, bank_id, operation_type, status, task_payload, result_metadata)
+                   VALUES ($1, $2, 'retain', 'pending', '{}'::jsonb, $3::jsonb)""",
+                uuid.uuid4(),
+                bank_id,
+                json.dumps({"parent_operation_id": str(parent_id)}),
+            )
+            poller = WorkerPoller(backend=backend, worker_id="schema-worker", executor=AsyncMock())
+            assert await poller._reconcile_orphaned_parents(schema) == 1
+            assert (
+                await pool.fetchval(
+                    f'SELECT status FROM "{schema}".async_operations WHERE operation_id = $1', parent_id
+                )
+                == "failed"
+            )
+        finally:
+            await pool.execute(f'DROP SCHEMA "{schema}" CASCADE')
+            await pool.execute("DELETE FROM public.banks WHERE bank_id = $1", bank_id)
+
+    @pytest.mark.asyncio
+    async def test_oracle_discovery_compares_canonical_uuid_text(self):
+        from hindsight_api.engine.db.ops_oracle import OracleOps
+        from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
+
+        conn = MagicMock()
+        conn.fetch = AsyncMock(return_value=[])
+        assert await OracleOps().fetch_reconcilable_batch_parents(conn, '"tenant".async_operations') == []
+        query = conn.fetch.await_args.args[0]
+        rewritten = _rewrite_pg_to_oracle(query).query
+        for sql in (query, rewritten):
+            compact = " ".join(sql.split())
+            assert "WITH pending_parents AS" in compact
+            assert "LOWER(RAWTOHEX(operation_id)) AS uuid_hex" in compact
+            assert 'FROM "tenant".async_operations' in compact
+            assert "FROM pending_parents parent" in compact
+            assert 'FROM "tenant".async_operations child' in compact
+            assert "child.bank_id = parent.bank_id" in compact
+            assert "child.status NOT IN ('completed', 'failed')" in compact
+            assert "JSON_VALUE(child.result_metadata, '$.type()') = 'object'" in compact
+            assert "JSON_VALUE(child.result_metadata, '$.parent_operation_id') COLLATE BINARY =" in compact
+            assert (
+                "SUBSTR(parent.uuid_hex, 1, 8) || '-' || SUBSTR(parent.uuid_hex, 9, 4) || '-' || "
+                "SUBSTR(parent.uuid_hex, 13, 4) || '-' || SUBSTR(parent.uuid_hex, 17, 4) || '-' || "
+                "SUBSTR(parent.uuid_hex, 21, 12)"
+            ) in compact
+            assert "CASE" not in compact
+            assert "HEXTORAW" not in compact
+            assert "REGEXP" not in compact
+            assert "child.JSON_VALUE" not in compact
+
+
 class TestTaskReleaseOnStop:
     """A task that stops running must not leave its operation 'processing'.
 
-    Both paths strand the row under a worker id that is never coming back:
-    shutdown cancelling in-flight work past the drain timeout, and _mark_failed
-    (itself a DB write) failing. See issue #3228.
+    Both paths strand the row: shutdown cancelling in-flight work past the
+    drain timeout, and a final status write (itself a DB write) failing.
+    See issues #3228 and #5377.
     """
 
     async def _insert_pending(self, pool, bank_id: str) -> uuid.UUID:
@@ -1747,12 +2480,15 @@ class TestTaskReleaseOnStop:
         assert row["status"] == "pending", "shutdown must not strand a row it cancelled"
         assert row["worker_id"] is None
         assert row["claimed_at"] is None
-        assert row["retry_count"] == 1, "an interrupted run counts against the retry budget"
+        assert row["retry_count"] == 0, "a signalled stop is not a task failure and spends no retry (#7060)"
 
-    @pytest.mark.asyncio
-    async def test_shutdown_fails_operation_over_retry_budget(self, pool, backend, clean_operations):
-        """A row already at the retry limit is failed, not handed back forever."""
-        from hindsight_api.worker import WorkerPoller
+    async def _stop_at_retry_count(self, pool, backend, *, retry_count: int, self_exit: bool, monkeypatch):
+        """Run one blocking task at `retry_count`, stop the worker, return the row.
+
+        `self_exit` stops it the way a terminal write that never landed does
+        (`_exit_process`); otherwise it is an ordinary signalled stop.
+        """
+        from hindsight_api.worker import WorkerPoller, poller as poller_module
 
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
         await _ensure_bank(pool, bank_id)
@@ -1767,17 +2503,42 @@ class TestTaskReleaseOnStop:
 
         poller = WorkerPoller(backend=backend, worker_id="release-worker", executor=blocking_executor, max_retries=2)
         task = await self._claim_ours(poller, op_id)
-        await pool.execute("UPDATE async_operations SET retry_count = 2 WHERE operation_id = $1", op_id)
+        await pool.execute("UPDATE async_operations SET retry_count = $2 WHERE operation_id = $1", op_id, retry_count)
 
         await poller.execute_task(task)
         await asyncio.wait_for(started.wait(), timeout=5)
 
+        if self_exit:
+            monkeypatch.setattr(poller_module.os, "kill", lambda *_args: None)  # don't SIGTERM the test run
+            poller._exit_process()
         await poller.shutdown_graceful(timeout=0.1)
 
-        row = await pool.fetchrow(
-            "SELECT status, worker_id, error_message FROM async_operations WHERE operation_id = $1",
+        return await pool.fetchrow(
+            "SELECT status, worker_id, retry_count, error_message FROM async_operations WHERE operation_id = $1",
             op_id,
         )
+
+    @pytest.mark.asyncio
+    async def test_signalled_stop_hands_back_operation_at_retry_budget(
+        self, pool, backend, clean_operations, monkeypatch
+    ):
+        """An ordinary restart never fails work, even a row already at the retry limit (#7060)."""
+        row = await self._stop_at_retry_count(pool, backend, retry_count=2, self_exit=False, monkeypatch=monkeypatch)
+        assert row["status"] == "pending", "a restart must not fail an operation that never failed"
+        assert row["worker_id"] is None
+        assert row["retry_count"] == 2, "a signalled stop spends no retry"
+
+    @pytest.mark.asyncio
+    async def test_self_exit_counts_against_retry_budget(self, pool, backend, clean_operations, monkeypatch):
+        """A worker that stops itself over a task still charges it, as a crash would."""
+        row = await self._stop_at_retry_count(pool, backend, retry_count=0, self_exit=True, monkeypatch=monkeypatch)
+        assert row["status"] == "pending"
+        assert row["retry_count"] == 1, "a self-exit counts against the retry budget"
+
+    @pytest.mark.asyncio
+    async def test_self_exit_fails_operation_over_retry_budget(self, pool, backend, clean_operations, monkeypatch):
+        """A row already at the retry limit is failed on self-exit, not handed back forever."""
+        row = await self._stop_at_retry_count(pool, backend, retry_count=2, self_exit=True, monkeypatch=monkeypatch)
         assert row["status"] == "failed", "a row over the retry budget must not be re-claimed forever"
         assert row["worker_id"] is None
         assert "retry_count" in row["error_message"]
@@ -1808,6 +2569,42 @@ class TestTaskReleaseOnStop:
         assert row["retry_count"] == 0, "a completed task must not be charged a retry"
 
     @pytest.mark.asyncio
+    async def test_drain_budget_counts_from_begin_shutdown(self, pool, backend, clean_operations):
+        """The drain clock starts at the signal, not when the teardown gets round to it (#6021).
+
+        In the API, uvicorn drains HTTP before the lifespan teardown calls shutdown_graceful;
+        that time must come out of the drain budget, or release lands after the grace period.
+        """
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        op_id = await self._insert_pending(pool, bank_id)
+
+        started = asyncio.Event()
+
+        async def never_ending_executor(task_dict):
+            started.set()
+            await asyncio.Event().wait()
+
+        poller = WorkerPoller(backend=backend, worker_id="release-worker", executor=never_ending_executor)
+        task = await self._claim_ours(poller, op_id)
+        await poller.execute_task(task)
+        await asyncio.wait_for(started.wait(), timeout=5)
+
+        poller.begin_shutdown()
+        assert poller.is_shutdown, "the signal must stop intake at once"
+        await asyncio.sleep(2.0)  # the HTTP drain, already as long as the budget below
+
+        t0 = time.monotonic()
+        await poller.shutdown_graceful(timeout=2.0)
+        assert time.monotonic() - t0 < 1.5, "the drain must not restart its clock at teardown"
+
+        row = await pool.fetchrow("SELECT status, worker_id FROM async_operations WHERE operation_id = $1", op_id)
+        assert row["status"] == "pending"
+        assert row["worker_id"] is None
+
+    @pytest.mark.asyncio
     async def test_shutdown_does_not_touch_other_workers(self, pool, backend, clean_operations):
         """The release is scoped to this worker's own rows."""
         from hindsight_api.worker import WorkerPoller
@@ -1835,8 +2632,56 @@ class TestTaskReleaseOnStop:
         assert row["worker_id"] == "other-worker"
 
     @pytest.mark.asyncio
-    async def test_failed_terminal_write_releases_operation(self, pool, backend, clean_operations):
-        """If _mark_failed itself raises, the row is reconciled, not stranded."""
+    async def test_shutdown_release_visits_only_schemas_it_claimed_in(self, pool, backend, clean_operations):
+        """With many tenant schemas, shutdown must not walk them all.
+
+        One reclaim per schema across thousands of tenants outlasts a typical
+        termination grace period, so the process is killed before the release
+        (and the rest of the teardown) finishes. The worker can only own rows
+        where it claimed, so those schemas are the only ones it visits.
+        """
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        op_id = await self._insert_pending(pool, bank_id)
+
+        started = asyncio.Event()
+        block = asyncio.Event()
+
+        async def blocking_executor(task_dict):
+            started.set()
+            await block.wait()
+
+        poller = WorkerPoller(backend=backend, worker_id="release-worker", executor=blocking_executor)
+        task = await self._claim_ours(poller, op_id)
+        await poller.execute_task(task)
+        await asyncio.wait_for(started.wait(), timeout=5)
+
+        # From here on the deployment has thousands of tenants.
+        async def many_schemas():
+            return [None] + [f"tenant_{i}" for i in range(5000)]
+
+        poller._get_schemas = many_schemas
+        visited: list[str | None] = []
+        real_reclaim = poller._reclaim_own_processing_tasks
+
+        async def spy_reclaim(schema, **kwargs):
+            visited.append(schema)
+            return await real_reclaim(schema, **kwargs)
+
+        poller._reclaim_own_processing_tasks = spy_reclaim
+
+        await poller.shutdown_graceful(timeout=0.1)
+
+        assert visited == [task.schema], "shutdown must visit only the schemas this worker claimed in"
+        row = await pool.fetchrow("SELECT status, worker_id FROM async_operations WHERE operation_id = $1", op_id)
+        assert row["status"] == "pending", "the claimed row must still be handed back"
+        assert row["worker_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_failed_terminal_write_is_retried_until_it_lands(self, pool, backend, clean_operations):
+        """A 'failed' write that hits a dropped connection is retried, not abandoned (#3228, #5377)."""
         from hindsight_api.worker import WorkerPoller
 
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
@@ -1847,20 +2692,182 @@ class TestTaskReleaseOnStop:
             raise RuntimeError("executor blew up")
 
         poller = WorkerPoller(backend=backend, worker_id="release-worker", executor=failing_executor)
+        real_mark_failed = poller._mark_failed
+        calls = 0
 
-        async def broken_mark_failed(operation_id, error_message, schema):
-            raise RuntimeError("pool exhausted")
+        async def flaky_mark_failed(operation_id, error_message, schema):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionResetError("connection lost")
+            await real_mark_failed(operation_id, error_message, schema)
 
-        poller._mark_failed = broken_mark_failed
+        poller._mark_failed = flaky_mark_failed
 
         task = await self._claim_ours(poller, op_id)
         await poller.execute_task(task)
 
-        row = await self._wait_for_status(pool, op_id, "pending")
-        assert row["status"] == "pending", "a failed terminal write must not strand the row"
-        assert row["worker_id"] is None
-        assert row["claimed_at"] is None
-        assert row["retry_count"] == 1
+        row = await self._wait_for_status(pool, op_id, "failed")
+        assert row["status"] == "failed"
+        assert calls == 2
+
+    @pytest.mark.asyncio
+    async def test_lost_completed_write_does_not_mark_finished_work_failed(self, pool, backend, clean_operations):
+        """Work that ran must end 'completed' even if the first 'completed' write fails (#5377).
+
+        Before, the failing write fell into the failure path and a retain whose
+        facts were already stored could be recorded as 'failed'.
+        """
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        op_id = await self._insert_pending(pool, bank_id)
+
+        async def ok_executor(task_dict):
+            return None
+
+        poller = WorkerPoller(backend=backend, worker_id="release-worker", executor=ok_executor)
+        real_mark_completed = poller._mark_completed
+        calls = 0
+
+        async def flaky_mark_completed(operation_id, schema):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionResetError("connection lost")
+            await real_mark_completed(operation_id, schema)
+
+        poller._mark_completed = flaky_mark_completed
+
+        task = await self._claim_ours(poller, op_id)
+        await poller.execute_task(task)
+
+        row = await self._wait_for_status(pool, op_id, "completed")
+        assert row["status"] == "completed"
+        assert calls == 2
+
+    @pytest.mark.asyncio
+    async def test_terminal_write_past_deadline_shuts_worker_down(self, pool, backend, clean_operations, monkeypatch):
+        """If the status can never be written, the worker exits so restart recovery hands the row back."""
+        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker import poller as poller_module
+
+        monkeypatch.setattr(poller_module, "TERMINAL_WRITE_DEADLINE_S", 0.0)
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        op_id = await self._insert_pending(pool, bank_id)
+
+        async def ok_executor(task_dict):
+            return None
+
+        poller = WorkerPoller(backend=backend, worker_id="release-worker", executor=ok_executor)
+
+        async def broken_mark_completed(operation_id, schema):
+            raise ConnectionResetError("connection lost")
+
+        poller._mark_completed = broken_mark_completed
+        exited = asyncio.Event()
+        poller._exit_process = exited.set
+
+        task = await self._claim_ours(poller, op_id)
+        await poller.execute_task(task)
+        await asyncio.wait_for(exited.wait(), timeout=5.0)
+
+        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", op_id)
+        assert row["status"] == "processing", "finished work must not be marked failed or requeued here"
+        assert await poller.recover_own_tasks() == 1
+
+
+class TestTerminalWriteToADroppedSchema:
+    """A task whose schema is dropped while it runs must not take the worker down.
+
+    Deleting a tenant drops its schema, ``async_operations`` included. A task
+    still in flight then fails every terminal write with "relation does not
+    exist", which used to run out ``TERMINAL_WRITE_DEADLINE_S`` and SIGTERM the
+    worker, dropping every other task on it. The row is gone, so there is
+    nothing to mark and nothing for restart recovery to hand back.
+    """
+
+    @staticmethod
+    def _task(schema):
+        from hindsight_api.worker.poller import ClaimedTask
+
+        return ClaimedTask(operation_id=str(uuid.uuid4()), task_dict={}, schema=schema)
+
+    @staticmethod
+    def _poller(backend, exited):
+        from hindsight_api.worker import WorkerPoller
+
+        async def executor(task_dict):
+            return None
+
+        poller = WorkerPoller(backend=backend, worker_id="dropped-schema-worker", executor=executor)
+        poller._exit_process = exited.set
+        return poller
+
+    @pytest.mark.asyncio
+    async def test_a_dropped_schema_drops_the_task_and_keeps_the_worker(self, backend, monkeypatch):
+        import asyncpg
+
+        from hindsight_api.worker import poller as poller_module
+
+        monkeypatch.setattr(poller_module, "TERMINAL_WRITE_DEADLINE_S", 0.0)
+        exited = asyncio.Event()
+        poller = self._poller(backend, exited)
+        gone = f"tenant_gone_{uuid.uuid4().hex[:8]}"
+
+        async def write():
+            raise asyncpg.exceptions.UndefinedTableError(f'relation "{gone}.async_operations" does not exist')
+
+        assert await poller._write_terminal(self._task(gone), "completed", write) is False
+        assert not exited.is_set(), "a dropped schema must not shut the worker down"
+
+    @pytest.mark.asyncio
+    async def test_a_missing_table_elsewhere_still_shuts_down(self, backend, isolated_ops_schema, monkeypatch):
+        """The operations table exists, so the row is still there to be recovered: keep the old path."""
+        import asyncpg
+
+        from hindsight_api.worker import poller as poller_module
+
+        monkeypatch.setattr(poller_module, "TERMINAL_WRITE_DEADLINE_S", 0.0)
+        exited = asyncio.Event()
+        poller = self._poller(backend, exited)
+
+        async def write():
+            raise asyncpg.exceptions.UndefinedTableError('relation "some_other_table" does not exist')
+
+        assert await poller._write_terminal(self._task(isolated_ops_schema), "completed", write) is False
+        assert exited.is_set()
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_db_still_shuts_down(self, backend, monkeypatch):
+        from hindsight_api.worker import poller as poller_module
+
+        monkeypatch.setattr(poller_module, "TERMINAL_WRITE_DEADLINE_S", 0.0)
+        exited = asyncio.Event()
+        poller = self._poller(backend, exited)
+
+        async def write():
+            raise ConnectionResetError("connection lost")
+
+        assert await poller._write_terminal(self._task(f"tenant_gone_{uuid.uuid4().hex[:8]}"), "failed", write) is False
+        assert exited.is_set()
+
+    def test_missing_relation_is_found_through_wrapping(self):
+        import asyncpg
+
+        from hindsight_api.worker.poller import _is_missing_relation
+
+        try:
+            try:
+                raise asyncpg.exceptions.InvalidSchemaNameError('schema "tenant_x" does not exist')
+            except Exception as inner:
+                raise RuntimeError("mark failed") from inner
+        except RuntimeError as outer:
+            assert _is_missing_relation(outer)
+        assert _is_missing_relation(Exception("ORA-00942: table or view does not exist"))
+        assert not _is_missing_relation(ConnectionResetError("connection lost"))
 
 
 class TestConcurrentWorkers:
@@ -1893,24 +2900,24 @@ class TestConcurrentWorkers:
         # worker's claims down to our bank — parallel test files may contribute
         # other pending rows that these workers legitimately pick up.
         workers_claimed: dict[str, list[str]] = {"worker-1": [], "worker-2": [], "worker-3": []}
+        pollers = {
+            worker_id: WorkerPoller(backend=backend, worker_id=worker_id, executor=lambda x: None)
+            for worker_id in workers_claimed
+        }
 
         async def claim_for_worker(worker_id: str):
-            poller = WorkerPoller(
-                backend=backend,
-                worker_id=worker_id,
-                executor=lambda x: None,
-            )
-            claimed = await poller.claim_batch()
-            workers_claimed[worker_id] = [
+            claimed = await pollers[worker_id].claim_batch()
+            workers_claimed[worker_id] += [
                 task.operation_id for task in claimed if task.task_dict.get("bank_id") == bank_id
             ]
 
-        # Run all workers concurrently
-        await asyncio.gather(
-            claim_for_worker("worker-1"),
-            claim_for_worker("worker-2"),
-            claim_for_worker("worker-3"),
-        )
+        # Poll all workers concurrently, a few cycles. One cycle need not drain everything: a
+        # candidate lost to SKIP LOCKED makes a claim return fewer rows than are free, and the next
+        # poll takes it (see _claim_shared_tasks). Asserting on a single cycle failed in CI with 9/10.
+        for _ in range(5):
+            await asyncio.gather(*(claim_for_worker(worker_id) for worker_id in workers_claimed))
+            if sum(len(claimed) for claimed in workers_claimed.values()) >= 10:
+                break
 
         # Verify no duplicates - each task claimed by exactly one worker
         all_claimed = workers_claimed["worker-1"] + workers_claimed["worker-2"] + workers_claimed["worker-3"]
@@ -3130,14 +4137,15 @@ async def test_pending_breakdown_explains_unclaimable_rows(pool, backend, clean_
     #   * retry_blocked - failed once, scheduled an hour out
     #   * assigned      - worker_id stamped (e.g. left over from a prior crash
     #                     that re-queued without clearing worker_id)
-    #   * claimable     - normal retain ready to go
-    #   * consolidation - normal consolidation, also claimable
+    #   * a plain retain and a plain consolidation, which land in `total`
+    #     only — the line reports no `claimable` residual (#4527), because the
+    #     claim query's serialization predicates are not modelled here.
     rows = [
         ("batch_retain", None, None, None),  # payload_null
         ("retain", json.dumps({"type": "test"}), "future", None),  # retry_blocked
         ("retain", json.dumps({"type": "test"}), None, "ghost-worker"),  # assigned
-        ("retain", json.dumps({"type": "test"}), None, None),  # claimable
-        ("consolidation", json.dumps({"type": "test"}), None, None),  # claimable
+        ("retain", json.dumps({"type": "test"}), None, None),
+        ("consolidation", json.dumps({"type": "test"}), None, None),
     ]
     for op_type, payload, retry_marker, worker_id in rows:
         op_id = uuid.uuid4()
@@ -3158,7 +4166,7 @@ async def test_pending_breakdown_explains_unclaimable_rows(pool, backend, clean_
             worker_id,
         )
 
-    # Trigger one stats emit. _last_progress_log starts at 0, so the first call
+    # Trigger one stats emit. _last_progress_log starts at -inf, so the first call
     # always logs.
     with caplog.at_level(logging.INFO, logger="hindsight_api.worker.poller"):
         await poller._log_progress_if_due()
@@ -3185,8 +4193,11 @@ async def test_pending_breakdown_explains_unclaimable_rows(pool, backend, clean_
     assert buckets["batch_retain"]["payload_null"] >= 1
     assert buckets["retain"]["retry_blocked"] >= 1
     assert buckets["retain"]["assigned"] >= 1
-    assert buckets["retain"]["claimable"] >= 1
-    assert buckets["consolidation"]["claimable"] >= 1
+    assert buckets["retain"]["total"] >= 3
+    assert buckets["consolidation"]["total"] >= 1
+    # No claimable residual: it ignored the claim query's serialization
+    # predicates and overstated what the next poll would pick up (#4527).
+    assert "claimable" not in buckets["retain"]
 
 
 class TestSummariseChildErrorMessages:
@@ -3290,6 +4301,89 @@ class TestMarkFailedParentPropagation:
             status,
             meta_json,
         )
+
+    @pytest.mark.asyncio
+    async def test_cancelled_sibling_counts_as_done_and_settles_parent(self, pool, backend, clean_operations):
+        """A cancelled child must not strand the parent in 'processing' (issue #4131).
+
+        The poller's copy of the rollup mirrors MemoryEngine._maybe_update_parent_operation:
+        'cancelled' is a done state, and with no failures the parent settles on 'cancelled'.
+        """
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+
+        parent_id = uuid.uuid4()
+        cancelled_child_id = uuid.uuid4()
+        last_child_id = uuid.uuid4()
+
+        await self._insert_op(
+            pool, op_id=parent_id, bank_id=bank_id, operation_type="batch_retain", status="processing"
+        )
+        await self._insert_op(
+            pool,
+            op_id=cancelled_child_id,
+            bank_id=bank_id,
+            operation_type="retain",
+            status="cancelled",
+            result_metadata={"parent_operation_id": str(parent_id)},
+        )
+        await self._insert_op(
+            pool,
+            op_id=last_child_id,
+            bank_id=bank_id,
+            operation_type="retain",
+            status="processing",
+            result_metadata={"parent_operation_id": str(parent_id)},
+        )
+
+        poller = WorkerPoller(backend=backend, worker_id="test-worker-1", executor=lambda x: None)
+        await poller._mark_completed(str(last_child_id), None)
+
+        parent_status = await pool.fetchval("SELECT status FROM async_operations WHERE operation_id = $1", parent_id)
+        assert parent_status == "cancelled", f"parent must not be left in 'processing', got '{parent_status}'"
+
+    @pytest.mark.asyncio
+    async def test_failed_sibling_outranks_cancelled_one(self, pool, backend, clean_operations):
+        """A real failure still wins over a cancellation — it carries a cause to surface."""
+        from hindsight_api.worker import WorkerPoller
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+
+        parent_id = uuid.uuid4()
+        cancelled_child_id = uuid.uuid4()
+        last_child_id = uuid.uuid4()
+
+        await self._insert_op(
+            pool, op_id=parent_id, bank_id=bank_id, operation_type="batch_retain", status="processing"
+        )
+        await self._insert_op(
+            pool,
+            op_id=cancelled_child_id,
+            bank_id=bank_id,
+            operation_type="retain",
+            status="cancelled",
+            result_metadata={"parent_operation_id": str(parent_id)},
+        )
+        await self._insert_op(
+            pool,
+            op_id=last_child_id,
+            bank_id=bank_id,
+            operation_type="retain",
+            status="processing",
+            result_metadata={"parent_operation_id": str(parent_id)},
+        )
+
+        poller = WorkerPoller(backend=backend, worker_id="test-worker-1", executor=lambda x: None)
+        await poller._mark_failed(str(last_child_id), "DB constraint violation", schema=None)
+
+        parent_row = await pool.fetchrow(
+            "SELECT status, error_message FROM async_operations WHERE operation_id = $1", parent_id
+        )
+        assert parent_row["status"] == "failed"
+        assert "DB constraint violation" in parent_row["error_message"]
 
     @pytest.mark.asyncio
     async def test_mark_failed_finalises_parent_when_last_sibling_fails(self, pool, backend, clean_operations):
@@ -4883,7 +5977,7 @@ class TestTerminalOperationRetention:
     @pytest.mark.asyncio
     async def test_oracle_backend_resets_default_schema_on_pooled_connection(self):
         from hindsight_api.engine.db.oracle import OracleBackend
-        from hindsight_api.engine.memory_engine import _current_schema
+        from hindsight_api.schema_context import _current_schema
 
         backend = OracleBackend()
         backend._default_schema = "APP_USER"
@@ -4911,7 +6005,7 @@ class TestTerminalOperationRetention:
     @pytest.mark.asyncio
     async def test_oracle_backend_discovers_session_user_before_first_schema_switch(self):
         from hindsight_api.engine.db.oracle import OracleBackend
-        from hindsight_api.engine.memory_engine import _current_schema
+        from hindsight_api.schema_context import _current_schema
 
         backend = OracleBackend()
         cursor = MagicMock()
@@ -4931,3 +6025,211 @@ class TestTerminalOperationRetention:
             'ALTER SESSION SET CURRENT_SCHEMA = "APP_USER"',
         ]
         assert backend._default_schema == "APP_USER"
+
+
+class TestCancelledStatusIsFinal:
+    """`DELETE /operations/{id}` may now cancel a 'processing' row (issue #4131).
+
+    Cancellation is cooperative: the worker running the operation only notices at
+    its next checkpoint, so every one of its status writes can still land *after*
+    an operator cancelled. None of them may overwrite 'cancelled' — otherwise the
+    operator's decision is silently reverted, and `_schedule_retry` in particular
+    would put the cancelled work back on the queue to be re-claimed.
+    """
+
+    async def _cancelled_op(self, pool, op_type: str = "consolidation") -> uuid.UUID:
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        op_id = uuid.uuid4()
+        await _ensure_bank(pool, bank_id)
+        await pool.execute(
+            """
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, worker_id)
+            VALUES ($1, $2, $3, 'cancelled', 'test-worker-1')
+            """,
+            op_id,
+            bank_id,
+            op_type,
+        )
+        return op_id
+
+    def _poller(self, backend):
+        from hindsight_api.worker import WorkerPoller
+
+        return WorkerPoller(backend=backend, worker_id="test-worker-1", executor=AsyncMock())
+
+    @pytest.mark.asyncio
+    async def test_mark_failed_does_not_overwrite_cancelled(self, pool, backend, clean_operations):
+        op_id = await self._cancelled_op(pool)
+
+        await self._poller(backend)._mark_failed(str(op_id), "boom", None)
+
+        row = await pool.fetchrow("SELECT status, error_message FROM async_operations WHERE operation_id = $1", op_id)
+        assert row["status"] == "cancelled"
+        assert row["error_message"] is None
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_does_not_requeue_cancelled(self, pool, backend, clean_operations):
+        """The important one: without the guard the row goes back to 'pending' and is re-claimed."""
+        op_id = await self._cancelled_op(pool)
+
+        retry_at = datetime.now(UTC) + timedelta(seconds=60)
+        await self._poller(backend)._schedule_retry(str(op_id), retry_at, "transient", None)
+
+        row = await pool.fetchrow(
+            "SELECT status, retry_count, next_retry_at FROM async_operations WHERE operation_id = $1", op_id
+        )
+        assert row["status"] == "cancelled"
+        assert (row["retry_count"] or 0) == 0
+        assert row["next_retry_at"] is None
+
+    @pytest.mark.asyncio
+    async def test_defer_does_not_requeue_cancelled(self, pool, backend, clean_operations):
+        op_id = await self._cancelled_op(pool)
+
+        exec_date = datetime.now(UTC) + timedelta(seconds=60)
+        await self._poller(backend)._defer_operation(str(op_id), exec_date, "quota", None)
+
+        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", op_id)
+        assert row["status"] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_mark_completed_does_not_overwrite_cancelled(self, pool, backend, clean_operations):
+        """Already guarded on status='processing' — asserted here so it stays that way."""
+        op_id = await self._cancelled_op(pool)
+
+        await self._poller(backend)._mark_completed(str(op_id), None)
+
+        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", op_id)
+        assert row["status"] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_executor_failure_after_cancel_leaves_row_cancelled(self, pool, backend, clean_operations):
+        """End-to-end: a task cancelled mid-flight that then raises stays 'cancelled'."""
+        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker.poller import ClaimedTask
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        op_id = uuid.uuid4()
+        payload = json.dumps({"type": "consolidation", "operation_id": str(op_id), "bank_id": bank_id})
+        await _ensure_bank(pool, bank_id)
+        await pool.execute(
+            """
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id)
+            VALUES ($1, $2, 'consolidation', 'processing', $3::jsonb, 'test-worker-1')
+            """,
+            op_id,
+            bank_id,
+            payload,
+        )
+
+        async def cancel_then_fail(task_dict):
+            # An operator cancels while the task is running, then the task raises.
+            await pool.execute(
+                "UPDATE async_operations SET status = 'cancelled', updated_at = now() WHERE operation_id = $1",
+                op_id,
+            )
+            raise RuntimeError("boom")
+
+        poller = WorkerPoller(backend=backend, worker_id="test-worker-1", executor=cancel_then_fail)
+        await poller.execute_task(ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None))
+        assert await poller.wait_for_active_tasks(timeout=5.0)
+
+        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", op_id)
+        assert row["status"] == "cancelled", "a cancelled operation must not be resurrected by the failure path"
+
+    @pytest.mark.asyncio
+    async def test_task_that_cancels_itself_and_defers_ends_cancelled_and_uncounted(
+        self, pool, backend, clean_operations
+    ):
+        """A hook that decides its operation should not run (using
+        RequestContext.operation_id) can cancel it and raise DeferOperation: the
+        guarded deferral leaves the row cancelled, and since a deferral is not a
+        terminal outcome no completion is recorded, success or failure.
+        """
+        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker.exceptions import DeferOperation
+        from hindsight_api.worker.poller import ClaimedTask
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        op_id = uuid.uuid4()
+        payload = json.dumps({"type": "batch_retain", "operation_id": str(op_id), "bank_id": bank_id})
+        await _ensure_bank(pool, bank_id)
+        await pool.execute(
+            """
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id)
+            VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1')
+            """,
+            op_id,
+            bank_id,
+            payload,
+        )
+
+        async def cancel_then_defer(task_dict):
+            await pool.execute(
+                "UPDATE async_operations SET status = 'cancelled', error_message = 'not run', updated_at = now() "
+                "WHERE operation_id = $1",
+                op_id,
+            )
+            raise DeferOperation(exec_date=datetime.now(UTC), reason="not run")
+
+        poller = WorkerPoller(backend=backend, worker_id="test-worker-1", executor=cancel_then_defer)
+        collector = MagicMock()
+        with patch("hindsight_api.worker.poller.get_metrics_collector", return_value=collector):
+            await poller._execute_task_inner(
+                ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None)
+            )
+
+        row = await pool.fetchrow("SELECT status, error_message FROM async_operations WHERE operation_id = $1", op_id)
+        assert row["status"] == "cancelled"
+        assert row["error_message"] == "not run"
+        collector.record_operation_result.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_finished_task_wakes_the_idle_poll_at_once():
+    """A slot freed mid-wait is refilled now, not after the rest of the poll interval (#5650)."""
+    from hindsight_api.worker import WorkerPoller
+
+    poller = WorkerPoller(backend=MagicMock(), worker_id="w-wake", executor=AsyncMock(), poll_interval_ms=60_000)
+    poller.claim_batch = AsyncMock(return_value=[])
+    poller._log_progress_if_due = AsyncMock()
+    poller._active_tasks["op-1"] = MagicMock()
+    poller._in_flight_count = 1
+    poller._in_flight_by_type["retain"] = 1
+
+    async def claims_reach(n: int) -> None:
+        while poller.claim_batch.await_count < n:
+            await asyncio.sleep(0.01)
+
+    polling = asyncio.create_task(poller._poll_loop())
+    await asyncio.wait_for(claims_reach(1), timeout=5)
+    await asyncio.sleep(0.05)
+    assert poller.claim_batch.await_count == 1  # idle: nothing wakes it before the 60 s interval
+
+    await poller._cleanup_task("op-1", "retain")
+    # Well under the 60 s interval, so only the wake can produce the second claim.
+    await asyncio.wait_for(claims_reach(2), timeout=5)
+
+    poller._shutdown.set()
+    await asyncio.wait_for(polling, timeout=1)
+
+
+def test_sigterm_stops_poller_intake_then_runs_previous_handler():
+    """The API's SIGTERM stops the embedded poller's claims before uvicorn's own drain (#6021)."""
+    import signal
+
+    from hindsight_api.api.http import _stop_claiming_on_sigterm
+
+    server_calls: list[int] = []
+    original = signal.signal(signal.SIGTERM, lambda signum, frame: server_calls.append(signum))
+    loop = asyncio.new_event_loop()
+    try:
+        poller = MagicMock()
+        _stop_claiming_on_sigterm(poller, loop)
+        signal.raise_signal(signal.SIGTERM)
+        loop.run_until_complete(asyncio.sleep(0))
+        poller.begin_shutdown.assert_called_once_with()
+        assert server_calls == [signal.SIGTERM], "uvicorn's handler must still run"
+    finally:
+        signal.signal(signal.SIGTERM, original)
+        loop.close()

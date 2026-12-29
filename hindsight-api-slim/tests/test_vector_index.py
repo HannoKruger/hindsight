@@ -15,14 +15,7 @@ from hindsight_api._vector_index import (
 )
 from hindsight_api.engine.retain import bank_utils
 from hindsight_api.migrations import _bootstrap_vector_extension_for_migrations
-
-
-class RecordingConn:
-    def __init__(self):
-        self.statements = []
-
-    def execute(self, statement, *args, **kwargs):
-        self.statements.append(str(statement))
+from tests.pg_extension_fakes import FakePgConnection
 
 
 def test_validate_extension_accepts_scann():
@@ -61,33 +54,49 @@ def test_index_type_keyword_scann_round_trips_pg_indexes_indexdef():
 
 
 def test_bootstrap_extension_scann_installs_vector_before_alloydb_scann():
-    conn = RecordingConn()
+    conn = FakePgConnection()
 
     bootstrap_extension(conn, "scann")
 
-    assert conn.statements == [
-        "CREATE EXTENSION IF NOT EXISTS vector",
-        "CREATE EXTENSION IF NOT EXISTS alloydb_scann CASCADE",
-    ]
+    assert conn.created_extensions() == ["vector", "alloydb_scann"]
+
+
+def test_bootstrap_extension_skips_ddl_when_installed():
+    """An installed extension must not be re-created.
+
+    CREATE EXTENSION IF NOT EXISTS is a no-op on a writable session but an
+    error on a read-only one, and that pointless failure aborts the
+    transaction — which used to strand the migration advisory lock (#4611).
+    """
+    conn = FakePgConnection(extensions={"vector": ("public", True)})
+
+    bootstrap_extension(conn, "pgvector")
+
+    assert conn.created_extensions() == []
+
+
+def test_bootstrap_extension_still_installs_when_missing():
+    conn = FakePgConnection()
+
+    bootstrap_extension(conn, "pgvector")
+
+    assert conn.created_extensions() == ["vector"]
 
 
 def test_migration_bootstrap_vchord_skips_pgvector_preflight():
-    conn = RecordingConn()
+    conn = FakePgConnection()
 
     _bootstrap_vector_extension_for_migrations(conn, "vchord")
 
-    assert conn.statements == ["CREATE EXTENSION IF NOT EXISTS vchord CASCADE"]
+    assert conn.created_extensions() == ["vchord"]
 
 
 def test_migration_bootstrap_scann_uses_dispatcher_without_legacy_pgvector_check():
-    conn = RecordingConn()
+    conn = FakePgConnection()
 
     _bootstrap_vector_extension_for_migrations(conn, "scann")
 
-    assert conn.statements == [
-        "CREATE EXTENSION IF NOT EXISTS vector",
-        "CREATE EXTENSION IF NOT EXISTS alloydb_scann CASCADE",
-    ]
+    assert conn.created_extensions() == ["vector", "alloydb_scann"]
 
 
 def test_scann_index_creation_defers_until_table_is_large_enough():
@@ -111,12 +120,13 @@ def test_ann_search_tuning_settings_vchord_leaves_probes_to_index_defaults():
     # VectorChord 1.1 supports per-index fallback parameters for this; a
     # session GUC would override every index and can be invalid for listless or
     # mixed-layout indexes.
+    # Only the scan ceiling is set; it bounds a selective query's walk (#7005).
     assert ann_search_tuning_settings("vchord", kind="low_latency") == ()
-    assert ann_search_tuning_settings("vchord", kind="high_recall") == ()
+    assert ann_search_tuning_settings("vchord", kind="high_recall") == (("vchordrq.max_scan_tuples", "4000"),)
 
 
 def test_ann_search_tuning_settings_returns_empty_for_backends_without_knob():
-    for ext in ("vchord", "pgvectorscale", "pg_diskann", "scann"):
+    for ext in ("pgvectorscale", "pg_diskann", "scann"):
         assert ann_search_tuning_settings(ext, kind="low_latency") == ()
         assert ann_search_tuning_settings(ext, kind="high_recall") == ()
 

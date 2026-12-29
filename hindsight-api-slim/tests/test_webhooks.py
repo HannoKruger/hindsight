@@ -7,18 +7,27 @@ Covers:
 - HTTP API integration tests for CRUD and delivery listing endpoints
 """
 
+import hashlib
+import hmac
 import json
 import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import pytest_asyncio
+from aiohttp import web
 
 from hindsight_api import LLMConfig
 from hindsight_api.api import create_app
+from hindsight_api.config import clear_config_cache
 from hindsight_api.engine.memory_engine import MemoryEngine
+from hindsight_api.engine.query_analyzer import QueryAnalyzer
+from hindsight_api.engine.retain.fold import FoldMemberRef
+from hindsight_api.extensions import OperationValidationError
 from hindsight_api.webhooks.manager import MAX_ATTEMPTS, RETRY_DELAYS, WebhookManager
 from hindsight_api.webhooks.models import (
     ConsolidationEventData,
@@ -29,11 +38,53 @@ from hindsight_api.webhooks.models import (
     WebhookEvent,
     WebhookEventType,
 )
+from hindsight_api.webhooks.url_guard import GuardedWebhookClient, WebhookResponse, WebhookURLError, parse_allowlist
 from hindsight_api.worker.exceptions import RetryTaskAt
+from tests.aiohttp_stub import stub_server
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(params=["postgres", "buffered-store"])
+def retain_count_store(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Exercise counts against both immediate SQL writes and a commit-buffered store."""
+    from hindsight_api.engine.memories import get_memories, set_memories
+    from tests.test_memories_extension import InMemoryMemories
+
+    original_store = get_memories()
+    if request.param == "buffered-store":
+        set_memories(InMemoryMemories({}))
+    try:
+        yield
+    finally:
+        set_memories(original_store)
+
+
+@pytest_asyncio.fixture
+async def retain_count_memory(pg0_db_url: str, query_analyzer: QueryAnalyzer) -> AsyncIterator[MemoryEngine]:
+    """Real retain/outbox persistence with deterministic, torch-free embeddings."""
+    from hindsight_api.engine.task_backend import SyncTaskBackend
+    from tests.test_llm_reasoning_effort_env import DummyCrossEncoder
+    from tests.test_retain_same_document_concurrency import _StubEmbeddings
+
+    memory = MemoryEngine(
+        db_url=pg0_db_url,
+        memory_llm_provider="mock",
+        memory_llm_api_key="",
+        memory_llm_model="mock",
+        embeddings=_StubEmbeddings(),
+        cross_encoder=DummyCrossEncoder(),
+        query_analyzer=query_analyzer,
+        run_migrations=False,
+        task_backend=SyncTaskBackend(),
+    )
+    try:
+        await memory.initialize()
+        yield memory
+    finally:
+        await memory.close()
 
 
 def _make_event(bank_id: str = "bank-1") -> WebhookEvent:
@@ -52,15 +103,18 @@ def _make_delivery_task(
     url: str = "https://example.com/hook",
     retry_count: int = 0,
     webhook_id: str | None = None,
+    secret: str | None = None,
+    http_config: dict | None = None,
 ) -> dict:
     return {
         "type": "webhook_delivery",
         "bank_id": bank_id,
         "url": url,
-        "secret": None,
+        "secret": secret,
         "event_type": "consolidation.completed",
         "payload": '{"event":"consolidation.completed"}',
         "webhook_id": webhook_id,
+        "http_config": http_config,
         "_retry_count": retry_count,
     }
 
@@ -111,6 +165,59 @@ class TestHmacSigning:
         sig1 = manager._sign_payload("secret", b"payload-one")
         sig2 = manager._sign_payload("secret", b"payload-two")
         assert sig1 != sig2
+
+    def test_hmac_signing_matches_github_construction(self):
+        """The body-only signature is plain HMAC-SHA256 over the raw body.
+
+        This is what makes X-Hub-Signature-256 a legitimate name for it: a stock
+        GitHub-style receiver must verify it byte for byte.
+        """
+        manager = self._make_manager()
+        payload = b'{"event":"consolidation.completed"}'
+        expected = hmac.new(b"my-secret", payload, hashlib.sha256).hexdigest()
+        assert manager._sign_payload("my-secret", payload) == f"sha256={expected}"
+
+
+class TestTimestampedHmacSigning:
+    """Unit tests for WebhookManager._sign_payload_v2()."""
+
+    def _make_manager(self) -> WebhookManager:
+        pool = MagicMock()
+        return WebhookManager(backend=pool, global_webhooks=[])
+
+    def test_v2_format(self):
+        """_sign_payload_v2 returns 't=<unix>,v1=<64 hex chars>'."""
+        manager = self._make_manager()
+        sig = manager._sign_payload_v2("my-secret", b"hello world", 1772000000)
+        t_part, v1_part = sig.split(",")
+        assert t_part == "t=1772000000"
+        assert v1_part.startswith("v1=")
+        hex_part = v1_part[len("v1=") :]
+        assert len(hex_part) == 64
+        assert all(c in "0123456789abcdef" for c in hex_part)
+
+    def test_v2_signs_timestamp_dot_body(self):
+        """The MAC covers '<timestamp>.<raw body>', so the timestamp is authenticated."""
+        manager = self._make_manager()
+        payload = b'{"event":"consolidation.completed"}'
+        expected = hmac.new(b"secret", b"1772000000." + payload, hashlib.sha256).hexdigest()
+        assert manager._sign_payload_v2("secret", payload, 1772000000) == f"t=1772000000,v1={expected}"
+
+    def test_v2_differs_with_timestamp(self):
+        """A replayed body with a fresh timestamp cannot reuse the old MAC."""
+        manager = self._make_manager()
+        payload = b"payload"
+        sig1 = manager._sign_payload_v2("secret", payload, 1772000000)
+        sig2 = manager._sign_payload_v2("secret", payload, 1772000060)
+        assert sig1 != sig2
+
+    def test_v2_differs_from_body_only_signature(self):
+        """The two schemes must not collide - a body-only MAC is not a valid v2 MAC."""
+        manager = self._make_manager()
+        payload = b"payload"
+        body_only = manager._sign_payload("secret", payload)[len("sha256=") :]
+        v2 = manager._sign_payload_v2("secret", payload, 1772000000).split("v1=")[1]
+        assert body_only != v2
 
 
 class TestRetryConstants:
@@ -244,6 +351,49 @@ class TestFireEvent:
                 "DELETE FROM async_operations WHERE operation_type = 'webhook_delivery' AND bank_id = $1",
                 bank_id,
             )
+
+    @pytest.mark.asyncio
+    async def test_fire_event_shares_one_event_id_across_webhooks(self, memory: MemoryEngine):
+        """Every delivery of one event carries the same event_id; each delivery has its own id.
+
+        The event_id is also in the signed body, so receivers can dedupe on it.
+        """
+        bank_id = f"wh-evid-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(memory._pool, bank_id)
+        webhooks = [
+            WebhookConfig(
+                id="",
+                bank_id=None,
+                url=f"https://global.example.com/hook-{i}",
+                secret=None,
+                event_types=["consolidation.completed"],
+                enabled=True,
+            )
+            for i in range(2)
+        ]
+        manager = WebhookManager(backend=memory._backend, global_webhooks=webhooks)
+
+        event = _make_event(bank_id)
+        await manager.fire_event(event)
+
+        async with memory._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT operation_id, task_payload FROM async_operations "
+                "WHERE operation_type = 'webhook_delivery' AND bank_id = $1",
+                bank_id,
+            )
+            await conn.execute(
+                "DELETE FROM async_operations WHERE operation_type = 'webhook_delivery' AND bank_id = $1",
+                bank_id,
+            )
+
+        payloads = [
+            json.loads(r["task_payload"]) if isinstance(r["task_payload"], str) else r["task_payload"] for r in rows
+        ]
+        assert len(payloads) == 2
+        assert {p["event_id"] for p in payloads} == {event.event_id}
+        assert all(json.loads(p["payload"])["event_id"] == event.event_id for p in payloads)
+        assert len({r["operation_id"] for r in rows}) == 2
 
     @pytest.mark.asyncio
     async def test_fire_event_no_match_if_event_type_mismatch(
@@ -395,24 +545,158 @@ class TestFireEventWithConn:
 class TestHandleWebhookDelivery:
     """Integration tests for MemoryEngine._handle_webhook_delivery()."""
 
+    @staticmethod
+    @asynccontextmanager
+    async def _receiver(
+        memory: MemoryEngine, handler=None
+    ) -> AsyncIterator[tuple[str, list[web.Request], list[bytes]]]:
+        """Serve a loopback receiver and point delivery at it.
+
+        The engine's client blocks loopback (SSRF guard), so it is swapped for a
+        guarded client whose allowlist permits 127.0.0.1 — the real aiohttp path,
+        just with the receiver allowlisted.
+        """
+        requests: list[web.Request] = []
+        bodies: list[bytes] = []
+
+        async def record(request: web.Request) -> web.StreamResponse:
+            requests.append(request)
+            bodies.append(await request.read())
+            if handler is not None:
+                return await handler(request)
+            return web.Response(text="ok")
+
+        client = GuardedWebhookClient(parse_allowlist(["127.0.0.1"]))
+        try:
+            async with stub_server(record) as base:
+                with patch.object(memory, "_webhook_client", client):
+                    yield f"{base}/hook", requests, bodies
+        finally:
+            await client.close()
+
     @pytest.mark.asyncio
     async def test_deliver_success(self, memory: MemoryEngine):
-        """A successful HTTP POST completes without raising."""
-        task_dict = _make_delivery_task(retry_count=0)
-
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-
-        with patch.object(memory._http_client, "post", new=AsyncMock(return_value=mock_response)):
+        """A successful HTTP POST completes without raising and sends the raw payload."""
+        async with self._receiver(memory) as (url, requests, bodies):
+            task_dict = _make_delivery_task(url=url, retry_count=0)
             # Should not raise
             await memory._handle_webhook_delivery(task_dict)
+
+        assert [r.method for r in requests] == ["POST"]
+        assert bodies == [task_dict["payload"].encode()]
+
+    @pytest.mark.asyncio
+    async def test_get_delivery_sends_params_and_no_body(self, memory: MemoryEngine):
+        """method=GET sends the configured query params and no body."""
+        async with self._receiver(memory) as (url, requests, bodies):
+            task_dict = _make_delivery_task(url=url, http_config={"method": "get", "params": {"k": "v"}})
+            await memory._handle_webhook_delivery(task_dict)
+
+        assert [r.method for r in requests] == ["GET"]
+        assert dict(requests[0].query) == {"k": "v"}
+        assert bodies == [b""]
+
+    @classmethod
+    async def _capture_headers(cls, memory: MemoryEngine, task_dict: dict) -> dict[str, str]:
+        """Run one delivery against a loopback receiver and return the headers it saw."""
+        async with cls._receiver(memory) as (url, requests, _bodies):
+            await memory._handle_webhook_delivery({**task_dict, "url": url})
+        return dict(requests[0].headers)
+
+    @pytest.mark.asyncio
+    async def test_unsigned_delivery_sends_no_signature_headers(self, memory: MemoryEngine):
+        """Without a secret there is nothing to sign, so no signature header is sent."""
+        headers = await self._capture_headers(memory, _make_delivery_task(secret=None))
+
+        assert "X-Hindsight-Signature" not in headers
+        assert "X-Hub-Signature-256" not in headers
+        assert "X-Hindsight-Signature-V2" not in headers
+
+    @pytest.mark.asyncio
+    async def test_signed_delivery_emits_both_body_only_signature_headers(self, memory: MemoryEngine):
+        """X-Hub-Signature-256 carries the same value as X-Hindsight-Signature.
+
+        Same secret, same algorithm, same bytes: the second name exists only so stock
+        GitHub-style receivers can verify without a Hindsight-specific shim.
+        """
+        task_dict = _make_delivery_task(secret="my-secret")
+        headers = await self._capture_headers(memory, task_dict)
+
+        payload_bytes = task_dict["payload"].encode()
+        expected = "sha256=" + hmac.new(b"my-secret", payload_bytes, hashlib.sha256).hexdigest()
+        assert headers["X-Hindsight-Signature"] == expected
+        assert headers["X-Hub-Signature-256"] == expected
+
+    @pytest.mark.asyncio
+    async def test_signed_delivery_emits_verifiable_timestamped_signature(self, memory: MemoryEngine):
+        """X-Hindsight-Signature-V2 verifies against '<t>.<body>' with a fresh timestamp."""
+        task_dict = _make_delivery_task(secret="my-secret")
+        before = int(datetime.now(timezone.utc).timestamp())
+        headers = await self._capture_headers(memory, task_dict)
+        after = int(datetime.now(timezone.utc).timestamp())
+
+        t_part, v1_part = headers["X-Hindsight-Signature-V2"].split(",")
+        timestamp = int(t_part[len("t=") :])
+        assert before <= timestamp <= after, "signature timestamp must be the attempt time"
+
+        payload_bytes = task_dict["payload"].encode()
+        expected = hmac.new(b"my-secret", f"{timestamp}.".encode() + payload_bytes, hashlib.sha256).hexdigest()
+        assert v1_part == f"v1={expected}"
+
+    @pytest.mark.asyncio
+    async def test_delivery_sends_event_and_delivery_ids(self, memory: MemoryEngine):
+        """X-Hindsight-Event-Id is the event's id; X-Hindsight-Delivery-Id is the delivery row id."""
+        delivery_id = str(uuid.uuid4())
+        task_dict = {**_make_delivery_task(), "event_id": "evt-1", "_operation_id": delivery_id}
+        headers = await self._capture_headers(memory, task_dict)
+
+        assert headers["X-Hindsight-Event-Id"] == "evt-1"
+        assert headers["X-Hindsight-Delivery-Id"] == delivery_id
+
+    @pytest.mark.asyncio
+    async def test_delivery_queued_before_event_ids_omits_the_header(self, memory: MemoryEngine):
+        """A task queued by an older server has no event_id, so no empty header is sent."""
+        headers = await self._capture_headers(memory, _make_delivery_task())
+
+        assert "X-Hindsight-Event-Id" not in headers
+
+    @pytest.mark.asyncio
+    async def test_custom_headers_cannot_override_signature_or_event(self, memory: MemoryEngine):
+        """http_config.headers must not be able to forge the event type or a signature.
+
+        The spread order in _handle_webhook_delivery is load-bearing: a receiver that
+        trusts these headers would otherwise be trusting caller-controlled values.
+        """
+        task_dict = _make_delivery_task(
+            secret="my-secret",
+            http_config={
+                "headers": {
+                    "X-Hindsight-Event": "attacker.controlled",
+                    "X-Hindsight-Signature": "sha256=forged",
+                    "X-Hub-Signature-256": "sha256=forged",
+                    "X-Hindsight-Signature-V2": "t=0,v1=forged",
+                    "X-Hindsight-Event-Id": "forged",
+                    "X-Custom": "kept",
+                }
+            },
+        )
+        headers = await self._capture_headers(memory, {**task_dict, "event_id": "evt-real"})
+
+        assert headers["X-Hindsight-Event"] == "consolidation.completed"
+        assert headers["X-Hindsight-Signature"] != "sha256=forged"
+        assert headers["X-Hub-Signature-256"] != "sha256=forged"
+        assert headers["X-Hindsight-Signature-V2"] != "t=0,v1=forged"
+        assert headers["X-Hindsight-Event-Id"] == "evt-real"
+        assert headers["X-Custom"] == "kept", "unrelated custom headers still pass through"
 
     @pytest.mark.asyncio
     async def test_deliver_failure_raises_retry_task_at(self, memory: MemoryEngine):
         """A failed HTTP POST raises RetryTaskAt when retries remain."""
         task_dict = _make_delivery_task(retry_count=0)
 
-        with patch.object(memory._http_client, "post", new=AsyncMock(side_effect=Exception("connection refused"))):
+        with patch.object(
+            memory._webhook_client, "request", new=AsyncMock(side_effect=Exception("connection refused"))
+        ):
             with pytest.raises(RetryTaskAt):
                 await memory._handle_webhook_delivery(task_dict)
 
@@ -421,7 +705,7 @@ class TestHandleWebhookDelivery:
         """When retry_count reaches MAX_ATTEMPTS-1, a failure raises the original exception."""
         task_dict = _make_delivery_task(retry_count=MAX_ATTEMPTS - 1)
 
-        with patch.object(memory._http_client, "post", new=AsyncMock(side_effect=Exception("server error"))):
+        with patch.object(memory._webhook_client, "request", new=AsyncMock(side_effect=Exception("server error"))):
             with pytest.raises(Exception, match="server error"):
                 await memory._handle_webhook_delivery(task_dict)
 
@@ -432,7 +716,7 @@ class TestHandleWebhookDelivery:
 
         task_dict = _make_delivery_task(retry_count=1)
 
-        with patch.object(memory._http_client, "post", new=AsyncMock(side_effect=Exception("fail"))):
+        with patch.object(memory._webhook_client, "request", new=AsyncMock(side_effect=Exception("fail"))):
             before = datetime.now(timezone.utc)
             with pytest.raises(RetryTaskAt) as exc_info:
                 await memory._handle_webhook_delivery(task_dict)
@@ -442,6 +726,53 @@ class TestHandleWebhookDelivery:
         expected_delay = RETRY_DELAYS[1]  # retry_count=1
         assert retry_at >= before + timedelta(seconds=expected_delay - 2)
         assert retry_at <= after + timedelta(seconds=expected_delay + 2)
+
+    @pytest.mark.asyncio
+    async def test_non_2xx_records_status_and_body_and_retries(self, memory: MemoryEngine):
+        """A 5xx is retried, and its status + body land in the delivery metadata."""
+
+        async def unavailable(request: web.Request) -> web.StreamResponse:
+            return web.Response(status=503, text="receiver down")
+
+        record = AsyncMock()
+        async with self._receiver(memory, unavailable) as (url, _requests, _bodies):
+            task_dict = {**_make_delivery_task(url=url), "_operation_id": str(uuid.uuid4())}
+            with patch.object(memory, "_update_webhook_delivery_metadata", new=record):
+                with pytest.raises(RetryTaskAt):
+                    await memory._handle_webhook_delivery(task_dict)
+
+        record.assert_awaited_once_with(task_dict["_operation_id"], 503, "receiver down")
+
+    @pytest.mark.asyncio
+    async def test_redirect_is_a_failed_delivery_not_followed(self, memory: MemoryEngine):
+        """A 3xx toward an internal address is not followed; it is a retryable failure."""
+
+        async def redirect(request: web.Request) -> web.StreamResponse:
+            raise web.HTTPFound("http://169.254.169.254/latest/meta-data/")
+
+        async with self._receiver(memory, redirect) as (url, requests, _bodies):
+            with pytest.raises(RetryTaskAt):
+                await memory._handle_webhook_delivery(_make_delivery_task(url=url))
+        assert len(requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_blocked_destination_fails_permanently(self, memory: MemoryEngine):
+        """The engine's own client refuses an internal destination, without retrying."""
+        seen: list[str] = []
+
+        async def handler(request: web.Request) -> web.StreamResponse:
+            seen.append(request.path)
+            return web.Response(text="INTERNAL_SECRET")
+
+        record = AsyncMock()
+        async with stub_server(handler) as base:
+            task_dict = {**_make_delivery_task(url=f"{base}/internal"), "_operation_id": str(uuid.uuid4())}
+            with patch.object(memory, "_update_webhook_delivery_metadata", new=record):
+                with pytest.raises(WebhookURLError):
+                    await memory._handle_webhook_delivery(task_dict)
+
+        assert seen == []
+        record.assert_awaited_once_with(task_dict["_operation_id"], None, None)
 
     @pytest.mark.asyncio
     async def test_execute_task_marks_operation_completed(self, memory: MemoryEngine):
@@ -467,10 +798,9 @@ class TestHandleWebhookDelivery:
             "operation_id": operation_id,
         }
 
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-
-        with patch.object(memory._http_client, "post", new=AsyncMock(return_value=mock_response)):
+        with patch.object(
+            memory._webhook_client, "request", new=AsyncMock(return_value=WebhookResponse(status_code=200, body="ok"))
+        ):
             await memory.execute_task(task_dict)
 
         async with memory._pool.acquire() as conn:
@@ -504,8 +834,88 @@ async def api_client(memory: MemoryEngine):
         yield client
 
 
+@pytest_asyncio.fixture
+async def webhook_validation_api_client():
+    """HTTP client with a mock engine for route-level validation failures."""
+    memory = MagicMock()
+    memory.audit_logger = None
+    app = create_app(memory, initialize_memory=False)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client, memory
+
+
 class TestWebhookHttpApi:
     """HTTP API integration tests for webhook CRUD endpoints."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "path", "json_body", "memory_method"),
+        [
+            ("POST", "/webhooks", {"url": "https://example.com/hook"}, "create_webhook"),
+            ("GET", "/webhooks", None, "list_webhooks"),
+            # Fixed uuids, not uuid.uuid4(): the value is interpolated into the
+            # parameter — and therefore into the test id — at collection time, and
+            # every xdist worker collects independently. Random ids made each
+            # worker's node-id list differ, so the shard aborted with "Different
+            # tests were collected between gw0 and gw2" whenever more than one
+            # worker picked these up. The endpoint never looks the id up (the
+            # validator rejects the call first), so any well-formed uuid does.
+            ("DELETE", "/webhooks/44499a74-6ba1-4c39-bc1e-7ee63635429d", None, "delete_webhook"),
+            ("PATCH", "/webhooks/66935c96-7b4c-417b-8c60-db8f102bafe9", {"enabled": False}, "update_webhook"),
+            ("GET", "/webhooks/75daa3bb-0cb3-4106-9bac-ac003d8f7b23/deliveries", None, "list_webhook_deliveries"),
+        ],
+    )
+    async def test_http_preserves_operation_validation_error(
+        self,
+        webhook_validation_api_client,
+        method: str,
+        path: str,
+        json_body: dict | None,
+        memory_method: str,
+    ):
+        """Webhook routes preserve validator status and reason instead of returning 500."""
+        api_client, memory = webhook_validation_api_client
+        setattr(
+            memory,
+            memory_method,
+            AsyncMock(side_effect=OperationValidationError("webhooks denied", status_code=403)),
+        )
+
+        response = await api_client.request(
+            method,
+            f"/v1/default/banks/validation-bank{path}",
+            json=json_body,
+        )
+
+        assert response.status_code == 403, response.text
+        assert response.json() == {"detail": "webhooks denied"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "path", "json_body"),
+        [
+            ("DELETE", "/webhooks/not-a-uuid", None),
+            ("PATCH", "/webhooks/not-a-uuid", {"enabled": False}),
+            ("GET", "/webhooks/not-a-uuid/deliveries", None),
+        ],
+    )
+    async def test_http_rejects_malformed_webhook_id(
+        self,
+        webhook_validation_api_client,
+        method: str,
+        path: str,
+        json_body: dict | None,
+    ):
+        """Malformed webhook IDs are client errors, not generic server failures."""
+        api_client, _ = webhook_validation_api_client
+        response = await api_client.request(
+            method,
+            f"/v1/default/banks/validation-bank{path}",
+            json=json_body,
+        )
+
+        assert response.status_code == 422, response.text
 
     @pytest.mark.asyncio
     async def test_http_create_webhook(self, api_client: httpx.AsyncClient):
@@ -574,6 +984,49 @@ class TestWebhookHttpApi:
         await api_client.delete(f"/v1/default/banks/{bank_id}/webhooks/{webhook_id}")
 
     @pytest.mark.asyncio
+    async def test_http_list_webhooks_pagination(self, api_client: httpx.AsyncClient):
+        """GET /webhooks pages: each page is capped and total counts every webhook."""
+        bank_id = f"http-wh-{uuid.uuid4().hex[:8]}"
+
+        created = []
+        for i in range(3):
+            resp = await api_client.post(
+                f"/v1/default/banks/{bank_id}/webhooks",
+                json={"url": f"https://example.com/page-{i}", "event_types": ["consolidation.completed"]},
+            )
+            assert resp.status_code == 201
+            created.append(resp.json()["id"])
+
+        try:
+            first = await api_client.get(
+                f"/v1/default/banks/{bank_id}/webhooks",
+                params={"limit": 2, "offset": 0},
+            )
+            assert first.status_code == 200
+            first_data = first.json()
+            assert first_data["total"] == 3
+            assert first_data["limit"] == 2
+            assert first_data["offset"] == 0
+            assert len(first_data["items"]) == 2
+
+            second = await api_client.get(
+                f"/v1/default/banks/{bank_id}/webhooks",
+                params={"limit": 2, "offset": 2},
+            )
+            assert second.status_code == 200
+            second_data = second.json()
+            assert second_data["total"] == 3
+            assert second_data["offset"] == 2
+            assert len(second_data["items"]) == 1
+
+            # The pages are disjoint and together cover every webhook on the bank.
+            paged_ids = [item["id"] for item in first_data["items"] + second_data["items"]]
+            assert sorted(paged_ids) == sorted(created)
+        finally:
+            for webhook_id in created:
+                await api_client.delete(f"/v1/default/banks/{bank_id}/webhooks/{webhook_id}")
+
+    @pytest.mark.asyncio
     async def test_http_delete_webhook(self, api_client: httpx.AsyncClient):
         """DELETE /webhooks/{id} removes the webhook; subsequent list returns empty for that bank."""
         bank_id = f"http-wh-{uuid.uuid4().hex[:8]}"
@@ -630,6 +1083,7 @@ class TestWebhookHttpApi:
                 "event_type": "consolidation.completed",
                 "payload": '{"event":"consolidation.completed"}',
                 "webhook_id": webhook_id,
+                "event_id": "evt-listed",
             }
         )
         async with memory._pool.acquire() as conn:
@@ -657,6 +1111,7 @@ class TestWebhookHttpApi:
             assert delivery["status"] == "completed"
             assert delivery["event_type"] == "consolidation.completed"
             assert delivery["attempts"] == 1
+            assert delivery["event_id"] == "evt-listed"
         finally:
             async with memory._pool.acquire() as conn:
                 await conn.execute("DELETE FROM async_operations WHERE operation_id = $1", delivery_id)
@@ -938,6 +1393,9 @@ class TestRetainCompletedWebhook:
         """WebhookEventType.RETAIN_COMPLETED has the correct string value."""
         assert WebhookEventType.RETAIN_COMPLETED == "retain.completed"
 
+    # Seeds the bank with a raw INSERT, so a store that owns its own storage never made one, and
+    # the retain callback's stats read finds no storage for it.
+    @pytest.mark.memory_backend_incompatible
     @pytest.mark.asyncio
     async def test_fire_retain_webhook_queues_per_document(self, memory: MemoryEngine, webhook_manager: WebhookManager):
         """_fire_retain_webhook queues one delivery task per content item."""
@@ -1090,6 +1548,111 @@ class TestRetainCompletedWebhook:
                 )
                 await conn.execute("DELETE FROM webhooks WHERE id = $1", webhook_id)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("children", [1, 2])
+    async def test_async_retain_webhook_reports_the_returned_operation_id(
+        self, retain_count_memory: MemoryEngine, request_context, retain_count_store, monkeypatch, children: int
+    ):
+        """The event names the operation the caller was given, not the child that ran it.
+
+        The API returns the parent of the queued sub-batches, so a child's id in the
+        event matches nothing the caller has, whether the batch was split or not.
+        """
+        memory = retain_count_memory
+        if children > 1:
+            monkeypatch.setenv("HINDSIGHT_API_RETAIN_BATCH_TOKENS", "1")
+            clear_config_cache()
+        async with self._retain_webhook(memory, request_context) as bank_id:
+            submitted = await memory.submit_async_retain(
+                bank_id=bank_id,
+                contents=[
+                    {"content": "Alice works at Google", "document_id": "doc-1"},
+                    {"content": "Bob works at Microsoft", "document_id": "doc-2"},
+                ],
+                request_context=request_context,
+            )
+            operation = await memory.get_operation_status(
+                bank_id, submitted["operation_id"], request_context=request_context
+            )
+            assert len(operation["child_operations"]) == children, "fixture precondition"
+
+            payloads = await self._retain_delivery_payloads(memory._pool, bank_id)
+            assert {p["data"]["document_id"]: p["operation_id"] for p in payloads} == {
+                "doc-1": submitted["operation_id"],
+                "doc-2": submitted["operation_id"],
+            }
+
+    @pytest.mark.asyncio
+    @pytest.mark.xdist_group("worker_tests")  # its queued retains could be claimed by a concurrent worker test
+    async def test_folded_retains_each_report_their_own_operation_id(
+        self, retain_count_memory: MemoryEngine, request_context, retain_count_store
+    ):
+        """Three queued appends that ran as one execution still send three callers' ids."""
+        memory = retain_count_memory
+        task_backend = memory._task_backend
+        async with self._retain_webhook(memory, request_context) as bank_id:
+            submitted = []
+            memory._task_backend = MagicMock(submit_task=AsyncMock())
+            try:
+                for turn in ("Alice works at Google.", "Bob works at Microsoft.", "Carol works at Amazon."):
+                    result = await memory.submit_async_retain(
+                        bank_id=bank_id,
+                        contents=[{"content": turn, "document_id": "chat", "update_mode": "append"}],
+                        request_context=request_context,
+                    )
+                    submitted.append(result["operation_id"])
+                queued = [call.args[0] for call in memory._task_backend.submit_task.await_args_list]
+            finally:
+                memory._task_backend = task_backend
+
+            # What the worker hands over after folding the second and third append into the first.
+            await memory._handle_batch_retain(
+                {
+                    **queued[0],
+                    "contents": [item for payload in queued for item in payload["contents"]],
+                    "_fold_members": [
+                        FoldMemberRef(operation_id=payload["operation_id"], items_count=1).to_payload()
+                        for payload in queued
+                    ],
+                }
+            )
+
+            payloads = await self._retain_delivery_payloads(memory._pool, bank_id)
+            assert [p["data"]["document_id"] for p in payloads] == ["chat"] * 3
+            assert sorted(p["operation_id"] for p in payloads) == sorted(submitted)
+
+    @staticmethod
+    @asynccontextmanager
+    async def _retain_webhook(memory: MemoryEngine, request_context) -> AsyncIterator[str]:
+        """A bank with one ``retain.completed`` webhook registered, removed afterwards."""
+        bank_id = f"wh-op-id-{uuid.uuid4().hex[:8]}"
+        webhook_id = uuid.uuid4()
+        original_manager = memory._webhook_manager
+        original_auto_consolidation = memory._config_resolver._global_config.enable_auto_consolidation
+        memory._webhook_manager = WebhookManager(backend=memory._backend, global_webhooks=[])
+        memory._config_resolver._global_config.enable_auto_consolidation = False
+        await _ensure_bank(memory._pool, bank_id)
+        try:
+            async with memory._pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO webhooks (id, bank_id, url, secret, event_types, enabled, created_at, updated_at)
+                    VALUES ($1, $2, $3, NULL, $4, true, NOW(), NOW())
+                    """,
+                    webhook_id,
+                    bank_id,
+                    "https://example.com/retain-hook",
+                    ["retain.completed"],
+                )
+            yield bank_id
+        finally:
+            memory._webhook_manager = original_manager
+            memory._config_resolver._global_config.enable_auto_consolidation = original_auto_consolidation
+            async with memory._pool.acquire() as conn:
+                await conn.execute("DELETE FROM async_operations WHERE bank_id = $1", bank_id)
+                await conn.execute("DELETE FROM webhooks WHERE id = $1", webhook_id)
+            await memory.delete_bank(bank_id, request_context=request_context)
+
     @staticmethod
     async def _retain_delivery_payloads(pool, bank_id: str) -> list[dict]:
         """Return the decoded event bodies of this bank's retain.completed deliveries."""
@@ -1179,6 +1742,190 @@ class TestRetainCompletedWebhook:
                 await conn.execute("DELETE FROM webhooks WHERE id = $1", webhook_id)
             await memory.delete_bank(bank_id, request_context=request_context)
 
+    @staticmethod
+    async def _insert_retain_webhook(pool, webhook_id, bank_id: str) -> None:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO webhooks (id, bank_id, url, secret, event_types, enabled, created_at, updated_at)
+                VALUES ($1, $2, $3, NULL, $4, true, NOW(), NOW())
+                """,
+                webhook_id,
+                bank_id,
+                "https://example.com/retain-hook",
+                ["retain.completed"],
+            )
+
+    @staticmethod
+    async def _cleanup_retain_webhook(memory: MemoryEngine, bank_id: str, webhook_id, request_context) -> None:
+        async with memory._pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM async_operations WHERE operation_type = 'webhook_delivery' AND bank_id = $1",
+                bank_id,
+            )
+            await conn.execute("DELETE FROM webhooks WHERE id = $1", webhook_id)
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+    @staticmethod
+    def _split_at(memory: MemoryEngine, monkeypatch, tokens_per_batch: int) -> list[int]:
+        """Force ``_run_retain_execution`` to split, and record how many sub-batches it made.
+
+        ``retain_batch_tokens`` is a static field read through the module-level
+        ``get_config``, so the override goes there rather than on the per-bank resolver.
+        Only that one field differs from the real config.
+
+        The returned list receives the sub-batch count. Without checking it these tests
+        would still pass if the batch never split at all — one sub-batch trivially satisfies
+        "fires once", and the invariant under test would go unexercised.
+        """
+        import dataclasses
+
+        from hindsight_api.config import _get_raw_config
+        from hindsight_api.engine import memory_engine as engine_module
+
+        narrowed = dataclasses.replace(_get_raw_config(), retain_batch_tokens=tokens_per_batch)
+        monkeypatch.setattr(engine_module, "get_config", lambda: narrowed)
+
+        counts: list[int] = []
+        real_iter = engine_module.iter_sub_batches
+
+        def _spy(*args, **kwargs):
+            # Counting means draining, and the retain loop consumes this lazily on purpose,
+            # so the spy re-yields from a list instead of returning the generator. Only the
+            # test pays for materialising it.
+            collected = list(real_iter(*args, **kwargs))
+            counts.append(len(collected))
+            return iter(collected)
+
+        monkeypatch.setattr(engine_module, "iter_sub_batches", _spy)
+        return counts
+
+    @pytest.mark.asyncio
+    async def test_retain_fires_outbox_once_across_packed_sub_batches(
+        self, memory: MemoryEngine, request_context, monkeypatch
+    ):
+        """Items packed across several sub-batches queue each document's event exactly once.
+
+        A pre-built callback covers the whole operation and queues one row per content item,
+        so it must fire on exactly one sub-batch — the last, inside its transaction. Nothing
+        else guarantees delivery at this level, and both ways of getting it wrong are
+        silent: never firing loses every webhook while the retain still reports success,
+        and firing per sub-batch multiplies them. Asserting the exact count catches both —
+        four documents across four sub-batches is 4, against 0 and 16.
+        """
+        bank_id = f"wh-packed-{uuid.uuid4().hex[:8]}"
+        webhook_id = uuid.uuid4()
+        original_manager = memory._webhook_manager
+        try:
+            memory._webhook_manager = WebhookManager(backend=memory._backend, global_webhooks=[])
+            await _ensure_bank(memory._pool, bank_id)
+            await self._insert_retain_webhook(memory._pool, webhook_id, bank_id)
+
+            # A budget small enough that each item lands in its own sub-batch.
+            split_counts = self._split_at(memory, monkeypatch, tokens_per_batch=12)
+            contents = [
+                {"content": f"Person {i} works at Company {i} in City {i}.", "document_id": f"doc-packed-{i}"}
+                for i in range(4)
+            ]
+
+            callback = memory._build_retain_outbox_callback(
+                bank_id=bank_id, contents=contents, operation_id="op-packed"
+            )
+            assert callback is not None
+            await memory.retain_batch_async(
+                bank_id=bank_id,
+                contents=contents,
+                request_context=request_context,
+                outbox_callback=callback,
+            )
+
+            if not (split_counts and split_counts[0] > 1):
+                # A store that owns retain persistence buffers to its own session and commits once,
+                # so the engine does not sub-batch for it and there are no slices to spread a
+                # webhook across. The delivery count below is still the property under test and
+                # still asserted; what is absent is the multi-slice SHAPE this case exists to
+                # exercise, so say that rather than fail as though the webhook misfired.
+                from hindsight_api.engine.memories import get_memories
+
+                if get_memories().store_owned:
+                    pytest.skip("the memories store does not sub-batch; no slices to fire across")
+            assert split_counts and split_counts[0] > 1, (
+                f"the batch never split, so nothing was tested (sub-batches: {split_counts})"
+            )
+            deliveries = await self._count_retain_deliveries(memory._pool, bank_id)
+            assert deliveries == len(contents), (
+                f"expected one retain.completed per document ({len(contents)}) fired from a single "
+                f"sub-batch, got {deliveries} across {split_counts[0]} sub-batches"
+            )
+        finally:
+            memory._webhook_manager = original_manager
+            await self._cleanup_retain_webhook(memory, bank_id, webhook_id, request_context)
+
+    @pytest.mark.asyncio
+    async def test_retain_fires_outbox_once_across_sliced_sub_batches(
+        self, memory: MemoryEngine, request_context, monkeypatch
+    ):
+        """One oversized item sliced into many sub-batches queues retain.completed ONCE.
+
+        The other way a batch splits: a single document too large for the budget is cut
+        into slices that all share a document_id and run sequentially. The slices are
+        generated rather than enumerated from the input, so "which one is last" is decided
+        differently here than for packed items and needs its own coverage.
+        """
+        bank_id = f"wh-sliced-{uuid.uuid4().hex[:8]}"
+        webhook_id = uuid.uuid4()
+        original_manager = memory._webhook_manager
+        try:
+            memory._webhook_manager = WebhookManager(backend=memory._backend, global_webhooks=[])
+            await _ensure_bank(memory._pool, bank_id)
+            await self._insert_retain_webhook(memory._pool, webhook_id, bank_id)
+
+            split_counts = self._split_at(memory, monkeypatch, tokens_per_batch=12)
+            # Long enough to span several native chunks: slices are cut on
+            # ``retain_chunk_size`` (3000 chars) boundaries, never inside one, so a body
+            # under that limit is a single chunk and yields a single sub-batch however
+            # small the token budget is. At ~12k chars this is four chunks, hence four
+            # slices — without the length the test passes without slicing anything.
+            contents = [
+                {
+                    "content": " ".join(f"Fact number {i} concerns Team {i} in Region {i}." for i in range(300)),
+                    "document_id": "doc-sliced",
+                }
+            ]
+
+            callback = memory._build_retain_outbox_callback(
+                bank_id=bank_id, contents=contents, operation_id="op-sliced"
+            )
+            assert callback is not None
+            await memory.retain_batch_async(
+                bank_id=bank_id,
+                contents=contents,
+                request_context=request_context,
+                outbox_callback=callback,
+            )
+
+            if not (split_counts and split_counts[0] > 1):
+                # A store that owns retain persistence buffers to its own session and commits once,
+                # so the engine does not sub-batch for it and there are no slices to spread a
+                # webhook across. The delivery count below is still the property under test and
+                # still asserted; what is absent is the multi-slice SHAPE this case exists to
+                # exercise, so say that rather than fail as though the webhook misfired.
+                from hindsight_api.engine.memories import get_memories
+
+                if get_memories().store_owned:
+                    pytest.skip("the memories store does not sub-batch; no slices to fire across")
+            assert split_counts and split_counts[0] > 1, (
+                f"the document was never sliced, so nothing was tested (sub-batches: {split_counts})"
+            )
+            deliveries = await self._count_retain_deliveries(memory._pool, bank_id)
+            assert deliveries == 1, (
+                f"expected exactly one retain.completed for the document, got {deliveries} "
+                f"across {split_counts[0]} slices"
+            )
+        finally:
+            memory._webhook_manager = original_manager
+            await self._cleanup_retain_webhook(memory, bank_id, webhook_id, request_context)
+
     @pytest.mark.asyncio
     async def test_retain_fires_outbox_when_final_batch_extracts_zero_facts(
         self, memory: MemoryEngine, request_context, monkeypatch
@@ -1193,13 +1940,14 @@ class TestRetainCompletedWebhook:
         """
         from hindsight_api.engine.response_models import TokenUsage
         from hindsight_api.engine.retain import fact_extraction
+        from hindsight_api.engine.retain.types import ExtractionResult
 
         bank_id = f"wh-zerofact-{uuid.uuid4().hex[:8]}"
         webhook_id = uuid.uuid4()
         original_manager = memory._webhook_manager
 
         async def _extract_no_facts(*args, **kwargs):
-            return [], [], TokenUsage()
+            return ExtractionResult([], [], TokenUsage())
 
         try:
             memory._webhook_manager = WebhookManager(backend=memory._backend, global_webhooks=[])
@@ -1241,12 +1989,16 @@ class TestRetainCompletedWebhook:
             await memory.delete_bank(bank_id, request_context=request_context)
 
     @pytest.mark.asyncio
-    async def test_retain_completed_payload_carries_memory_unit_count(self, memory: MemoryEngine, request_context):
+    @pytest.mark.parametrize("use_factory", [False, True])
+    async def test_retain_completed_payload_carries_memory_unit_count(
+        self, retain_count_memory: MemoryEngine, request_context, retain_count_store, use_factory: bool
+    ):
         """The event reports how many memory units the document owns afterwards.
 
         Without it a receiver cannot tell a document that produced memories from
         one that produced none — the event body is otherwise identical (#3040).
         """
+        memory = retain_count_memory
         bank_id = f"wh-count-{uuid.uuid4().hex[:8]}"
         webhook_id = uuid.uuid4()
         original_manager = memory._webhook_manager
@@ -1266,6 +2018,8 @@ class TestRetainCompletedWebhook:
                 )
 
             contents = [{"content": "Alice works at Google", "document_id": "doc-counted"}]
+            if use_factory:
+                contents.append({"content": "Bob works at Microsoft", "document_id": "doc-counted-other"})
             callback = memory._build_retain_outbox_callback(
                 bank_id=bank_id, contents=contents, operation_id="op-counted"
             )
@@ -1274,19 +2028,28 @@ class TestRetainCompletedWebhook:
                 bank_id=bank_id,
                 contents=contents,
                 request_context=request_context,
-                outbox_callback=callback,
+                outbox_callback=None if use_factory else callback,
+                outbox_callback_factory=(
+                    memory._build_retain_outbox_callback_factory(bank_id, "op-counted") if use_factory else None
+                ),
             )
 
-            stored_units = (
-                await memory.list_memory_units(
-                    bank_id, document_id="doc-counted", limit=1000, request_context=request_context
-                )
-            )["total"]
-            assert stored_units > 0, "fixture precondition: the mock LLM must extract facts here"
-
             payloads = await self._retain_delivery_payloads(memory._pool, bank_id)
-            assert len(payloads) == 1
-            assert payloads[0]["data"]["memory_unit_count"] == stored_units
+            assert len(payloads) == len(contents)
+            assert {payload["data"]["document_id"] for payload in payloads} == {
+                content["document_id"] for content in contents
+            }
+            for payload in payloads:
+                stored_units = (
+                    await memory.list_memory_units(
+                        bank_id,
+                        document_id=payload["data"]["document_id"],
+                        limit=1000,
+                        request_context=request_context,
+                    )
+                )["total"]
+                assert stored_units > 0, "fixture precondition: the mock LLM must extract facts here"
+                assert payload["data"]["memory_unit_count"] == stored_units
         finally:
             memory._webhook_manager = original_manager
             async with memory._pool.acquire() as conn:
@@ -1299,7 +2062,7 @@ class TestRetainCompletedWebhook:
 
     @pytest.mark.asyncio
     async def test_retain_completed_payload_reports_zero_for_zero_fact_document(
-        self, memory: MemoryEngine, request_context, monkeypatch
+        self, retain_count_memory: MemoryEngine, request_context, monkeypatch, retain_count_store
     ):
         """A document that extracted nothing must report ``memory_unit_count: 0``.
 
@@ -1309,13 +2072,15 @@ class TestRetainCompletedWebhook:
         """
         from hindsight_api.engine.response_models import TokenUsage
         from hindsight_api.engine.retain import fact_extraction
+        from hindsight_api.engine.retain.types import ExtractionResult
 
         bank_id = f"wh-zerocount-{uuid.uuid4().hex[:8]}"
+        memory = retain_count_memory
         webhook_id = uuid.uuid4()
         original_manager = memory._webhook_manager
 
         async def _extract_no_facts(*args, **kwargs):
-            return [], [], TokenUsage()
+            return ExtractionResult([], [], TokenUsage())
 
         try:
             memory._webhook_manager = WebhookManager(backend=memory._backend, global_webhooks=[])
@@ -1360,7 +2125,7 @@ class TestRetainCompletedWebhook:
 
     @pytest.mark.asyncio
     async def test_retain_completed_payload_counts_document_not_units_created(
-        self, memory: MemoryEngine, request_context
+        self, retain_count_memory: MemoryEngine, request_context, retain_count_store
     ):
         """Re-retaining unchanged content must not look like a zero-fact document.
 
@@ -1368,6 +2133,7 @@ class TestRetainCompletedWebhook:
         units while the document keeps every memory it already had. Reporting
         units *created* would raise a false alarm on every idempotent re-submit.
         """
+        memory = retain_count_memory
         bank_id = f"wh-delta-count-{uuid.uuid4().hex[:8]}"
         webhook_id = uuid.uuid4()
         original_manager = memory._webhook_manager

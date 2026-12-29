@@ -4,7 +4,7 @@
  * These tests require a running Hindsight API server.
  */
 
-import { HindsightClient, sdk } from "../src";
+import { HindsightClient, HindsightError, sdk } from "../src";
 
 // Test configuration
 const HINDSIGHT_API_URL = process.env.HINDSIGHT_API_URL || "http://localhost:8888";
@@ -219,22 +219,31 @@ describe("TestEndToEndWorkflow", () => {
 });
 
 describe("TestBankProfile", () => {
-  test("get bank profile", async () => {
+  // The bank profile endpoint was retired: it answers 410. Disposition traits and the
+  // reflect mission are bank configuration and are read from getBankConfig instead.
+  test("the profile endpoint is gone and the config carries its data", async () => {
     const bankId = randomBankId();
 
-    // Create bank with background
     await client.createBank(bankId, {
       name: "Test Agent",
-      background: "I am a helpful assistant for testing.",
+      reflectMission: "I am a helpful assistant for testing.",
     });
 
-    // Get bank profile
-    const profile = await client.getBankProfile(bankId);
+    // Plain try/catch rather than `.rejects`: this file runs under both jest and
+    // Deno's @std/expect shim, and only the matchers used elsewhere here are known
+    // to behave identically in both.
+    let caught: unknown;
+    try {
+      await client.getBankProfile(bankId);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(HindsightError);
+    expect((caught as HindsightError).statusCode).toBe(410);
 
-    expect(profile).not.toBeNull();
-    expect(profile.bank_id).toBe(bankId);
-    expect(profile.name).toBe("Test Agent");
-    expect(profile.background).toBe("I am a helpful assistant for testing.");
+    const { config } = await client.getBankConfig(bankId);
+    expect(config.reflect_mission).toBe("I am a helpful assistant for testing.");
+    expect(config.disposition_skepticism).toBeDefined();
   });
 });
 
@@ -408,9 +417,8 @@ describe("TestDeleteBank", () => {
     expect(response).not.toBeNull();
     expect(response!.success).toBe(true);
 
-    // Verify bank data is deleted - memories should be gone
-    const memories = await client.listMemories(bankId);
-    expect(memories.total).toBe(0);
+    // The bank is gone: reading it fails as not found, the same as a bank that never existed
+    await expect(client.listMemories(bankId)).rejects.toThrow(/not found/);
   });
 });
 
@@ -738,5 +746,112 @@ const canSpyOnModules = typeof (globalThis as any).Deno === "undefined";
 
     expect(spy).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal }));
     spy.mockRestore();
+  });
+});
+
+// Knowledge banks are PostgreSQL-only: on Oracle the kb_* tables don't exist, yet the server
+// still reports the feature as on and answers 500 (#6821), so the backend is the only signal.
+const describeKb =
+  process.env.HINDSIGHT_API_DATABASE_BACKEND === "oracle" ? describe.skip : describe;
+
+describeKb("TestKnowledgeBanks", () => {
+  let kbId: string;
+
+  beforeEach(async () => {
+    kbId = `test_kb_${Math.random().toString(36).slice(2, 14)}`;
+    await client.createKnowledgeBank(kbId);
+  });
+
+  afterEach(async () => {
+    await client.deleteKnowledgeBank(kbId).catch(() => {});
+  });
+
+  test("ingest texts then search finds them", async () => {
+    const result = await client.ingestKnowledgeTexts(kbId, [
+      { document_id: "returns", text: "You can return an X200 within 30 days.", tags: ["policy"] },
+      { document_id: "warranty", text: "The X200 warranty lasts two years.", tags: ["warranty"] },
+    ]);
+    expect(result.document_ids).toEqual(["returns", "warranty"]);
+
+    // A sync ingest returns once the documents are searchable: no polling.
+    let found = await client.searchKnowledgeBank(kbId, {
+      query: "How long do I have to return an X200?",
+    });
+    expect(found.results[0].document_id).toBe("returns");
+
+    // Filters reach the server: only the warranty carries this tag.
+    found = await client.searchKnowledgeBank(kbId, {
+      query: "X200",
+      tags: ["warranty"],
+      tagsMatch: "any_strict",
+    });
+    expect(new Set(found.results.map((h) => h.document_id))).toEqual(new Set(["warranty"]));
+    found = await client.searchKnowledgeBank(kbId, { query: "X200", documentIds: ["returns"] });
+    expect(new Set(found.results.map((h) => h.document_id))).toEqual(new Set(["returns"]));
+
+    const tags = await client.listKnowledgeBankTags(kbId);
+    expect(new Set(tags.items.map((t) => t.tag))).toEqual(new Set(["policy", "warranty"]));
+    expect((await client.getKnowledgeBank(kbId)).ready_count).toBe(2);
+  });
+
+  test("ingest files runs in the background until searchable", async () => {
+    const result = await client.ingestKnowledgeFiles(
+      kbId,
+      [
+        new File(
+          ["# Setup\n\nHold the power button for two seconds to pair the X200.\n"],
+          "guide.md"
+        ),
+        new File(["# FAQ\n\nThe X200 charges over USB-C.\n"], "faq.md"),
+      ],
+      { filesOptions: [{ document_id: "guide", tags: ["setup"] }, { document_id: "faq" }] }
+    );
+    expect(result.document_ids).toEqual(["guide", "faq"]);
+    expect(result.operation_ids.length).toBeGreaterThan(0);
+
+    for (const docId of ["guide", "faq"]) {
+      let doc = await client.getKnowledgeDocument(kbId, docId);
+      for (let i = 0; i < 120 && doc.status !== "ready" && doc.status !== "failed"; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        doc = await client.getKnowledgeDocument(kbId, docId);
+      }
+      expect(doc.status).toBe("ready");
+    }
+
+    let found = await client.searchKnowledgeBank(kbId, {
+      query: "how do I pair the X200",
+      maxTokens: 512,
+    });
+    expect(found.results[0].document_id).toBe("guide");
+    const listed = await client.listKnowledgeDocuments(kbId, { tags: ["setup"] });
+    expect(listed.documents.map((d) => d.document_id)).toEqual(["guide"]);
+
+    await client.deleteKnowledgeDocument(kbId, "guide");
+    found = await client.searchKnowledgeBank(kbId, { query: "how do I pair the X200" });
+    expect(found.results.every((h) => h.document_id !== "guide")).toBe(true);
+  }, 150_000);
+
+  test("config override round-trips", async () => {
+    await client.updateKnowledgeBankConfig(kbId, { text_passage_tokens: 256 });
+    expect((await client.getKnowledgeBankConfig(kbId)).overrides.text_passage_tokens).toBe(256);
+    await client.updateKnowledgeBankConfig(kbId, { text_passage_tokens: null });
+    expect(
+      (await client.getKnowledgeBankConfig(kbId)).overrides.text_passage_tokens ?? null
+    ).toBeNull();
+    await client.updateKnowledgeBankConfig(kbId, { text_passage_tokens: 300, pdf_bands: true });
+    await client.resetKnowledgeBankConfig(kbId);
+    const overrides = (await client.getKnowledgeBankConfig(kbId)).overrides;
+    expect([overrides.text_passage_tokens ?? null, overrides.pdf_bands ?? null]).toEqual([
+      null,
+      null,
+    ]);
+  });
+
+  test("list and delete", async () => {
+    let listed = await client.listKnowledgeBanks({ q: kbId });
+    expect(listed.banks.map((b) => b.bank_id)).toContain(kbId);
+    await client.deleteKnowledgeBank(kbId);
+    listed = await client.listKnowledgeBanks({ q: kbId });
+    expect(listed.banks.map((b) => b.bank_id)).not.toContain(kbId);
   });
 });

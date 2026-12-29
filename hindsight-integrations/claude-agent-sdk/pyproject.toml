@@ -29,13 +29,13 @@ classifiers = [
 ]
 
 dependencies = [
-    "claude-agent-sdk>=0.1.50",
+    "claude-agent-sdk>=0.2.121",
     "hindsight-client>=0.4.0",
 ]
 
 [project.urls]
 Homepage = "https://github.com/vectorize-io/hindsight"
-Documentation = "https://hindsight.vectorize.io/sdks/integrations/claude-agent-sdk"
+Documentation = "https://hindsight.ai/oss/sdks/integrations/claude-agent-sdk"
 Repository = "https://github.com/vectorize-io/hindsight"
 
 [build-system]

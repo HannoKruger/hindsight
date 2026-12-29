@@ -13,9 +13,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Sparkles } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { client } from "@/lib/api";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 const ENTERPRISE_DEMO_URL = "https://calendly.com/d/ctw6-byb-3kg";
 
@@ -35,6 +35,8 @@ function coerceAction(raw: unknown): Action {
 interface PolicyRule {
   on: Detector;
   action: Action;
+  // Pattern labels the rule skips; set via the API, kept intact on save.
+  exclude?: string[];
 }
 
 interface MemoryDefensePolicy {
@@ -60,6 +62,7 @@ function readPolicy(config: Record<string, any>): MemoryDefensePolicy {
           .map((r: any) => ({
             on: r.on as Detector,
             action: coerceAction(r.action ?? "redact"),
+            ...(Array.isArray(r.exclude) ? { exclude: r.exclude } : {}),
           }))
       : [],
   };
@@ -83,6 +86,7 @@ function writePolicy(p: MemoryDefensePolicy): Record<string, any> {
     rules: p.rules.map((r) => ({
       on: r.on,
       action: r.action,
+      ...(r.exclude ? { exclude: r.exclude } : {}),
     })),
   };
 }
@@ -262,7 +266,7 @@ function EnterpriseDiscoveryPanel() {
     <div className="rounded-xl border border-emerald-600/15 bg-emerald-500/[0.04] dark:bg-emerald-400/[0.06] p-6 flex flex-col gap-4">
       <div className="flex items-start gap-3">
         <div className="rounded-full bg-emerald-500/10 p-2 shrink-0">
-          <Sparkles className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+          <FEATURE_ICONS.memoryDefense className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
         </div>
         <div className="flex-1">
           <p className="text-base font-semibold text-foreground">

@@ -3,17 +3,10 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { client } from "@/lib/api";
+import { formatLocalDate } from "@/lib/relative-time";
 import { useBank } from "@/lib/bank-context";
 import { Button } from "@/components/ui/button";
-import {
-  ChevronLeft,
-  ChevronRight,
-  ChevronsLeft,
-  ChevronsRight,
-  List,
-  ScatterChart,
-  Users,
-} from "lucide-react";
+import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -27,6 +20,8 @@ import { Constellation } from "./constellation";
 import { convertHindsightGraphData, GraphNode } from "./graph-data";
 import { TimelineView } from "./data-view";
 import { MemoryDetailModal } from "./memory-detail-modal";
+import { TagFilterInput } from "./tag-filter-input";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 type MemoryRow = Awaited<ReturnType<typeof client.listMemories>>["items"][number];
 
@@ -65,6 +60,21 @@ export function EntitiesView() {
   const [graphData, setGraphData] = useState<EntityGraphResponse | null>(null);
   const [graphLoading, setGraphLoading] = useState(false);
 
+  // Tag filter. Strict modes, like the documents page: picking a tag should not
+  // also pull in every untagged memory. The server recomputes mention counts,
+  // dates and graph edges from the matching memories only.
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [tagsMatch, setTagsMatch] = useState<"any" | "all">("any");
+  const tagFilter = useMemo(
+    () => ({
+      tags: selectedTags,
+      tags_match: (tagsMatch === "all" ? "all_strict" : "any_strict") as
+        | "all_strict"
+        | "any_strict",
+    }),
+    [selectedTags, tagsMatch]
+  );
+
   // Pagination state
   const [currentPage, setCurrentPage] = useState(1);
   const [total, setTotal] = useState(0);
@@ -82,6 +92,7 @@ export function EntitiesView() {
         bank_id: currentBank,
         limit: ITEMS_PER_PAGE,
         offset: pageOffset,
+        ...tagFilter,
       });
       setEntities(result.items || []);
       setTotal(result.total || 0);
@@ -99,7 +110,7 @@ export function EntitiesView() {
     setEntityMemories([]);
     setLoadingMemories(true);
     try {
-      const result: any = await client.getEntity(entityId, currentBank);
+      const result: any = await client.getEntity(entityId, currentBank, tagFilter);
       setSelectedEntity(result);
     } catch (error) {
       // Error toast is shown automatically by the API client interceptor
@@ -110,8 +121,11 @@ export function EntitiesView() {
     // Reverse lookup: every memory linked to this entity, rendered as a timeline.
     // Independent of the detail fetch above.
     try {
+      // Same tag filter as the entity, so the timeline matches its mention count.
       const memories = await client.listMemories(currentBank, {
         entityId,
+        tags: tagFilter.tags,
+        tagsMatch: tagFilter.tags_match,
         limit: 500,
       });
       setEntityMemories(memories.items || []);
@@ -137,6 +151,7 @@ export function EntitiesView() {
         bank_id: currentBank,
         limit: 2000,
         min_count: 1,
+        ...tagFilter,
       });
       setGraphData(result);
     } catch (error) {
@@ -144,8 +159,10 @@ export function EntitiesView() {
     } finally {
       setGraphLoading(false);
     }
-  }, [currentBank]);
+  }, [currentBank, tagFilter]);
 
+  // A new bank or a new tag filter starts over: the open entity may not be in
+  // the new scope, and the graph is refetched by the effect below.
   useEffect(() => {
     if (currentBank) {
       setCurrentPage(1);
@@ -153,7 +170,7 @@ export function EntitiesView() {
       setSelectedEntity(null);
       setGraphData(null);
     }
-  }, [currentBank]);
+  }, [currentBank, tagFilter]);
 
   useEffect(() => {
     if (viewMode === "relations" && currentBank && !graphData && !graphLoading) {
@@ -243,8 +260,16 @@ export function EntitiesView() {
 
   return (
     <div>
-      {/* View mode toggle — same segmented control as memories page */}
-      <div className="mb-4 flex items-center justify-end">
+      {/* Tag filter + view mode toggle (same segmented control as memories page) */}
+      <div className="mb-4 flex items-center justify-between gap-4">
+        <TagFilterInput
+          value={selectedTags}
+          onChange={setSelectedTags}
+          bankId={currentBank}
+          matchMode={tagsMatch}
+          onMatchModeChange={setTagsMatch}
+          className="flex-1 max-w-[480px]"
+        />
         <div className="flex items-center gap-2 bg-muted rounded-lg p-1">
           <button
             onClick={() => setViewMode("relations")}
@@ -254,7 +279,7 @@ export function EntitiesView() {
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
-            <ScatterChart className="w-4 h-4" />
+            <FEATURE_ICONS.relations className="w-4 h-4" />
             {t("viewRelations")}
           </button>
           <button
@@ -265,7 +290,7 @@ export function EntitiesView() {
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
-            <List className="w-4 h-4" />
+            <FEATURE_ICONS.list className="w-4 h-4" />
             {t("viewList")}
           </button>
         </div>
@@ -290,10 +315,7 @@ export function EntitiesView() {
               heatLegendLabel={recencyLookup ? t("heatLegendLabel") : undefined}
               heatLegendEndpoints={
                 recencyLookup
-                  ? [
-                      new Date(recencyLookup.minT).toISOString().slice(0, 10),
-                      new Date(recencyLookup.maxT).toISOString().slice(0, 10),
-                    ]
+                  ? [formatLocalDate(recencyLookup.minT), formatLocalDate(recencyLookup.maxT)]
                   : undefined
               }
               sizeLegendLabel={t("sizeLegendLabel")}
@@ -417,7 +439,7 @@ export function EntitiesView() {
           ) : (
             <div className="flex items-center justify-center py-20">
               <div className="text-center">
-                <Users className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
+                <FEATURE_ICONS.entities className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
                 <div className="text-sm text-muted-foreground">{t("noEntitiesFound")}</div>
                 <div className="text-xs text-muted-foreground mt-1">
                   {t("noEntitiesDescription")}
@@ -430,7 +452,7 @@ export function EntitiesView() {
 
       {/* Entity Detail Panel - Fixed overlay */}
       {selectedEntity && (
-        <div className="fixed right-0 top-0 h-screen w-[620px] max-w-[95vw] bg-card border-l-2 border-primary shadow-2xl z-50 overflow-y-auto animate-in slide-in-from-right duration-300 ease-out">
+        <div className="fixed right-0 top-0 h-dvh w-[620px] max-w-[95vw] bg-card border-l-2 border-primary shadow-2xl z-50 overflow-y-auto animate-in slide-in-from-right duration-300 ease-out">
           <div className="p-5">
             {/* Header */}
             <div className="flex justify-between items-center mb-6 pb-4 border-b border-border">

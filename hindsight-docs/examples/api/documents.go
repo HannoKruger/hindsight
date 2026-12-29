@@ -28,7 +28,7 @@ func main() {
 		RetainRequest(hindsight.RetainRequest{
 			Items: []hindsight.MemoryItem{
 				{
-					Content:    "Alice presented the Q4 roadmap...",
+					Content:    hindsight.TextContent("Alice presented the Q4 roadmap..."),
 					DocumentId: *hindsight.NewNullableString(&docID),
 				},
 			},
@@ -42,7 +42,7 @@ func main() {
 		RetainRequest(hindsight.RetainRequest{
 			Items: []hindsight.MemoryItem{
 				{
-					Content:    "Project deadline: March 31",
+					Content:    hindsight.TextContent("Project deadline: March 31"),
 					DocumentId: *hindsight.NewNullableString(&planDoc),
 				},
 			},
@@ -53,7 +53,7 @@ func main() {
 		RetainRequest(hindsight.RetainRequest{
 			Items: []hindsight.MemoryItem{
 				{
-					Content:    "Project deadline: April 15 (extended)",
+					Content:    hindsight.TextContent("Project deadline: April 15 (extended)"),
 					DocumentId: *hindsight.NewNullableString(&planDoc),
 				},
 			},
@@ -69,9 +69,86 @@ func main() {
 	fmt.Printf("Memory units: %d\n", doc.GetMemoryUnitCount())
 	// [/docs:document-get]
 
+	// [docs:document-history]
+	// What each retain, fact edit and consolidation did to this document, newest first
+	history, _, err := client.DocumentsAPI.GetDocumentHistory(ctx, "my-bank", "meeting-2024-03-15").Limit(50).Execute()
+	if err != nil {
+		log.Fatalf("Failed to get document history: %v", err)
+	}
+	for _, event := range history.GetItems() {
+		removed := event.GetObservationsRemoved()
+		fmt.Printf("%s: +%d facts, observations removed: %v\n", event.GetKind(), event.GetFactsAdded(), removed.GetIds())
+	}
+	// [/docs:document-history]
+
+	// [docs:document-update-tags]
+	// Replace the document's tags (the full set it should end up with)
+	updateResult, _, err := client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
+		UpdateDocumentRequest(hindsight.UpdateDocumentRequest{Tags: []string{"team-a", "team-b"}}).
+		Execute()
+	if err != nil {
+		log.Fatalf("Failed to update document: %v", err)
+	}
+	fmt.Printf("Updated: %v\n", updateResult.GetSuccess())
+
+	// Remove all tags (make document visible everywhere). Pass an empty slice, not nil:
+	// a nil slice is left out of the request, and the server rejects an update with no tags.
+	client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
+		UpdateDocumentRequest(hindsight.UpdateDocumentRequest{Tags: []string{}}).
+		Execute()
+	// [/docs:document-update-tags]
+
+	cleared, _, err := client.DocumentsAPI.GetDocument(ctx, "my-bank", "meeting-2024-03-15").Execute()
+	if err != nil || len(cleared.GetTags()) != 0 {
+		log.Fatalf("Expected no tags after clearing, got %v (err %v)", cleared.GetTags(), err)
+	}
+
+	// Start from two tags so the partial update below has one to remove and one to keep.
+	if _, _, err = client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
+		UpdateDocumentRequest(hindsight.UpdateDocumentRequest{Tags: []string{"team-a", "team-b"}}).
+		Execute(); err != nil {
+		log.Fatalf("Failed to set tags: %v", err)
+	}
+
+	// [docs:document-update-tags-partial]
+	// Add one tag and remove another; every other tag stays
+	_, _, err = client.DocumentsAPI.UpdateDocument(ctx, "my-bank", "meeting-2024-03-15").
+		UpdateDocumentRequest(hindsight.UpdateDocumentRequest{AddTags: []string{"team-c"}, RemoveTags: []string{"team-a"}}).
+		Execute()
+	if err != nil {
+		log.Fatalf("Failed to update tags: %v", err)
+	}
+	// [/docs:document-update-tags-partial]
+
+	partial, _, err := client.DocumentsAPI.GetDocument(ctx, "my-bank", "meeting-2024-03-15").Execute()
+	if err != nil || fmt.Sprint(partial.GetTags()) != "[team-b team-c]" {
+		log.Fatalf("Expected [team-b team-c] after the partial update, got %v (err %v)", partial.GetTags(), err)
+	}
+
 	// [docs:document-delete]
 	client.DocumentsAPI.DeleteDocument(ctx, "my-bank", "meeting-2024-03-15").Execute()
 	// [/docs:document-delete]
+
+	// [docs:document-bulk-delete]
+	// Preview what deleting every "meeting-2024-03-15-section-" document would remove
+	selector := hindsight.NewDeleteDocumentsRequest()
+	selector.SetIdPrefix("meeting-2024-03-15-section-")
+	selector.SetDryRun(true)
+	preview, _, err := client.DocumentsAPI.DeleteDocuments(ctx, "my-bank").DeleteDocumentsRequest(*selector).Execute()
+	if err != nil {
+		log.Fatalf("Failed to preview bulk delete: %v", err)
+	}
+	counts := preview.GetCounts()
+	fmt.Printf("Would delete %d documents, %d memories\n", counts.GetDocuments(), counts.GetMemoryUnits())
+
+	// Run it as one background operation
+	selector.SetDryRun(false)
+	bulk, _, err := client.DocumentsAPI.DeleteDocuments(ctx, "my-bank").DeleteDocumentsRequest(*selector).Execute()
+	if err != nil {
+		log.Fatalf("Failed to delete documents: %v", err)
+	}
+	fmt.Printf("Deleting in operation %s\n", bulk.GetOperationId())
+	// [/docs:document-bulk-delete]
 
 	// [docs:document-list]
 	// List all documents
@@ -80,10 +157,17 @@ func main() {
 		log.Fatalf("Failed to list documents: %v", err)
 	}
 	for _, d := range docs.Items {
-		id, _ := d["id"].(string)
-		memCount, _ := d["memory_unit_count"].(float64)
-		fmt.Printf("%s: %d memories\n", id, int(memCount))
+		fmt.Printf("%s: %d memories\n", d.Id, d.GetMemoryUnitCount())
 	}
+
+	// Compound tag filter: tagged team-a OR team-b, and NOT archived (JSON-encoded)
+	grouped, _, err := client.DocumentsAPI.ListDocuments(ctx, "my-bank").
+		TagGroups(`[{"or":[{"tags":["team-a"]},{"tags":["team-b"]}]},{"not":{"tags":["archived"]}}]`).
+		Execute()
+	if err != nil {
+		log.Fatalf("Failed to list documents: %v", err)
+	}
+	fmt.Printf("Grouped: %d documents\n", grouped.Total)
 	// [/docs:document-list]
 
 	// Cleanup (not shown in docs)

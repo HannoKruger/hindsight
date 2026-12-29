@@ -33,15 +33,17 @@
  * made daemon mode behave differently from the other two for no benefit.
  *
  * There is no stop. One daemon serves every agent and repo on the machine, so ending one session
- * must not cut memory out from under another. Nothing retires it either, unless the user sets
- * `daemonIdleTimeout` — see daemonEnv.
+ * must not cut memory out from under another. Nothing retires it either: the server's idle timeout
+ * was removed after it killed in-flight requests (#3903), so `daemonIdleTimeout` is inert.
  */
 import { execFileSync, spawn as realSpawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Config } from "./config";
+import { USER_AGENT } from "./hindsight";
 import { diag } from "./diag";
 import { log } from "./log";
+import { binOnPath, nodeBinary } from "./util";
 
 /**
  * How long each hook is willing to block waiting for a cold daemon. Both sit well inside the
@@ -54,7 +56,10 @@ export const DAEMON_WAIT_RETAIN_MS = 40_000;
 /** Probe a base URL's /health. Never throws — an unreachable server is just "not running". */
 export async function isServerHealthy(baseUrl: string, timeoutMs = 2_000): Promise<boolean> {
   try {
-    const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(`${baseUrl}/health`, {
+      headers: { "User-Agent": USER_AGENT },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     return res.ok;
   } catch {
     return false;
@@ -75,7 +80,11 @@ export async function isServerHealthy(baseUrl: string, timeoutMs = 2_000): Promi
 export function hasRustToolchain(): boolean {
   if (process.platform !== "darwin") return true; // wheels cover linux + windows
   try {
-    execFileSync("cargo", ["--version"], { stdio: "pipe", timeout: 10_000 });
+    execFileSync("cargo", ["--version"], {
+      stdio: "pipe",
+      timeout: 10_000,
+      windowsHide: true,
+    });
     return true;
   } catch {
     return false;
@@ -85,7 +94,11 @@ export function hasRustToolchain(): boolean {
 /** Is `uv`/`uvx` on PATH? The daemon is fetched and run through it. */
 export function hasUvx(): boolean {
   try {
-    execFileSync("uvx", ["--version"], { stdio: "pipe", timeout: 10_000 });
+    execFileSync("uvx", ["--version"], {
+      stdio: "pipe",
+      timeout: 10_000,
+      windowsHide: true,
+    });
     return true;
   } catch {
     return false;
@@ -136,19 +149,10 @@ export function detectLlm(env: NodeJS.ProcessEnv = process.env): LlmChoice | und
     const key = env[probe.keyEnv]?.trim();
     if (key) return { provider: probe.provider, apiKey: key, source: probe.keyEnv };
   }
-  if (onPath("claude")) {
+  if (binOnPath("claude", { env })) {
     return { provider: "claude-code", source: "the Claude Code CLI on PATH (no API key needed)" };
   }
   return undefined;
-}
-
-function onPath(bin: string): boolean {
-  try {
-    execFileSync("which", [bin], { stdio: "pipe", timeout: 5_000 });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** Environment handed to the daemon: the LLM choice, the idle timeout, and any HINDSIGHT_API_* the
@@ -158,11 +162,11 @@ export function daemonEnv(
   env: NodeJS.ProcessEnv = process.env
 ): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
-  // Only forward an idle timeout the user actually asked for. This used to default to 300s, which
-  // made the plugin the one thing on the machine opting a SHARED daemon into an auto-exit — every
-  // other Hindsight integration ships 0, and `hindsight-embed`'s own default is 0 (never exits).
-  // Unset means the daemon keeps its own default, so nothing retires it out from under an idle
-  // session.
+  // Forwarded only when set, and inert either way: the server dropped its idle timeout in #3903
+  // (it measured idleness from the request *start*, so a long retain killed its own daemon). Kept
+  // so an existing config still starts — the daemon ignores the value.
+  // It used to default to 300s here, which made the plugin the one thing on the machine opting a
+  // SHARED daemon into an auto-exit; every other integration shipped 0.
   if (cfg.daemonIdleTimeout !== undefined) {
     out.HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT = String(cfg.daemonIdleTimeout);
   }
@@ -177,13 +181,19 @@ export function daemonEnv(
   return out;
 }
 
+/** Carries the spawning session's resolved config to the detached starter (daemon-start.ts). */
+export const DAEMON_CONFIG_ENV = "HINDSIGHT_CODING_AGENTS_DAEMON_CONFIG";
+
 /**
  * Launch the starter as a DETACHED process, the way seeding and the codebase survey are launched.
  *
  * A cold start pays for a uvx download plus model load and routinely outlives any hook's timeout,
  * so it cannot be awaited inline: the harness would kill the hook mid-start and the daemon would
- * never come up. The child outlives this process and keeps going. Idempotent — the starter itself
- * re-checks health, so several sessions racing to start one daemon is harmless.
+ * never come up. The child outlives this process and keeps going.
+ *
+ * One spawn per cold start is the goal, and `ensureDaemon` is what holds a burst of callers to it.
+ * The starter also re-checks health, so a spawn that slips through anyway leaves the daemon the
+ * winner started alone — but racing starters are not free: they queue on the profile's file lock.
  */
 export function startDaemonDetached(
   cfg: Config,
@@ -192,9 +202,14 @@ export function startDaemonDetached(
 ): void {
   try {
     const starter = join(dirname(fileURLToPath(import.meta.url)), "daemon-start.js");
-    const child = spawnFn("node", [starter, "--harness", harness], {
+    const child = spawnFn(nodeBinary(), [starter, "--harness", harness], {
       detached: true,
       stdio: "ignore",
+      windowsHide: true,
+      // The caller's config is already resolved for its directory and bank. Re-reading the file in
+      // the starter lost `paths` / `banks` overrides, so a daemon enabled only there never started
+      // (#6334).
+      env: { ...process.env, [DAEMON_CONFIG_ENV]: JSON.stringify(cfg) },
     });
     // spawn() failures often surface ASYNCHRONOUSLY as an 'error' event; unhandled, that would
     // crash the hook.
@@ -207,6 +222,43 @@ export function startDaemonDetached(
 }
 
 /**
+ * Cold starts currently in flight, keyed by API URL.
+ *
+ * Every ensure point re-checks health and starts its own daemon when the port is dead, and the
+ * persistent-plugin hosts fire several of them within the same tick — one SessionStart per session
+ * plus a Stop per finished turn. Each of them therefore observes the same dead port before the
+ * first daemon answers, and each spawns a starter of its own. The starters then serialise on the
+ * profile's file lock, where the losers sit for the full 300 s lock budget before failing
+ * (#1155, #3100). One entry per URL collapses that burst onto a single spawn.
+ *
+ * Keyed by URL rather than held as a module singleton because a caller may be pointed at any
+ * daemon port. The entry is dropped as soon as its attempt settles, so a later turn that still
+ * finds the port dead starts a fresh attempt instead of inheriting a spent one.
+ *
+ * Module-global, and deliberately without a lock: Node runs one thread, and the check-then-set
+ * below contains no `await`, so two callers cannot interleave between the `get` and the `set`.
+ */
+const coldStarts = new Map<string, Promise<void>>();
+
+/**
+ * Await `p` for at most `ms`. The timer is cleared on the way out: a follower that gives up early
+ * must not leave an abandoned `setTimeout` holding the hook process open behind it.
+ */
+async function waitBounded(p: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      p,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(ms, 0));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Make sure a daemon is serving `cfg.apiUrl`. A no-op in every other mode.
  *
  * Side effect only — callers proceed regardless of whether it came up, so that a request against a
@@ -215,6 +267,8 @@ export function startDaemonDetached(
  *
  * `waitMs` bounds how long the caller is willing to block for a cold start — always well under the
  * calling hook's own timeout, so a slow start costs memory for one turn rather than a killed hook.
+ *
+ * A start already underway is joined rather than duplicated; see `coldStarts`.
  */
 export async function ensureDaemon(
   cfg: Config,
@@ -224,8 +278,38 @@ export async function ensureDaemon(
   if (cfg.serverMode !== "daemon") return;
   if (await isServerHealthy(cfg.apiUrl)) return;
   if (!preflightDaemon(cfg, harness)) return;
-  startDaemonDetached(cfg, harness, opts.spawnFn);
-  await waitForHealth(cfg.apiUrl, opts.waitMs ?? 0);
+
+  const waitMs = opts.waitMs ?? 0;
+  const running = coldStarts.get(cfg.apiUrl);
+  if (running) {
+    // Join the start already underway instead of spawning a competitor, so a burst costs one
+    // starter rather than one per caller. Never for longer than this caller's own budget — a Stop
+    // hook waiting 40 s must not push a SessionStart hook past its 30 s timeout — and whatever is
+    // left of that budget once the shared attempt settles goes on waiting for the daemon the
+    // attempt set in motion, so joining never leaves a caller with less patience than it would
+    // have had on its own.
+    const startedAt = Date.now();
+    // Awaited for its side effect only: a follower does not inherit the attempt's failure.
+    await waitBounded(
+      running.catch(() => undefined),
+      waitMs
+    );
+    const remaining = waitMs - (Date.now() - startedAt);
+    if (remaining > 0) await waitForHealth(cfg.apiUrl, remaining);
+    return;
+  }
+
+  const attempt = (async () => {
+    startDaemonDetached(cfg, harness, opts.spawnFn);
+    await waitForHealth(cfg.apiUrl, waitMs);
+  })();
+  coldStarts.set(cfg.apiUrl, attempt);
+  try {
+    await attempt;
+  } finally {
+    // Only the owner clears the entry, so a follower can never drop a newer attempt's guard.
+    if (coldStarts.get(cfg.apiUrl) === attempt) coldStarts.delete(cfg.apiUrl);
+  }
 }
 
 /** Poll /health until it answers or the budget runs out. `budgetMs <= 0` means "don't wait". */

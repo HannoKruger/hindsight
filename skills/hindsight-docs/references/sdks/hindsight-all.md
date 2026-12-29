@@ -15,7 +15,7 @@ If you already have a Hindsight server running and just need a client, use [Pyth
 `hindsight-all` exposes two primary APIs:
 
 - **`HindsightServer`** — explicit lifecycle. Use it as a context manager when you want deterministic startup/shutdown (e.g. in tests).
-- **`HindsightEmbedded`** — auto-managed. Starts a daemon on first use, reuses it across calls, shuts it down after an idle timeout. Easiest for application code that doesn't want to think about lifecycle.
+- **`HindsightEmbedded`** — auto-managed. Starts a daemon on first use and reuses it across calls. Easiest for application code that doesn't want to think about lifecycle.
 
 Both end up talking to the same underlying daemon via the same `HindsightClient` HTTP interface — the difference is only how the server process is managed.
 
@@ -27,7 +27,7 @@ pip install hindsight-all
 
 The `hindsight-all` wheel bundles `hindsight-api-slim`, `hindsight-client`, and `hindsight-embed` as dependencies, so one `pip install` gets you everything.
 
-On Intel (x86_64) Macs, install `hindsight-all-slim` instead — the full bundle's local ML models have no Intel-Mac wheels. See [Supported Platforms](../developer/installation#supported-platforms).
+On Intel (x86_64) Macs, install `hindsight-all-slim` instead — the full bundle's local ML models have no Intel-Mac wheels. See [Supported Platforms](../developer/installation.md#supported-platforms).
 
 ## `HindsightServer` — explicit lifecycle
 
@@ -39,7 +39,7 @@ from hindsight import HindsightServer, HindsightClient
 
 with HindsightServer(
     llm_provider="openai",
-    llm_model="gpt-4o-mini",
+    llm_model="gpt-6-luna",
     llm_api_key=os.environ["OPENAI_API_KEY"],
 ) as server:
     client = HindsightClient(base_url=server.url)
@@ -56,7 +56,7 @@ with HindsightServer(
 
 ## `HindsightEmbedded` — auto-managed
 
-`HindsightEmbedded` is the simplest way to use Hindsight in Python. It automatically manages a background daemon for you — starts on first use, stays alive across calls, shuts down after an idle timeout.
+`HindsightEmbedded` is the simplest way to use Hindsight in Python. It automatically manages a background daemon for you — starts on first use and stays alive across calls.
 
 ```python
 from hindsight import HindsightEmbedded
@@ -66,7 +66,7 @@ import os
 client = HindsightEmbedded(
     profile="myapp",                        # Profile for data isolation
     llm_provider="openai",
-    llm_model="gpt-4o-mini",
+    llm_model="gpt-6-luna",
     llm_api_key=os.environ["OPENAI_API_KEY"],
 )
 
@@ -74,7 +74,7 @@ client = HindsightEmbedded(
 client.retain(bank_id="my-bank", content="Alice works at Google")
 results = client.recall(bank_id="my-bank", query="What does Alice do?")
 
-# Server continues running (auto-stops after idle timeout)
+# Server continues running (stop it with `hindsight-embed daemon stop`)
 # Or explicitly stop it:
 client.close(stop_daemon=True)
 ```

@@ -1,7 +1,7 @@
 
 # elizaOS
 
-The `@vectorize-io/hindsight-eliza` package gives [elizaOS](https://github.com/elizaOS/eliza) agents long-term memory backed by [Hindsight](https://hindsight.vectorize.io).
+The `@vectorize-io/hindsight-eliza` package gives [elizaOS](https://github.com/elizaOS/eliza) agents long-term memory backed by [Hindsight](https://hindsight.ai/oss).
 
 It registers two components on your agent:
 
@@ -9,6 +9,8 @@ It registers two components on your agent:
 - An **evaluator** (`HINDSIGHT_RETAIN`) that retains conversation messages to Hindsight after each turn.
 
 Both are enabled by default, layer on top of elizaOS's existing memory, and fail safe — a memory-service hiccup never blocks your agent from responding.
+
+[View Changelog →](../../changelog/integrations/eliza.md)
 
 ## Installation
 

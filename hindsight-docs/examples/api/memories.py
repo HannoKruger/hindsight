@@ -7,6 +7,7 @@ import asyncio
 import os
 
 from hindsight_client import Hindsight
+from hindsight_client_api.models.invalidate_memories_request import InvalidateMemoriesRequest
 from hindsight_client_api.models.update_memory_request import UpdateMemoryRequest
 
 HINDSIGHT_URL = os.getenv("HINDSIGHT_API_URL", "http://localhost:8888")
@@ -54,7 +55,7 @@ async def main():
     # List memory units in a bank. Invalidated rows are included by default.
     memories = await client.memory.list_memories(bank_id=BANK_ID)
     for unit in memories.items:
-        print(f"- [{unit['fact_type']}] {unit['text']}")
+        print(f"- [{unit.fact_type}] {unit.text}")
 
     # Filter to only the invalidated facts (e.g. to review duplicates).
     invalidated = await client.memory.list_memories(bank_id=BANK_ID, state="invalidated")
@@ -65,31 +66,40 @@ async def main():
     # it here, before the edit/invalidate/restore below: any update_memory call
     # re-consolidates and recreates observations with new ids, so an id captured
     # before those steps is stale afterward (get_observation_history would 404).
-    observation = next((u for u in memories.items if u["fact_type"] == "observation"), None)
+    observation = next((u for u in memories.items if u.fact_type == "observation"), None)
     if observation is not None:
         # [docs:observation-history]
         # Get the refresh history of a derived observation.
         history = await client.memory.get_observation_history(
-            bank_id=BANK_ID, memory_id=observation["id"]
+            bank_id=BANK_ID, memory_id=observation.id
         )
         print(f"Observation history entries: {len(history)}")
         # [/docs:observation-history]
 
     # Grab a raw fact (world/experience) to curate in the examples below.
-    fact = next((u for u in memories.items if u["fact_type"] in ("world", "experience")), None)
+    fact = next((u for u in memories.items if u.fact_type in ("world", "experience")), None)
     if fact is None:
         await client.adelete_bank(bank_id=BANK_ID)
         print("memories.py: All examples passed (no facts extracted yet)")
         return
-    memory_id = fact["id"]
+    memory_id = fact.id
 
     # [docs:get-memory]
     # Fetch a single memory unit (includes metadata, entities, dates, and state).
-    memory = await client.memory.get_memory(bank_id=BANK_ID, memory_id=memory_id)
+    memory = await client.aget_memory(bank_id=BANK_ID, memory_id=memory_id)
 
-    print(f"Text: {memory['text']}")
-    print(f"Type: {memory['type']}  Entities: {memory['entities']}")
+    print(f"Text: {memory.text}")
+    print(f"Type: {memory.type}  Entities: {memory.entities}  State: {memory.state}")
     # [/docs:get-memory]
+
+    # [docs:get-memories]
+    # Fetch several memory units by ID in one request (up to 100), keyed by ID.
+    # IDs that do not exist or that you cannot read come back in `missing`.
+    found = await client.aget_memories(bank_id=BANK_ID, ids=[memory_id])
+    for unit_id, unit in found.items.items():
+        print(f"{unit_id}: {unit.text}")
+    print(f"Missing: {found.missing}")
+    # [/docs:get-memories]
 
     # [docs:edit-memory]
     # Correct the fact's text. Re-embeds, drops derived observations/links,
@@ -152,6 +162,23 @@ async def main():
         update_memory_request=UpdateMemoryRequest(state="valid"),
     )
     # [/docs:restore-memory]
+
+    await wait_for_idle(client, BANK_ID)
+
+    # [docs:invalidate-memories]
+    # Retire many facts in one call (up to 1000 ids). Each id gets a status:
+    # invalidated, already_invalidated, not_found or not_curatable.
+    result = await client.memory.invalidate_memories(
+        bank_id=BANK_ID,
+        invalidate_memories_request=InvalidateMemoriesRequest(
+            memory_ids=[memory_id],
+            reason="duplicate",
+        ),
+    )
+    for item in result.results:
+        print(item.memory_id, item.status)
+    # [/docs:invalidate-memories]
+    assert result.results[0].status == "invalidated"
 
     # =========================================================================
     # Cleanup (not shown in docs)

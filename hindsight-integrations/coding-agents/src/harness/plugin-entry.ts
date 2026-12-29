@@ -87,20 +87,24 @@ export function createPluginEntry(harness: string): Plugin {
       }
     )?.session;
     if (sessionApi?.messages) {
-      core.setTranscriptSource(async (sessionId) => {
+      const fetchSession = async (sessionId: string) => {
         const r = await sessionApi.messages!({ path: { id: sessionId } });
         if (r?.error) throw new Error(JSON.stringify(r.error).slice(0, 200));
         return readOpencodeMessages(r?.data ?? []);
-      });
+      };
+      core.setTranscriptSource(fetchSession);
+      // The server keeps every session, so the same call reads one this process never opened: a
+      // session whose last write-back failed before the host exited is replayed from it (#6559).
+      core.setPastSessionSource(fetchSession);
     }
     log.debug(harness, "transcript source", { wired: Boolean(sessionApi?.messages) });
 
     const runtime = opencodeAdapter.createRuntime(core) as Awaited<ReturnType<Plugin>>;
 
-    // SessionStart-equivalent: cold-check the bank, kick off the background engine, compute the
-    // knowledge preamble. Fire-and-forget — these hosts BLOCK THEIR BOOT on plugin init, so this
-    // must never gate startup on a network round-trip (a stalled server froze the whole TUI).
-    // onPrompt already tolerates an empty preamble until this resolves.
+    // SessionStart-equivalent: cold-check the bank and kick off the background engine.
+    // Fire-and-forget — these hosts BLOCK THEIR BOOT on plugin init, so this must never gate
+    // startup on a network round-trip (a stalled server froze the whole TUI); onPrompt needs
+    // nothing from it, building its own preamble from the session's page list.
     void core.seedIfCold(projectDir);
 
     // Keeping the bank current needs no separate path: seedIfCold fired the deepen engine, and the

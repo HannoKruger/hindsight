@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qsl
 
 if TYPE_CHECKING:
     from pg0 import Pg0
@@ -26,6 +27,7 @@ class EmbeddedPostgres:
         database: str = DEFAULT_DATABASE,
         name: str = "hindsight",
         config: dict[str, str] | None = None,
+        data_dir: str | None = None,
         **kwargs,
     ):
         self.port = port  # None means pg0 will auto-assign
@@ -38,6 +40,8 @@ class EmbeddedPostgres:
         # the same pg0 instance — the postgres default of 100 max_connections is
         # easy to exhaust under that fan-out.
         self.config = config
+        # Where the data lives; None means pg0's own ~/.pg0/instances/<name>/data.
+        self.data_dir = data_dir
         self._pg0: Pg0 | None = None
 
     def _get_pg0(self) -> Pg0:
@@ -49,7 +53,10 @@ class EmbeddedPostgres:
                     "pg0-embedded is required for embedded PostgreSQL. "
                     "Install it with: pip install 'hindsight-api-slim[embedded-db]'"
                 )
-            kwargs = {
+            # A kwargs BAG, assembled conditionally below. Inferred, its value type is the union
+            # of everything in it, so the `**` unpack is checked as if every key could be every
+            # type -- one diagnostic per parameter of the callee, none of them real.
+            kwargs: dict[str, Any] = {
                 "name": self.name,
                 "username": self.username,
                 "password": self.password,
@@ -60,6 +67,8 @@ class EmbeddedPostgres:
                 kwargs["port"] = self.port
             if self.config is not None:
                 kwargs["config"] = self.config
+            if self.data_dir is not None:
+                kwargs["data_dir"] = self.data_dir
             self._pg0 = Pg0(**kwargs)
         return self._pg0
 
@@ -69,18 +78,51 @@ class EmbeddedPostgres:
         logger.info(f"Starting embedded PostgreSQL (name={self.name}, {port_info})...")
 
         pg0 = self._get_pg0()
+        loop = asyncio.get_event_loop()
+        # pg0 has no data dir for an instance that does not exist yet, and start()
+        # creates it. Say so loudly: a profile whose DATABASE_URL went missing lands
+        # here, and before this warning nothing told the user their memories were
+        # now going into a new, empty database (#6485). The check only feeds that
+        # warning, so a failing one must never stop the start.
+        try:
+            info = await loop.run_in_executor(None, pg0.info)
+            is_new = info.data_dir is None
+        except Exception:
+            logger.debug("Could not check whether pg0 instance %s exists", self.name, exc_info=True)
+            is_new = False
         last_error = None
 
         for attempt in range(1, max_retries + 1):
             try:
-                loop = asyncio.get_event_loop()
                 info = await loop.run_in_executor(None, pg0.start)
-                # Get URI from pg0 (includes auto-assigned port)
+                # Get URI from pg0 (includes auto-assigned port). A start that
+                # reports no URI did not give us a server; retry it like any failure.
                 uri = info.uri
+                if not uri:
+                    raise RuntimeError("pg0 reported a start but returned no connection URI")
                 logger.info(f"PostgreSQL started: {uri}")
+                if is_new:
+                    logger.warning(
+                        f"Created a NEW, EMPTY embedded PostgreSQL instance '{self.name}'. If you meant to use "
+                        "an existing database, set HINDSIGHT_API_DATABASE_URL (or "
+                        "HINDSIGHT_EMBED_API_DATABASE_URL for hindsight-embed) and restart."
+                    )
                 return uri
             except Exception as e:
                 last_error = str(e)
+                # The API and the worker of one deployment share an instance, and each starts it: the
+                # second one used to fail all five attempts on "Instance already running" and exit
+                # (seen 2026-11-06 on the worker, 2026-11-09 on the API). Running means started: use it.
+                # A failing status check falls through to the normal retry.
+                if "already running" in last_error.lower():
+                    try:
+                        running = await loop.run_in_executor(None, pg0.info)
+                    except Exception:
+                        logger.debug("Could not check pg0 instance %s status", self.name, exc_info=True)
+                        running = None
+                    if running is not None and running.running and running.uri:
+                        logger.info(f"PostgreSQL already running: {running.uri}")
+                        return running.uri
                 if attempt < max_retries:
                     delay = retry_delay * (2 ** (attempt - 1))
                     logger.debug(f"pg0 start attempt {attempt}/{max_retries} failed: {last_error}")
@@ -95,12 +137,18 @@ class EmbeddedPostgres:
 
     async def stop(self) -> None:
         """Stop the PostgreSQL server."""
+        await asyncio.to_thread(self.stop_sync)
+
+    def stop_sync(self) -> None:
+        """Stop the PostgreSQL server without an event loop or executor.
+
+        For atexit, where concurrent.futures already refuses new work.
+        """
         pg0 = self._get_pg0()
         logger.info(f"Stopping embedded PostgreSQL (name: {self.name})...")
 
         try:
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(None, pg0.stop)
+            pg0.stop()
             logger.info("Embedded PostgreSQL stopped")
         except Exception as e:
             if "not running" in str(e).lower():
@@ -144,6 +192,10 @@ class Pg0Url:
     port: int | None = None
     username: str | None = None
     password: str | None = None
+    # postgresql.conf settings from the query string, e.g. ?max_connections=300
+    config: dict[str, str] | None = None
+    # ?data_dir=/path: keep the data there instead of under ~/.pg0
+    data_dir: str | None = None
 
 
 def parse_pg0_url(db_url: str) -> Pg0Url:
@@ -156,6 +208,9 @@ def parse_pg0_url(db_url: str) -> Pg0Url:
     - "pg0://instance-name:port" -> named instance with explicit port
     - "pg0://user:pwd@instance-name:port" -> named instance with credentials
       (``user`` or ``user:pwd``; either half may be present)
+    - "...?max_connections=300&shared_buffers=256MB" -> postgresql.conf settings
+      for any of the forms above
+    - "...?data_dir=/path" -> keep the instance's data in that folder
     - Any other URL (e.g., postgresql://) -> not a pg0 URL
 
     Args:
@@ -164,8 +219,10 @@ def parse_pg0_url(db_url: str) -> Pg0Url:
     Returns:
         A :class:`Pg0Url`. When ``is_pg0`` is False the remaining fields are None.
     """
-    if db_url == "pg0":
-        return Pg0Url(is_pg0=True, instance_name="hindsight")
+    if db_url == "pg0" or db_url.startswith("pg0?"):
+        config = dict(parse_qsl(db_url[4:]))
+        data_dir = config.pop("data_dir", None)
+        return Pg0Url(is_pg0=True, instance_name="hindsight", config=config or None, data_dir=data_dir)
 
     if not db_url.startswith("pg0://"):
         return Pg0Url(is_pg0=False)
@@ -182,6 +239,11 @@ def parse_pg0_url(db_url: str) -> Pg0Url:
         username = user_part or None
         password = pwd_part if sep else None
 
+    # Query string after the host so a "?" inside the password is left alone.
+    url_part, _, query = url_part.partition("?")
+    config = dict(parse_qsl(query))
+    data_dir = config.pop("data_dir", None)
+
     if ":" in url_part:
         instance_name, port_str = url_part.rsplit(":", 1)
         port: int | None = int(port_str)
@@ -194,6 +256,8 @@ def parse_pg0_url(db_url: str) -> Pg0Url:
         port=port,
         username=username,
         password=password,
+        config=config or None,
+        data_dir=data_dir,
     )
 
 
@@ -212,7 +276,15 @@ async def resolve_database_url(db_url: str) -> str:
     """
     parsed = parse_pg0_url(db_url)
     if parsed.is_pg0:
-        kwargs: dict[str, object] = {"name": parsed.instance_name, "port": parsed.port}
+        # A kwargs BAG, assembled conditionally below. Inferred, its value type is the union of
+        # everything in it, so the `**` unpack is checked as if every key could be every type --
+        # one diagnostic per parameter of the callee, none of them real.
+        kwargs: dict[str, Any] = {
+            "name": parsed.instance_name,
+            "port": parsed.port,
+            "config": parsed.config,
+            "data_dir": parsed.data_dir,
+        }
         if parsed.username is not None:
             kwargs["username"] = parsed.username
         if parsed.password is not None:

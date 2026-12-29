@@ -11,13 +11,16 @@ Stop with Ctrl+C.
 """
 
 import argparse
-import asyncio
 import atexit
 import dataclasses
+import errno
 import os
 import signal
+import socket
 import sys
+import time
 import warnings
+from typing import Any
 
 import uvicorn
 
@@ -25,9 +28,9 @@ from . import __version__
 from .banner import print_banner
 from .config import (
     DEFAULT_ACCESS_LOG,
+    DEFAULT_HOST,
     DEFAULT_WORKERS,
     ENV_ACCESS_LOG,
-    ENV_HOST,
     ENV_WORKERS,
     HindsightConfig,
     _get_raw_config,
@@ -35,11 +38,10 @@ from .config import (
 )
 from .daemon import (
     DEFAULT_DAEMON_PORT,
-    DEFAULT_IDLE_TIMEOUT,
     ENV_DAEMON_CHILD,
-    IdleTimeoutMiddleware,
     daemonize,
 )
+from .utils import configure_stdio
 
 # `create_app`, `MemoryEngine` and the extension machinery are NOT imported at module level, and
 # that is load-bearing rather than tidiness. uvicorn's multiprocess supervisor uses spawn, so every
@@ -58,7 +60,6 @@ from .daemon import (
 _LAZY_IMPORTS: "dict[str, tuple[str, str]]" = {
     "MemoryEngine": (".", "MemoryEngine"),
     "create_app": (".api", "create_app"),
-    "DefaultExtensionContext": (".extensions", "DefaultExtensionContext"),
     "OperationValidatorExtension": (".extensions", "OperationValidatorExtension"),
     "TenantExtension": (".extensions", "TenantExtension"),
     "load_extension": (".extensions", "load_extension"),
@@ -94,9 +95,8 @@ def _cleanup():
     global _memory
     if _memory is not None and _memory._pg0 is not None:
         try:
-            loop = asyncio.new_event_loop()
-            loop.run_until_complete(_memory._pg0.stop())
-            loop.close()
+            # Sync on purpose: by atexit time the thread pool refuses new work (#7031).
+            _memory._pg0.stop_sync()
             print("\npg0 stopped.")
         except Exception as e:
             print(f"\nError stopping pg0: {e}")
@@ -121,20 +121,61 @@ def resolve_daemon_host_port(
     args_port: int,
     explicit_host: bool,
     explicit_port: bool,
+    configured_host: bool = False,
 ) -> ResolvedDaemonHostPort:
     """Resolve host/port for daemon mode.
 
-    Defaults to 127.0.0.1 for security, but honors explicit user overrides
-    via --host flag or HINDSIGHT_API_HOST env var. Uses DEFAULT_DAEMON_PORT
-    unless the user specified a custom port.
+    Defaults to 127.0.0.1 for security, but honors explicit user overrides via the
+    --host flag (``explicit_host``) or HINDSIGHT_API_HOST (``configured_host``, which
+    the caller reads off the config rather than the environment). Uses
+    DEFAULT_DAEMON_PORT unless the user specified a custom port.
     """
     port = args_port if explicit_port else DEFAULT_DAEMON_PORT
     # Only force localhost if the user didn't explicitly set a host
-    if explicit_host or os.environ.get(ENV_HOST):
-        host = args_host
-    else:
-        host = "127.0.0.1"
+    host = args_host if (explicit_host or configured_host) else "127.0.0.1"
     return ResolvedDaemonHostPort(host=host, port=port)
+
+
+def _port_bind_error(host: str, port: int) -> OSError | None:
+    """Return the error uvicorn's bind would raise for host:port, or None if it would succeed.
+
+    uvicorn only binds after the app's startup has run — embedded PostgreSQL, model loading,
+    migrations — so an occupied port otherwise costs a full initialization before failing, which
+    a supervisor with Restart=always turns into a restart storm (#4281).
+
+    This mirrors uvicorn's own TCP bind (Config.bind_socket: address family from the host string,
+    SO_REUSEADDR) so it can only fail where uvicorn would, and it never calls listen(): nothing can
+    connect to the probe, and the socket is released before uvicorn binds for real. A listener
+    appearing between the two is not caught here; uvicorn then fails exactly as it did before.
+    """
+    family = socket.AF_INET6 if host and ":" in host else socket.AF_INET
+    with socket.socket(family=family) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError as exc:
+            return exc
+    return None
+
+
+# How long an "address in use" is retried before giving up. Before the pre-flight probe, the
+# ~10s of initialization ahead of uvicorn's bind silently absorbed a previous instance that was
+# still releasing the port (a restart that doesn't wait for the old process to exit); failing on
+# the first attempt would turn that into a spurious exit. Matches uvicorn's graceful-shutdown cap.
+_PORT_IN_USE_GRACE_SECONDS = 5.0
+_PORT_IN_USE_RETRY_INTERVAL = 0.5
+# Windows reports WSAEADDRINUSE (10048) rather than errno.EADDRINUSE.
+_ADDR_IN_USE_ERRNOS = {errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", errno.EADDRINUSE)}
+
+
+def _wait_for_port(host: str, port: int) -> OSError | None:
+    """Probe the bind, retrying "address in use" for a short grace window; return the final error."""
+    deadline = time.monotonic() + _PORT_IN_USE_GRACE_SECONDS
+    error = _port_bind_error(host, port)
+    while error is not None and error.errno in _ADDR_IN_USE_ERRNOS and time.monotonic() < deadline:
+        time.sleep(_PORT_IN_USE_RETRY_INTERVAL)
+        error = _port_bind_error(host, port)
+    return error
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,7 +195,9 @@ def _parse_cli_args(argv: list[str], config: HindsightConfig) -> ParsedCliArgs:
     parser.add_argument(
         "--host",
         default=argparse.SUPPRESS,
-        help=f"Host to bind to (default: {config.host}, env: HINDSIGHT_API_HOST)",
+        # config.host is None when nothing configured one; show the address that will
+        # actually be bound, not the sentinel that stands for "operator said nothing".
+        help=f"Host to bind to (default: {config.host or DEFAULT_HOST}, env: HINDSIGHT_API_HOST)",
     )
     parser.add_argument(
         "--port",
@@ -174,7 +217,7 @@ def _parse_cli_args(argv: list[str], config: HindsightConfig) -> ParsedCliArgs:
     parser.add_argument(
         "--workers",
         type=int,
-        default=int(os.getenv(ENV_WORKERS, str(DEFAULT_WORKERS))),
+        default=config.workers,
         help=f"Number of worker processes (env: {ENV_WORKERS}, default: {DEFAULT_WORKERS})",
     )
 
@@ -182,7 +225,7 @@ def _parse_cli_args(argv: list[str], config: HindsightConfig) -> ParsedCliArgs:
     parser.add_argument(
         "--access-log",
         action="store_true",
-        default=os.getenv(ENV_ACCESS_LOG, "").lower() in ("1", "true", "yes", "on") or DEFAULT_ACCESS_LOG,
+        default=config.access_log,
         help=f"Enable access log (env: {ENV_ACCESS_LOG}, default: {DEFAULT_ACCESS_LOG})",
     )
     parser.add_argument(
@@ -208,13 +251,14 @@ def _parse_cli_args(argv: list[str], config: HindsightConfig) -> ParsedCliArgs:
     parser.add_argument(
         "--daemon",
         action="store_true",
-        help=f"Run as background daemon (uses port {DEFAULT_DAEMON_PORT}, auto-exits after idle)",
+        help=f"Run as background daemon (uses port {DEFAULT_DAEMON_PORT})",
     )
     parser.add_argument(
         "--idle-timeout",
         type=int,
-        default=DEFAULT_IDLE_TIMEOUT,
-        help=f"Idle timeout in seconds before auto-exit in daemon mode (default: {DEFAULT_IDLE_TIMEOUT})",
+        default=0,
+        help="Deprecated and ignored: the daemon no longer auto-exits when idle (accepted for "
+        "backward compatibility with existing launchers).",
     )
 
     args = parser.parse_args(argv)
@@ -222,7 +266,7 @@ def _parse_cli_args(argv: list[str], config: HindsightConfig) -> ParsedCliArgs:
     explicit_host = hasattr(args, "host")
     explicit_port = hasattr(args, "port")
     if not explicit_host:
-        args.host = config.host
+        args.host = config.host or DEFAULT_HOST
     if not explicit_port:
         args.port = config.port
 
@@ -233,7 +277,15 @@ def main():
     """Main entry point for the CLI."""
     global _memory
 
+    configure_stdio()
     load_dotenv_for_entrypoint()
+
+    # Arm profiling here, after .env is loaded and before anything starts serving, so a
+    # report covers the run rather than beginning halfway through it. No-op unless
+    # HINDSIGHT_API_PROFILE is set.
+    from hindsight_api.profiling import install as _install_profiling
+
+    _install_profiling()
 
     # Load configuration from environment (for CLI args defaults)
     config = _get_raw_config()
@@ -245,9 +297,17 @@ def main():
     # is_daemon_child is True when we are the re-exec'd child spawned by
     # daemonize() or by hindsight-embed's DaemonEmbedManager.  The child
     # does not have --daemon in its argv, but must still behave as a daemon
-    # (resolve host/port, enable idle timeout, suppress banner, etc.).
+    # (resolve host/port, suppress banner, etc.).
     is_daemon_child = os.environ.get(ENV_DAEMON_CHILD) == "1"
     is_daemon = args.daemon or is_daemon_child
+
+    if args.idle_timeout:
+        # Kept parseable so older launchers (hindsight-embed, the coding-agent
+        # integrations) still start, but deliberately inert — see daemon.py.
+        print(
+            f"--idle-timeout {args.idle_timeout} is ignored: the daemon no longer auto-exits when idle.",
+            file=sys.stderr,
+        )
 
     if is_daemon:
         resolved_daemon_host_port = resolve_daemon_host_port(
@@ -255,10 +315,19 @@ def main():
             args_port=args.port,
             explicit_host=parsed_cli_args.explicit_host,
             explicit_port=parsed_cli_args.explicit_port,
+            configured_host=config.host is not None,
         )
         args.host = resolved_daemon_host_port.host
         args.port = resolved_daemon_host_port.port
 
+    # Fail before any expensive initialization if the port cannot be bound. For --daemon this
+    # runs in the foreground parent too, so the error reaches the terminal instead of the log.
+    bind_error = _wait_for_port(args.host, args.port)
+    if bind_error is not None:
+        print(f"Error: cannot bind {args.host}:{args.port}: {bind_error}", file=sys.stderr)
+        sys.exit(1)
+
+    if is_daemon:
         # Detach into background (parent re-execs and exits; child redirects
         # stdio to log file).  No lockfile needed — port binding prevents
         # duplicate daemons.
@@ -293,7 +362,6 @@ def main():
     load_extension = _this.load_extension
     OperationValidatorExtension = _this.OperationValidatorExtension
     TenantExtension = _this.TenantExtension
-    DefaultExtensionContext = _this.DefaultExtensionContext
 
     # Load operation validator extension if configured
     operation_validator = load_extension("OPERATION_VALIDATOR", OperationValidatorExtension)
@@ -326,7 +394,6 @@ def main():
     # with it, before uvicorn's child bootstrap even starts. See docs/plans/recall-latency.md.
     _memory = None
     app = None
-    idle_middleware = None
 
     if not use_import_string:
         # Create MemoryEngine (reads configuration from environment)
@@ -336,14 +403,9 @@ def main():
             run_migrations=config.run_migrations_on_startup,
         )
 
-        # Set extension context on tenant extension (needed for schema provisioning)
-        if tenant_extension:
-            extension_context = DefaultExtensionContext(
-                database_url=config.database_url,
-                memory_engine=_memory,
-            )
-            tenant_extension.set_context(extension_context)
-            logging.info("Extension context set on tenant extension")
+        # The extension context is set by MemoryEngine.__init__ on every extension it owns
+        # (tenant extension, operation validator), from the same context it gives the memory
+        # defense extension -- there is one per process, not one per construction site.
 
         # Create FastAPI app
         app = create_app(
@@ -354,27 +416,18 @@ def main():
             initialize_memory=True,
         )
 
-        # Wrap with idle timeout middleware in daemon mode
-        if is_daemon:
-            idle_middleware = IdleTimeoutMiddleware(app, idle_timeout=args.idle_timeout)
-            app = idle_middleware
-    elif is_daemon:
-        # The idle-timeout middleware wraps an app OBJECT, and this mode serves an import string,
-        # so there is nothing to wrap. That was already true and already silent; say it out loud
-        # rather than let a daemon quietly never time out.
-        logging.warning(
-            "--daemon idle timeout is not applied with --workers > 1 or --reload: "
-            "those modes serve an import string, which the middleware cannot wrap."
-        )
     # Check for uvloop/winloop availability
     loop_impl = "asyncio"
     if sys.platform == "win32":
         try:
-            import winloop
+            import winloop  # noqa: F401
 
-            winloop.install()  # Patches asyncio globally — uvicorn uses "asyncio" but gets winloop
-            loop_impl = "asyncio"  # Tell uvicorn "asyncio" — it's now winloop underneath
-            print("winloop installed as asyncio event loop policy (Windows uvloop port)")
+            # Name the factory: uvicorn's "asyncio" builds a ProactorEventLoop on Windows
+            # directly, ignoring winloop.install()'s policy. Proactor closes the listening
+            # socket on any accept error (WinError 64), so the server stops taking
+            # connections while the process lives on (#7294).
+            loop_impl = "winloop:new_event_loop"
+            print("winloop available, will use for event loop")
         except ImportError:
             print("winloop not installed, using default asyncio event loop")
     else:
@@ -386,7 +439,13 @@ def main():
         except ImportError:
             print("uvloop not installed, using default asyncio event loop")
 
-    uvicorn_config = {
+    # `dict[str, Any]`, explicitly: this is a kwargs BAG, assembled conditionally from parsed
+    # CLI args below, and unpacked into a signature with ~30 differently-typed parameters.
+    # Inferred, its value type is the union of everything put in it, and the `**` unpack is
+    # then checked as if every key could be every type -- one diagnostic per uvicorn
+    # parameter, none of them a real defect. The types that matter here are argparse's, and
+    # they are checked where the args are declared.
+    uvicorn_config: dict[str, Any] = {
         "app": "hindsight_api.server:app" if use_import_string else app,
         "host": args.host,
         "port": args.port,
@@ -404,6 +463,10 @@ def main():
         uvicorn_config["reload"] = True
     if args.workers > 1:
         uvicorn_config["workers"] = args.workers
+    # Export the worker count so each child process can size its share of the CPU
+    # budget (admission limits are per worker). uvicorn spawns children that
+    # re-import the app, so the environment is the only channel that reaches them.
+    os.environ[ENV_WORKERS] = str(args.workers)
     if args.forwarded_allow_ips:
         uvicorn_config["forwarded_allow_ips"] = args.forwarded_allow_ips
     if args.ssl_keyfile:
@@ -421,32 +484,21 @@ def main():
             database_url=config.database_url,
             llm_provider=config.llm_provider,
             llm_model=config.llm_model,
-            embeddings_provider=config.embeddings_provider,
-            reranker_provider=config.reranker_provider,
+            embeddings_provider=(
+                f"{(config.query_embeddings or config).embeddings_provider} (queries), "
+                f"{(config.passage_embeddings or config).embeddings_provider} (passages)"
+                if config.query_embeddings or config.passage_embeddings
+                else config.embeddings_provider
+            ),
+            # Recall ranks with the decision model instead when one is set up for it.
+            reranker_provider=(
+                "decision model" if config.decision_model_config("recall") else config.reranker_provider
+            ),
             mcp_enabled=config.mcp_enabled,
             version=__version__,
             vector_extension=config.vector_extension,
             text_search_extension=config.text_search_extension,
         )
-
-    # Start idle checker in daemon mode
-    if idle_middleware is not None:
-        # Start the idle checker in a background thread with its own event loop
-        import logging
-        import threading
-
-        def run_idle_checker():
-            import time
-
-            time.sleep(2)  # Wait for uvicorn to start
-            try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(idle_middleware._check_idle())
-            except Exception as e:
-                logging.error(f"Idle checker error: {e}", exc_info=True)
-
-        threading.Thread(target=run_idle_checker, daemon=True).start()
 
     uvicorn.run(**uvicorn_config)
 

@@ -28,6 +28,21 @@ class GraphRetrievalTimings:
     hop_details: list[dict] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class GraphRetrieval:
+    """What one graph-retrieval strategy returned, plus how long it took getting there.
+
+    ``timings`` is diagnostics only — every caller but the perf path discards it,
+    and it is ``None`` when instrumentation is off. Pairing it with the results in
+    a bare tuple meant the interesting half was always the one you had to remember
+    came first; a strategy that returned them the other way round would type-check
+    identically against ``tuple[list, X | None]`` at every implementation.
+    """
+
+    results: list["RetrievalResult"]
+    timings: "GraphRetrievalTimings | None" = None
+
+
 @dataclass
 class RetrievalResult:
     """
@@ -66,6 +81,24 @@ class RetrievalResult:
     # only stores direct postings must leave this ``None`` for observations.
     entity_ids: list[str] | None = None
 
+    # The memories an OBSERVATION was consolidated from, if the backend carried them.
+    # ``None`` means "not carried" (the default store, and every non-observation result);
+    # a list — possibly empty — means the backend resolved it inline.
+    #
+    # Recall needs this twice for an observation it is about to return: ``prefer_observations``
+    # drops the raw facts an observation supersedes, and ``include_chunks`` walks the sources for
+    # their chunk ids. Both used to re-fetch the observation to read one field off a record the
+    # hydration had already fetched and thrown away. A store that leaves this ``None`` keeps the
+    # re-fetch, so the two paths stay interchangeable rather than one being an approximation.
+    source_memory_ids: list[str] | None = None
+
+    # Short ids of the attachments this fact was drawn from, if the backend carried them.
+    # ``None`` means "not carried" (the default store, which reads them back from
+    # ``memory_units.attachment_ids`` when the response is rendered); a list — possibly
+    # empty — means the backend returned them on the row, so the read surface resolves
+    # them without asking the store again.
+    attachment_ids: list[str] | None = None
+
     # Retrieval-specific scores (only one will be set depending on retrieval method)
     similarity: float | None = None  # Semantic retrieval
     bm25_score: float | None = None  # BM25 retrieval
@@ -102,9 +135,8 @@ class RetrievalResult:
 class ArmScores:
     """Raw per-strategy retrieval scores for a single doc, aggregated across arms.
 
-    Fusion keeps only the first-seen RetrievalResult per doc, so its per-arm score
-    fields reflect just one arm. This captures each arm's raw score for the same doc
-    so the recall response can report them (and ``min_scores`` can filter on them).
+    Captures each arm's raw score for the same doc so the recall response can
+    report them (and ``min_scores`` can filter on them).
     ``None`` means the doc was not surfaced by that arm.
     """
 
@@ -155,6 +187,7 @@ class ScoredResult:
     recency: float = 0.5
     temporal: float = 0.5
     proof_norm: float = 0.5  # log-normalized proof count (neutral 0.5); drives proof_count_boost
+    recency_boost: float = 1.0  # multiplier recency applied; depends on HINDSIGHT_API_RECENCY_ALPHA
 
     # Final combined score
     combined_score: float = 0.0
@@ -190,6 +223,7 @@ class ScoredResult:
             "chunk_id": self.retrieval.chunk_id,
             "tags": self.retrieval.tags,
             "metadata": self.retrieval.metadata,
+            "attachment_ids": self.retrieval.attachment_ids,
             "semantic_similarity": self.retrieval.similarity,
             "bm25_score": self.retrieval.bm25_score,
         }
@@ -212,6 +246,7 @@ class ScoredResult:
         result["temporal"] = self.temporal
         result["recency"] = self.recency
         result["proof_norm"] = self.proof_norm
+        result["recency_boost"] = self.recency_boost
         result["combined_score"] = self.combined_score
         result["weight"] = self.weight
         result["activation"] = self.weight  # Legacy field

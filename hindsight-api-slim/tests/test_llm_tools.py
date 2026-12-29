@@ -2,11 +2,12 @@
 Tests for LLM tool calling functionality.
 """
 
+import json
+
 import pytest
 
 from hindsight_api.engine.llm_wrapper import LLMProvider
 from hindsight_api.engine.response_models import LLMToolCall, LLMToolCallResult
-
 
 # Sample tools for testing
 SAMPLE_TOOLS = [
@@ -40,6 +41,12 @@ SAMPLE_TOOLS = [
         },
     },
 ]
+
+
+def _is_subsequence(short: str, long: str) -> bool:
+    """Whether ``short`` is ``long`` with some characters removed."""
+    remaining = iter(long)
+    return all(char in remaining for char in short)
 
 
 class TestMockToolCalling:
@@ -265,6 +272,61 @@ class TestReflectToolSchemas:
         done_tool = next(t for t in tools if t["function"]["name"] == "done")
         params = done_tool["function"]["parameters"]["properties"]
         assert "directive_compliance" in params
+
+    @pytest.mark.parametrize("directive_rules", [None, ["Always respond in French"]])
+    @pytest.mark.parametrize("answer_as_document", [False, True])
+    def test_get_reflect_tools_output_language_replaces_done_language_rule(self, directive_rules, answer_as_document):
+        """Every done() variant swaps its default source-language rule for the configured
+        language — the schema is read right as the answer is written, so a rule left there
+        out-ranks every directive that came before it (#3776)."""
+        from hindsight_api.engine.reflect.tools_schema import TOOL_DONE_ANSWER, get_reflect_tools
+
+        tools = get_reflect_tools(
+            directive_rules=directive_rules, answer_as_document=answer_as_document, llm_output_language="Spanish"
+        )
+        done_tool = next(t for t in tools if t["function"]["name"] == "done")
+
+        assert "exclusively in Spanish" in done_tool["function"]["description"]
+        assert "SAME language" not in json.dumps(done_tool)
+        # The module-level constant is never mutated.
+        assert "SAME language" in TOOL_DONE_ANSWER["function"]["parameters"]["properties"]["answer"]["description"]
+
+    def test_get_reflect_tools_unset_output_language_keeps_done_language_rule(self):
+        from hindsight_api.engine.reflect.tools_schema import get_reflect_tools
+
+        done_tool = next(t for t in get_reflect_tools() if t["function"]["name"] == "done")
+
+        assert "SAME language" in done_tool["function"]["parameters"]["properties"]["answer"]["description"]
+        assert "exclusively in" not in done_tool["function"]["description"]
+
+    @pytest.mark.parametrize("directive_rules", [None, ["Always respond in French"]])
+    @pytest.mark.parametrize("answer_as_document", [False, True])
+    @pytest.mark.parametrize("answer_ready", [False, True])
+    @pytest.mark.parametrize("llm_output_language", [None, "Spanish"])
+    def test_get_reflect_tools_without_recall_never_names_it(
+        self, directive_rules, answer_as_document, answer_ready, llm_output_language
+    ):
+        """A page refresh is observation-only: no tool description tells the model to call recall,
+        which it was not offered. With recall offered, the descriptions are untouched."""
+        from hindsight_api.engine.reflect.tools_schema import get_reflect_tools
+
+        kwargs = dict(
+            directive_rules=directive_rules,
+            answer_as_document=answer_as_document,
+            answer_ready=answer_ready,
+            llm_output_language=llm_output_language,
+        )
+        without = get_reflect_tools(include_recall=False, **kwargs)
+        with_recall = {t["function"]["name"]: t for t in get_reflect_tools(**kwargs)}
+
+        for tool in without:
+            # The whole tool, so parameter descriptions (expand's memory_ids) are covered too.
+            text = json.dumps(tool)
+            assert "recall" not in text.lower(), tool["function"]["name"]
+            assert "next level" not in text.lower(), tool["function"]["name"]
+            # Only text is cut: what is left reads in the same order as before.
+            assert _is_subsequence(text, json.dumps(with_recall[tool["function"]["name"]]))
+        assert "recall() to verify" in with_recall["search_observations"]["function"]["description"]
 
     def test_get_reflect_tools_answer_mode(self):
         """Test getting reflect tools with answer output mode."""

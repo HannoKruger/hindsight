@@ -4,9 +4,8 @@ Two surfaces are covered:
 - registration/wiring (default model, factory routing, API-key requirement), and
 - request shaping + response parsing, mocking ``_client.responses.create``.
 
-The load-bearing assertion is that ``reasoning`` and ``tools`` are sent together
-on the tool path — the exact combination chat/completions rejects for gpt-5.6-terra
-(#2983), and the reason this provider exists.
+No request carries tools: reflect's tool calls are replies to a response schema (see
+``tools_via_schema``), so the strict ``text.format`` path is what they go through.
 """
 
 import json
@@ -17,8 +16,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pydantic import BaseModel
 
-from hindsight_api.engine.llm_interface import LLMToolChoice, OutputTooLongError
+from hindsight_api.engine.llm_interface import OutputTooLongError, ProviderContentPolicyError
 from hindsight_api.engine.providers.openai_responses_llm import OpenAIResponsesLLM
+from hindsight_api.engine.providers.tools_via_schema import ResponseSchema, schema_format
 
 
 def _fake_response(
@@ -32,10 +32,6 @@ def _fake_response(
         output_tokens_details=types.SimpleNamespace(reasoning_tokens=reasoning_tokens),
     )
     return types.SimpleNamespace(output_text=output_text, output=output or [], usage=usage, status=status)
-
-
-def _function_call(*, call_id, name, arguments):
-    return types.SimpleNamespace(type="function_call", call_id=call_id, name=name, arguments=arguments)
 
 
 def _make_llm(model="gpt-5.6", reasoning_effort="high"):
@@ -55,8 +51,7 @@ def _mock_create(llm, response):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("with_tools", [False, True])
-async def test_request_holds_attempt_context(with_tools):
+async def test_request_holds_attempt_context():
     llm = _make_llm()
     permit_held = False
 
@@ -75,17 +70,10 @@ async def test_request_holds_attempt_context(with_tools):
 
     llm._client.responses.create = create
     with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
-        if with_tools:
-            await llm.call_with_tools(
-                messages=[{"role": "user", "content": "test"}],
-                tools=[],
-                attempt_context=attempt_context,
-            )
-        else:
-            await llm.call(
-                messages=[{"role": "user", "content": "test"}],
-                attempt_context=attempt_context,
-            )
+        await llm.call(
+            messages=[{"role": "user", "content": "test"}],
+            attempt_context=attempt_context,
+        )
 
     assert not permit_held
     assert llm.supports_attempt_scoped_concurrency()
@@ -140,13 +128,14 @@ def test_rejects_missing_api_key():
 
 
 @pytest.mark.asyncio
-async def test_call_sends_reasoning_object_and_omits_temperature_for_reasoning_model():
-    llm = _make_llm()
+@pytest.mark.parametrize("model", ["gpt-5.6", "gpt-6-luna"])
+async def test_call_sends_reasoning_object_and_omits_temperature_for_reasoning_model(model):
+    llm = _make_llm(model=model)
     create = _mock_create(llm, _fake_response(output_text="hello"))
     with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
-        result = await llm.call(
-            messages=[{"role": "user", "content": "hi"}], temperature=0.7, max_completion_tokens=1000
-        )
+        result = (
+            await llm.call(messages=[{"role": "user", "content": "hi"}], temperature=0.7, max_completion_tokens=1000)
+        ).content
 
     kwargs = create.call_args.kwargs
     assert result == "hello"
@@ -175,7 +164,7 @@ async def test_call_splits_reasoning_tokens_out_of_visible_output():
     llm = _make_llm()
     _mock_create(llm, _fake_response(output_text="hi", input_tokens=100, output_tokens=30, reasoning_tokens=12))
     with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
-        _, usage = await llm.call(messages=[{"role": "user", "content": "hi"}], return_usage=True)
+        usage = (await llm.call(messages=[{"role": "user", "content": "hi"}])).usage
 
     assert usage.input_tokens == 100
     assert usage.output_tokens == 18  # 30 - 12 reasoning
@@ -192,17 +181,37 @@ async def test_call_strict_schema_uses_text_format_json_schema():
     llm = _make_llm()
     create = _mock_create(llm, _fake_response(output_text=json.dumps({"answer": "42"})))
     with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
-        result = await llm.call(
-            messages=[{"role": "user", "content": "q"}],
-            response_format=_Answer,
-            strict_schema=True,
-        )
+        result = (
+            await llm.call(
+                messages=[{"role": "user", "content": "q"}],
+                response_format=_Answer,
+                strict_schema=True,
+            )
+        ).content
 
     text_format = create.call_args.kwargs["text"]["format"]
     assert text_format["type"] == "json_schema"
     assert text_format["strict"] is True
     assert "schema" in text_format
     assert isinstance(result, _Answer) and result.answer == "42"
+
+
+@pytest.mark.asyncio
+async def test_without_phase_labels_the_last_message_is_the_reply():
+    """Several assistant messages are not one reply: the SDK's ``output_text`` joins them (#6347)."""
+
+    def message(text: str) -> types.SimpleNamespace:
+        part = types.SimpleNamespace(type="output_text", text=text)
+        return types.SimpleNamespace(type="message", phase=None, content=[part])
+
+    output = [message('{"answer": "draft"}'), message('{"answer": "42"}')]
+    llm = _make_llm()
+    _mock_create(llm, _fake_response(output_text='{"answer": "draft"}{"answer": "42"}', output=output))
+    with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
+        result = (
+            await llm.call(messages=[{"role": "user", "content": "q"}], response_format=_Answer, strict_schema=True)
+        ).content
+    assert result == _Answer(answer="42")
 
 
 @pytest.mark.asyncio
@@ -233,114 +242,48 @@ async def test_call_raises_output_too_long_on_truncation():
             await llm.call(messages=[{"role": "user", "content": "hi"}])
 
 
+@pytest.mark.asyncio
+async def test_a_content_filter_block_is_a_refusal_sent_once():
+    """#6503: an incomplete reply blocked by the content filter is permanent, not retried."""
+    llm = _make_llm()
+    blocked = _fake_response(output_text="", status="incomplete")
+    blocked.incomplete_details = types.SimpleNamespace(reason="content_filter")
+    create = _mock_create(llm, blocked)
+    with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
+        with pytest.raises(ProviderContentPolicyError):
+            await llm.call(messages=[{"role": "user", "content": "hi"}], max_retries=2)
+    assert create.await_count == 1
+
+
 # --------------------------------------------------------------------------- #
-# call_with_tools()
+# Reflect's tool turns: a raw JSON schema through call()
 # --------------------------------------------------------------------------- #
 
-_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "recall",
-            "description": "search memory",
-            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
-        },
+
+@pytest.mark.asyncio
+async def test_a_tool_turn_schema_is_sent_as_text_format_with_reasoning_and_no_tools():
+    """Reasoning and the turn's schema in one request; no tools, no tool_choice."""
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": False,
     }
-]
-
-
-@pytest.mark.asyncio
-async def test_tool_path_sends_reasoning_and_tools_together():
-    """The regression pin: reasoning + function tools in one request.
-
-    This is exactly what chat/completions rejects for gpt-5.6-terra (#2983);
-    the Responses API accepts it, which is the whole point of this provider.
-    """
     llm = _make_llm()
-    create = _mock_create(
-        llm,
-        _fake_response(output_text="", output=[_function_call(call_id="c1", name="recall", arguments='{"query":"x"}')]),
-    )
+    create = _mock_create(llm, _fake_response(output_text='{"query": "x"}'))
     with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
-        result = await llm.call_with_tools(messages=[{"role": "user", "content": "q"}], tools=_TOOLS)
-
-    kwargs = create.call_args.kwargs
-    assert kwargs["reasoning"] == {"effort": "high"}
-    assert kwargs["tools"] == [
-        {
-            "type": "function",
-            "name": "recall",
-            "description": "search memory",
-            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
-        }
-    ]
-    assert result.tool_calls[0].name == "recall"
-    assert result.tool_calls[0].arguments == {"query": "x"}
-    assert result.tool_calls[0].id == "c1"
-    assert result.finish_reason == "tool_calls"
-
-
-@pytest.mark.asyncio
-async def test_named_tool_choice_flattens_and_filters():
-    llm = _make_llm()
-    create = _mock_create(
-        llm, _fake_response(output_text="", output=[_function_call(call_id="c1", name="recall", arguments="{}")])
-    )
-    with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
-        await llm.call_with_tools(
+        result = await llm.call(
             messages=[{"role": "user", "content": "q"}],
-            tools=_TOOLS,
-            tool_choice=LLMToolChoice.named("recall"),
+            response_format=schema_format(ResponseSchema(name="recall", schema=schema)),
+            strict_schema=True,
+            skip_validation=True,
         )
 
     kwargs = create.call_args.kwargs
-    assert kwargs["tool_choice"] == {"type": "function", "name": "recall"}
-    assert len(kwargs["tools"]) == 1
-
-
-@pytest.mark.asyncio
-async def test_auto_tool_choice_omits_tool_choice():
-    llm = _make_llm()
-    create = _mock_create(llm, _fake_response(output_text="done"))
-    with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
-        await llm.call_with_tools(messages=[{"role": "user", "content": "q"}], tools=_TOOLS)
-
-    assert "tool_choice" not in create.call_args.kwargs
-
-
-@pytest.mark.asyncio
-async def test_message_history_translation():
-    """Assistant tool_calls -> function_call items; role=tool -> function_call_output."""
-    llm = _make_llm()
-    create = _mock_create(llm, _fake_response(output_text="done"))
-    history = [
-        {"role": "user", "content": "q"},
-        {
-            "role": "assistant",
-            "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": "recall", "arguments": '{"query":"x"}'}}
-            ],
-        },
-        {"role": "tool", "tool_call_id": "c1", "content": '{"memories":[]}'},
-    ]
-    with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
-        await llm.call_with_tools(messages=history, tools=_TOOLS)
-
-    items = create.call_args.kwargs["input"]
-    assert items[0] == {"role": "user", "content": "q"}
-    assert items[1] == {"type": "function_call", "call_id": "c1", "name": "recall", "arguments": '{"query":"x"}'}
-    assert items[2] == {"type": "function_call_output", "call_id": "c1", "output": '{"memories":[]}'}
-
-
-@pytest.mark.asyncio
-async def test_tool_path_returns_content_when_no_tool_calls():
-    llm = _make_llm()
-    _mock_create(llm, _fake_response(output_text="final answer"))
-    with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
-        result = await llm.call_with_tools(messages=[{"role": "user", "content": "q"}], tools=_TOOLS)
-
-    assert result.content == "final answer"
-    assert result.tool_calls == []
+    assert kwargs["reasoning"] == {"effort": "high"}
+    assert kwargs["text"]["format"]["schema"] == schema
+    assert not {"tools", "tool_choice"} & kwargs.keys()
+    assert result.content == {"query": "x"}
 
 
 # --------------------------------------------------------------------------- #
@@ -365,7 +308,7 @@ async def test_extra_body_is_merged_into_requests():
 
 
 @pytest.mark.asyncio
-async def test_service_tier_applied_on_both_paths():
+async def test_service_tier_applied():
     llm = OpenAIResponsesLLM(
         provider="openai-responses",
         api_key="sk-test",
@@ -378,10 +321,6 @@ async def test_service_tier_applied_on_both_paths():
         await llm.call(messages=[{"role": "user", "content": "hi"}])
         assert create.call_args.kwargs["service_tier"] == "flex"
 
-        create_tools = _mock_create(llm, _fake_response(output_text="ok"))
-        await llm.call_with_tools(messages=[{"role": "user", "content": "hi"}], tools=_TOOLS)
-        assert create_tools.call_args.kwargs["service_tier"] == "flex"
-
 
 def test_default_headers_passed_to_client():
     llm = OpenAIResponsesLLM(
@@ -393,6 +332,18 @@ def test_default_headers_passed_to_client():
     )
     # AsyncOpenAI merges custom headers into its default_headers.
     assert llm._client.default_headers.get("X-Trace-Id") == "abc123"
+
+
+def test_default_user_agent_identifies_hindsight():
+    from hindsight_api.engine.providers.openai_compatible_headers import OPENAI_COMPATIBLE_USER_AGENT
+
+    llm = OpenAIResponsesLLM(
+        provider="openai-responses",
+        api_key="sk-test",
+        base_url="",
+        model="gpt-5.6",
+    )
+    assert llm._client.default_headers["User-Agent"] == OPENAI_COMPATIBLE_USER_AGENT
 
 
 def test_custom_base_url_targets_compatible_responses_endpoint():
@@ -441,3 +392,23 @@ async def test_call_omits_the_reasoning_object_when_no_effort_is_configured():
     kwargs = create.await_args.kwargs
     assert "reasoning" not in kwargs
     assert "temperature" not in kwargs
+
+
+class _Facts(BaseModel):
+    facts: list[str]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw", "facts"),
+    [('{"facts": ["alpha",]}', ["alpha"]), ('{"facts": ["row one\nrow two"]}', ["row one\nrow two"])],
+    ids=["trailing-comma", "raw-newline"],
+)
+async def test_a_small_json_slip_is_repaired_without_a_retry(raw, facts):
+    """#7231: the slips from the issue are repaired and validated, not paid for with a retry."""
+    llm = _make_llm()
+    create = _mock_create(llm, _fake_response(output_text=raw))
+    with patch("hindsight_api.engine.providers.openai_responses_llm.get_metrics_collector"):
+        result = await llm.call(messages=[{"role": "user", "content": "hi"}], response_format=_Facts, max_retries=2)
+    assert result.content == _Facts(facts=facts)
+    assert create.await_count == 1

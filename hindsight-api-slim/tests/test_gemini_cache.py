@@ -97,6 +97,34 @@ def test_fingerprint_handles_pydantic_schema():
     assert fp_a != fp_b
 
 
+def test_fingerprint_serialises_a_schema_class_once(monkeypatch):
+    """Every chunk of a document fingerprints the same schema class. Serialising it is the
+    costly part and runs on the event loop, so it must happen once per class, not per call
+    (#6667) — while a class of another shape still gets its own key."""
+    from pydantic import BaseModel
+
+    class A(BaseModel):
+        x: int
+
+    class B(BaseModel):
+        x: str
+
+    calls: list[type] = []
+    real = BaseModel.model_json_schema.__func__
+
+    def counting(cls, *args, **kwargs):
+        calls.append(cls)
+        return real(cls, *args, **kwargs)
+
+    monkeypatch.setattr(BaseModel, "model_json_schema", classmethod(counting))
+
+    fps = {GeminiCacheManager.fingerprint("m", f"prompt {i}", A) for i in range(50)}
+    assert len(fps) == 50  # the prompt still feeds the key
+    assert calls == [A]
+    assert GeminiCacheManager.fingerprint("m", "p", A) != GeminiCacheManager.fingerprint("m", "p", B)
+    assert calls == [A, B]
+
+
 # ---- get_or_create lifecycle ---------------------------------------------
 
 
@@ -294,10 +322,19 @@ async def test_gemini_llm_uses_cache_when_enabled(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_call_falls_back_to_uncached_when_cache_400s():
-    """A stale/invalid CachedContent makes the generate call 400. The provider
-    must drop the cache, invalidate the entry, and retry the SAME call inline
-    (prefix re-sent) so caching never breaks a request."""
+@pytest.mark.parametrize(
+    "code,status",
+    [
+        (400, "INVALID_ARGUMENT"),
+        # How Gemini reports a cache that was deleted or aged out: a 403, not a 400.
+        # It used to hit the auth fail-fast first and fail the whole refresh.
+        (403, "PERMISSION_DENIED"),
+    ],
+)
+async def test_call_falls_back_to_uncached_when_cache_is_rejected(code: int, status: str):
+    """A stale/invalid/deleted CachedContent makes the generate call fail. The
+    provider must drop the cache, invalidate the entry, and retry the SAME call
+    inline (prefix re-sent) so caching never breaks a request."""
     import time
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -323,7 +360,7 @@ async def test_call_falls_back_to_uncached_when_cache_400s():
         if len(captured) == 1:
             # First (cached) attempt — Gemini rejects the dead cache.
             raise genai_errors.ClientError(
-                400, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "CachedContent not found"}}
+                code, {"error": {"code": code, "status": status, "message": "CachedContent not found"}}
             )
         # Retry without the cache succeeds.
         return SimpleNamespace(
@@ -339,12 +376,14 @@ async def test_call_falls_back_to_uncached_when_cache_400s():
     llm._client.aio.models = MagicMock()
     llm._client.aio.models.generate_content = AsyncMock(side_effect=_gen)
 
-    result = await llm.call(
-        messages=[{"role": "system", "content": "SYSTEM PREFIX"}, {"role": "user", "content": "doc"}],
-        cached_prefix="cachedContents/stale",
-        max_retries=2,
-        temperature=0.1,
-    )
+    result = (
+        await llm.call(
+            messages=[{"role": "system", "content": "SYSTEM PREFIX"}, {"role": "user", "content": "doc"}],
+            cached_prefix="cachedContents/stale",
+            max_retries=2,
+            temperature=0.1,
+        )
+    ).content
 
     # The request succeeded via the uncached retry.
     assert result == "extracted"
@@ -382,134 +421,27 @@ async def test_create_cache_times_out_and_falls_back():
     assert mgr._entries == {}
 
 
+def _gemini_client_api_version() -> str:
+    from hindsight_api.engine.providers.gemini_llm import GeminiLLM
+
+    llm = GeminiLLM(provider="gemini", api_key="fake-key", base_url="", model="gemini-2.5-flash")
+    return llm._client._api_client._http_options.api_version
+
+
+def test_gemini_client_targets_v1beta_for_context_cache(monkeypatch):
+    """google-genai 3.x defaults to v1, which has no cachedContents, so every
+    cache create 404'd (#7472). The client must target v1beta."""
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    assert _gemini_client_api_version() == "v1beta"
+
+
+def test_gemini_client_leaves_user_chosen_api_version_to_sdk(monkeypatch):
+    """With GOOGLE_GENAI_API_VERSION set, the SDK's own choice stands."""
+    from google import genai
+
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1")
+    sdk_choice = genai.Client(api_key="fake-key")._api_client._http_options.api_version
+    assert _gemini_client_api_version() == sdk_choice
+
+
 # ---- Tools: cache key + create wiring -----------------------------------
-
-
-def test_fingerprint_changes_with_tools():
-    """Two prefixes that differ ONLY in tools must hash differently —
-    otherwise a loop that adds a tool would silently reuse a stale
-    cache that doesn't know about it."""
-    tools_a = [{"type": "function", "function": {"name": "search", "description": "search", "parameters": {}}}]
-    tools_b = [
-        {"type": "function", "function": {"name": "search", "description": "search", "parameters": {}}},
-        {"type": "function", "function": {"name": "fetch", "description": "fetch", "parameters": {}}},
-    ]
-    fp_a = GeminiCacheManager.fingerprint("m", "sys", None, tools=tools_a)
-    fp_b = GeminiCacheManager.fingerprint("m", "sys", None, tools=tools_b)
-    assert fp_a != fp_b
-
-
-def test_fingerprint_stable_under_dict_reordering():
-    """The tools list contains dicts; iteration order of dict keys
-    must not affect the fingerprint (otherwise upstream re-serialisation
-    would produce phantom cache misses)."""
-    tools_1 = [{"type": "function", "function": {"description": "d", "name": "n", "parameters": {"a": 1, "b": 2}}}]
-    tools_2 = [{"function": {"parameters": {"b": 2, "a": 1}, "name": "n", "description": "d"}, "type": "function"}]
-    fp_1 = GeminiCacheManager.fingerprint("m", "sys", None, tools=tools_1)
-    fp_2 = GeminiCacheManager.fingerprint("m", "sys", None, tools=tools_2)
-    assert fp_1 == fp_2
-
-
-@pytest.mark.asyncio
-async def test_get_or_create_passes_tools_to_create():
-    """When tools are provided, the underlying caches.create call
-    must include them so the cached prefix actually contains the tool
-    definitions."""
-    captured = {}
-
-    async def fake_create(*, model, config):
-        captured["model"] = model
-        captured["config_dict"] = config.__dict__ if hasattr(config, "__dict__") else dict(config)
-        return SimpleNamespace(name="cachedContents/with-tools")
-
-    client = MagicMock()
-    client.aio = MagicMock()
-    client.aio.caches = MagicMock()
-    client.aio.caches.create = fake_create
-
-    mgr = GeminiCacheManager(client)
-    tools = [
-        {
-            "type": "function",
-            "function": {"name": "search", "description": "do a search", "parameters": {"type": "object"}},
-        }
-    ]
-    name = await mgr.get_or_create(
-        model="gemini-3.1-flash-lite",
-        system_instruction="You are a helpful tool-using assistant.",
-        tools=tools,
-    )
-    assert name == "cachedContents/with-tools"
-    # The Gemini SDK's CreateCachedContentConfig accepted a `tools` list.
-    cfg = captured["config_dict"]
-    assert "tools" in cfg, f"tools should be in cache config; got keys: {list(cfg.keys())}"
-    assert cfg["tools"], "tools list should be non-empty"
-
-
-# ---- Step-by-step incremental caches (reflect) ---------------------------
-
-
-def _make_client_with_delete(create_side_effect=None):
-    client, create_mock = _make_client(create_side_effect)
-    client.aio.caches.delete = AsyncMock()
-    return client, create_mock, client.aio.caches.delete
-
-
-@pytest.mark.asyncio
-async def test_create_incremental_tracks_names_per_session():
-    """Each incremental create is tracked under its session id (no fingerprint
-    dedup — every step is a distinct, single-use cache)."""
-    names = iter(["cachedContents/c1", "cachedContents/c2"])
-    client, create_mock = _make_client(lambda *a, **k: SimpleNamespace(name=next(names)))
-    mgr = GeminiCacheManager(client)
-
-    n1 = await mgr.create_incremental(session_id="reflect:s1", model="m", system_instruction="SYS", contents=["turn1"])
-    n2 = await mgr.create_incremental(
-        session_id="reflect:s1", model="m", system_instruction="SYS", contents=["turn1", "turn2"]
-    )
-    assert (n1, n2) == ("cachedContents/c1", "cachedContents/c2")
-    assert mgr._sessions["reflect:s1"] == ["cachedContents/c1", "cachedContents/c2"]
-    # contents were forwarded to the SDK create (the growing prefix is cached, not just system+tools).
-    assert create_mock.await_args.kwargs["config"].contents == ["turn1", "turn2"]
-
-
-@pytest.mark.asyncio
-async def test_delete_session_tears_down_all_caches():
-    client, _create, delete_mock = _make_client_with_delete(
-        lambda *a, **k: SimpleNamespace(name=f"cachedContents/{k['config'].contents[-1]}")
-    )
-    mgr = GeminiCacheManager(client)
-    await mgr.create_incremental(session_id="reflect:s1", model="m", system_instruction="S", contents=["a"])
-    await mgr.create_incremental(session_id="reflect:s1", model="m", system_instruction="S", contents=["a", "b"])
-
-    await mgr.delete_session("reflect:s1")
-
-    deleted = {c.kwargs["name"] for c in delete_mock.await_args_list}
-    assert deleted == {"cachedContents/a", "cachedContents/b"}
-    assert "reflect:s1" not in mgr._sessions  # session cleared
-
-
-@pytest.mark.asyncio
-async def test_create_incremental_soft_fallback_not_tracked():
-    """A too-small prefix (Gemini 'minimum token count' 400) yields None and is
-    not tracked, so delete_session has nothing dangling to remove."""
-    client, _create, delete_mock = _make_client_with_delete(
-        ValueError("Cached content is too small: minimum token count is 1024")
-    )
-    mgr = GeminiCacheManager(client)
-    name = await mgr.create_incremental(session_id="reflect:s1", model="m", system_instruction="S", contents=["x"])
-    assert name is None
-    assert "reflect:s1" not in mgr._sessions
-    await mgr.delete_session("reflect:s1")  # no-op, must not raise
-    delete_mock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_delete_session_swallows_delete_errors():
-    """A failed server-side delete must never propagate (caches age out on TTL)."""
-    client, _create, delete_mock = _make_client_with_delete(lambda *a, **k: SimpleNamespace(name="cachedContents/c1"))
-    delete_mock.side_effect = RuntimeError("boom")
-    mgr = GeminiCacheManager(client)
-    await mgr.create_incremental(session_id="reflect:s1", model="m", system_instruction="S", contents=["a"])
-    await mgr.delete_session("reflect:s1")  # must not raise
-    assert "reflect:s1" not in mgr._sessions

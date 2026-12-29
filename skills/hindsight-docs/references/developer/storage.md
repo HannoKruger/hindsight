@@ -42,7 +42,7 @@ By building on PostgreSQL, we keep the system simple:
 
 For enterprise deployments, Hindsight also supports Oracle AI Database with full feature parity. All memory operations—retain, recall, and reflect—work identically on Oracle, making it a drop-in option for organizations that standardize on Oracle infrastructure.
 
-See the [Oracle Database guide](./oracle) for setup: prerequisites, provisioning, connection URLs, migrations, and the differences from PostgreSQL.
+See the [Oracle Database guide](./oracle.md) for setup: prerequisites, provisioning, connection URLs, migrations, and the differences from PostgreSQL.
 
 ## Development with pg0
 
@@ -74,7 +74,7 @@ When no `HINDSIGHT_API_DATABASE_URL` is configured, Hindsight:
 - PostgreSQL 15 or later
 - pgvector 0.5.0 or later
 
-Any PostgreSQL instance that satisfies these requirements should work. If you encounter issues with a specific setup, [open a GitHub issue](https://github.com/hindsight-ai/hindsight/issues).
+Any PostgreSQL instance that satisfies these requirements should work. If you encounter issues with a specific setup, [open a GitHub issue](https://github.com/hindsightai/hindsight/issues).
 
 ### Tested Managed Services
 

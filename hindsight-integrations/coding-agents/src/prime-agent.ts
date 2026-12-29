@@ -1,174 +1,89 @@
 /**
- * Prime Agent's extension entrypoint.
+ * Prime Agent (PrimeIntellect) 0.10+, the Rust rewrite.
  *
- * Prime Agent (PrimeIntellect) loads distributed packages listed in `~/.prime/agent/settings.json`
- * and calls each extension's default export with its `pi` API. This wires Prime Agent's
- * `before_agent_start` (recall + system-prompt injection) and `agent_end` (transcript write-back)
- * onto the shared RuntimeCore — the same reflect-and-inject core every Hindsight harness uses — and
- * registers the `hindsight_*` knowledge tools natively via `pi.registerTool`. The memory behaviour
- * itself stays in RuntimeCore; this file only adapts Prime Agent's API at its boundary.
+ * 0.10 removed the JS extension host the 0.9 integration ran in (prime-agent#3189), and it has no
+ * lifecycle hooks either. What it still loads is a user-declared MCP server, which the session's
+ * Python kernel starts on the first `mcp.call_tool("hindsight", …)` and keeps until the session
+ * ends, in the session's own working directory. So the MCP server (src/mcp-server.ts) is the whole
+ * runtime here: it serves the tools, and while it runs it writes the session back from the
+ * transcript Prime keeps on disk. The global AGENTS.md block the installer writes is what asks the
+ * agent to make that first call at the start of a task.
+ *
+ * Prime hands an MCP server only the env vars its registration names, by REFERENCE to the kernel's
+ * environment. The kernel always sets `RLM_SESSION_ID` and `PRIME_AGENT_CODING_AGENT_DIR`, so the
+ * installer forwards those two (as the names below); `RLM_SESSION_DIR` would be simpler but is
+ * unset for an unsaved session, and an unresolvable reference stops the server from starting.
  */
-import { z } from "zod";
-import { resolveHostMemory } from "./core/host-client";
-import { diag } from "./core/diag";
-import type { ToolSpec } from "./core/knowledge-tools";
-import { RuntimeCore } from "./core/runtime";
-import { type PaMessage, readPrimeAgentMessages } from "./core/transcript-prime-agent";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { TransportTurn } from "./core/chat";
+import type { RuntimeCore } from "./core/runtime";
+import { readPiTranscript } from "./core/transcript-pi";
 
 const HARNESS = "prime-agent";
+export const PRIME_AGENT_HARNESS = HARNESS;
 
-// ── Structural subset of Prime Agent's extension API (@earendil-works/pi-coding-agent) ──────────
-// Declared locally so this package takes no dependency on the fast-moving Prime Agent SDK; the real
-// runtime passes a compatible object at load time.
+/** The env names the installer's `mcpServers.hindsight.env` maps the kernel's variables onto. */
+export const PRIME_SESSION_ID_ENV = "HINDSIGHT_PRIME_SESSION_ID";
+export const PRIME_AGENT_DIR_ENV = "HINDSIGHT_PRIME_AGENT_DIR";
 
-interface BeforeAgentStartEvent {
-  type: "before_agent_start";
-  /** The raw user prompt text. */
-  prompt: string;
-  /** The fully assembled system prompt for this turn. */
-  systemPrompt: string;
+export interface PrimeSession {
+  id: string;
+  /** The session's transcript: `<agentDir>/sessions/<id>.jsonl`, the 0.9 layout 0.10 kept. */
+  file: string;
 }
 
-interface AgentEndEvent {
-  type: "agent_end";
-  /** The conversation messages for the completed agent loop. */
-  messages: readonly PaMessage[];
+/** The session this server was started for; undefined for an unsaved session (empty id). */
+export function primeSession(
+  env: NodeJS.ProcessEnv = process.env,
+  home = homedir()
+): PrimeSession | undefined {
+  const id = env[PRIME_SESSION_ID_ENV]?.trim();
+  if (!id) return undefined;
+  const agentDir = env[PRIME_AGENT_DIR_ENV]?.trim() || join(home, ".prime", "agent");
+  // ponytail: ignores the `sessionDir` setting; read it from settings.json if anyone moves theirs.
+  return { id, file: join(agentDir, "sessions", `${id}.jsonl`) };
 }
-
-interface BeforeAgentStartResult {
-  systemPrompt?: string;
-}
-
-interface SessionManagerLike {
-  getSessionId(): string;
-}
-
-interface ExtensionContext {
-  hasUI: boolean;
-  ui: { notify(message: string, type?: "info" | "warning" | "error"): void };
-  sessionManager: SessionManagerLike;
-}
-
-/** A JSON-Schema-shaped parameters object. Prime Agent forwards it to the model provider verbatim. */
-type JsonSchema = Record<string, unknown>;
-
-interface ToolDefinition {
-  name: string;
-  label: string;
-  description: string;
-  parameters: JsonSchema;
-  execute(
-    toolCallId: string,
-    params: Record<string, unknown>
-  ): Promise<{ content: { type: "text"; text: string }[]; details: unknown }>;
-}
-
-interface ExtensionAPI {
-  on(
-    event: "before_agent_start",
-    handler: (
-      event: BeforeAgentStartEvent,
-      ctx: ExtensionContext
-    ) => Promise<BeforeAgentStartResult | void> | BeforeAgentStartResult | void
-  ): void;
-  on(
-    event: "agent_end",
-    handler: (event: AgentEndEvent, ctx: ExtensionContext) => Promise<void> | void
-  ): void;
-  registerTool(definition: ToolDefinition): void;
-}
-
-export type ExtensionFactory = (pi: ExtensionAPI) => void;
 
 /**
- * Adapt a harness-agnostic ToolSpec (MCP-shaped, shared by every harness) to a Prime Agent native
- * tool. The spec's Zod raw shape is converted to a JSON Schema for `parameters` — Prime Agent passes
- * that straight to the model provider (it does not run TypeBox validation on tool args), so a plain
- * JSON Schema is exactly what the tool needs. The spec's handler returns an MCP `{content:[{text}]}`
- * result and never throws, so we surface the joined text back to the model.
+ * Write the session back while this server runs. Prime gives no turn-end signal, so the transcript
+ * file is polled: whenever it changed and its last turn is the agent's reply, the runtime's idle
+ * path re-reads it and retains it if it grew. Returns the stop function, which does one final write
+ * (the last reply may land between two polls) and waits for the in-flight retains.
  */
-export function toPrimeAgentTool(spec: ToolSpec): ToolDefinition {
-  const parameters = z.toJSONSchema(z.object(spec.inputSchema)) as JsonSchema;
-  return {
-    name: spec.name,
-    label: spec.name,
-    description: spec.description,
-    parameters,
-    async execute(_toolCallId: string, params: Record<string, unknown>) {
-      const r = await spec.handler(params);
-      const text = r.content?.map((c) => c.text).join("\n") || "";
-      return { content: [{ type: "text", text }], details: null };
-    },
+export function startPrimeWriteBack(
+  core: Pick<RuntimeCore, "setTranscriptSource" | "onSessionIdle" | "flush">,
+  session: PrimeSession,
+  intervalMs = 5_000
+): () => Promise<void> {
+  let turns: TransportTurn[] = [];
+  core.setTranscriptSource(async () => turns);
+  let seen = 0;
+  const sync = async (final: boolean): Promise<void> => {
+    let mtime: number;
+    try {
+      mtime = statSync(session.file).mtimeMs;
+    } catch {
+      return; // not written yet
+    }
+    if (mtime === seen && !final) return;
+    seen = mtime;
+    turns = readPiTranscript(session.file);
+    // Mid-turn the last turn is the prompt or a tool call: recording it now would log a turn
+    // before its reply. The next poll (or the final sync) catches it once the reply is in.
+    // ponytail: a reply sent through a `keepToolInputs` tool is an assistant turn too, so with such
+    // a rule a turn that keeps working after it reads as finished one poll early, and the usage of
+    // its later tool calls can be missed. Mark kept turns in toolTurn if that ever matters.
+    if (!final && turns.at(-1)?.role !== "assistant") return;
+    await core.onSessionIdle(session.id);
+  };
+  let busy = Promise.resolve();
+  const tick = (final: boolean) => (busy = busy.then(() => sync(final)));
+  const timer = setInterval(() => void tick(false), intervalMs);
+  return async () => {
+    clearInterval(timer);
+    await tick(true);
+    await core.flush();
   };
 }
-
-/**
- * Make the host-specific Prime Agent hooks testable without importing Prime Agent's SDK. RuntimeCore
- * is the shared lifecycle implementation; this adapter only converts Prime Agent messages at its
- * boundary and never calls Hindsight directly.
- */
-export function createPrimeAgentHooks(
-  core: Pick<RuntimeCore, "onPrompt" | "getInjection" | "onTranscript">,
-  sessionStart?: Promise<void>
-) {
-  let sessionStartAwaited = false;
-  return {
-    async beforeAgentStart(
-      event: { prompt: string; systemPrompt: string },
-      sessionId: string
-    ): Promise<BeforeAgentStartResult | undefined> {
-      if (!sessionStartAwaited) {
-        sessionStartAwaited = true;
-        // Awaiting the shared SessionStart lifecycle before the first prompt preserves the invariant
-        // that a brand-new bank skips its first auto-reflect instead of spending that synthesis
-        // before it has any knowledge (mirrors the other harnesses).
-        await sessionStart;
-      }
-      const prompt = event.prompt.trim();
-      if (prompt) await core.onPrompt(sessionId, prompt);
-      const injection = core.getInjection(sessionId);
-      if (!injection) {
-        diag(HARNESS, "inject_empty", { session: sessionId });
-        return undefined;
-      }
-      diag(HARNESS, "inject_ok", { session: sessionId, chars: injection.length });
-      return { systemPrompt: `${event.systemPrompt}\n\n${injection}` };
-    },
-    async agentEnd(event: { messages: readonly PaMessage[] }, sessionId: string): Promise<void> {
-      const turns = readPrimeAgentMessages(event.messages);
-      if (turns.length) await core.onTranscript(sessionId, turns);
-    },
-  };
-}
-
-function createRuntime(repoPath: string): RuntimeCore | undefined {
-  const { cfg, bankId, client } = resolveHostMemory(HARNESS, repoPath);
-  if (cfg.disabled) return undefined; // global switch, per-bank opt-out or optInOnly
-  return new RuntimeCore(client, bankId, cfg, HARNESS, repoPath);
-}
-
-/**
- * Prime Agent extension factory. Loaded once per session in the project directory; resolves config
- * and bank from `process.cwd()`, registers the knowledge tools, kicks off the shared cold-seed, and
- * wires the recall/retain hooks.
- */
-const extension: ExtensionFactory = (pi) => {
-  const repoPath = process.cwd();
-  const core = createRuntime(repoPath);
-  if (!core) return;
-
-  for (const spec of core.toolSpecs()) pi.registerTool(toPrimeAgentTool(spec));
-
-  // Fire-and-forget cold seed (bank check + background git seed + knowledge preamble); the first
-  // before_agent_start awaits it via createPrimeAgentHooks.
-  const sessionStart = core.seedIfCold(repoPath);
-  const hooks = createPrimeAgentHooks(core, sessionStart);
-
-  pi.on("before_agent_start", (event, ctx) =>
-    hooks.beforeAgentStart(event, ctx.sessionManager.getSessionId())
-  );
-  pi.on("agent_end", (event, ctx) => hooks.agentEnd(event, ctx.sessionManager.getSessionId()));
-};
-
-export { extension };
-export default extension;

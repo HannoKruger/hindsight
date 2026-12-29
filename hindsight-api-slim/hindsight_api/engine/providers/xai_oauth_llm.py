@@ -21,7 +21,7 @@ The wire format is OpenAI-shaped, but the credential is a rotating OAuth token
 with proactive/reactive refresh against a shared on-disk store, and xAI's 403
 responses need their own classification (a spending-limit stop is not a
 credential failure). Neither fits the OpenAI SDK client the compatible provider
-is built on, so the transport is a hand-written ``httpx.AsyncClient`` in the
+is built on, so the transport is a hand-written aiohttp session in the
 ``codex_llm`` mould.
 
 Logging
@@ -41,20 +41,28 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
+from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, cast
 from urllib.parse import urlsplit
 
-import httpx
+import aiohttp
 from pydantic import BaseModel, Field
 
-from hindsight_api.config import DEFAULT_LLM_TIMEOUT, ENV_LLM_TIMEOUT
+from hindsight_api.config import (
+    DEFAULT_XAI_OAUTH_BASE_URL,
+    ENV_XAI_OAUTH_BASE_URL,
+    ENV_XAI_OAUTH_DEBUG_HEADERS,
+    get_config,
+)
+from hindsight_api.engine.aiohttp_session import LoopLocalSession
 from hindsight_api.engine.cache_affinity import XAI_CONV_ID_HEADER, cache_affinity_id
-from hindsight_api.engine.llm_interface import LLM_TOOL_CHOICE_AUTO, LLMInterface, LLMToolChoice, LLMToolChoiceMode
+from hindsight_api.engine.llm_interface import LLMInterface, ProviderContentPolicyError
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
+from hindsight_api.engine.llm_transport import build_aiohttp_timeout
+from hindsight_api.engine.providers.openai_compatible_llm import parse_json_reply, record_retried_attempt
 from hindsight_api.engine.providers.xai_oauth_auth import (
     DEFAULT_REFRESH_SKEW_SECONDS,
     LOGIN_COMMAND,
@@ -63,10 +71,13 @@ from hindsight_api.engine.providers.xai_oauth_auth import (
     XaiOAuthManager,
     XaiOAuthRefreshError,
 )
-from hindsight_api.engine.response_models import LLMToolCall, LLMToolCallResult, TokenUsage
-from hindsight_api.engine.structured_output import strict_json_schema
+from hindsight_api.engine.response_models import TokenUsage
+from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
 from hindsight_api.metrics import get_metrics_collector
 from hindsight_api.worker.stage import set_stage
+
+from ..response_models import LLMCallResult
+from .tools_via_schema import with_schema_on_turn
 
 logger = logging.getLogger(__name__)
 
@@ -83,9 +94,9 @@ __all__ = [
 #: ``HINDSIGHT_API_LLM_BASE_URL`` that deployments often set for an unrelated
 #: proxy — the same "more specific beats more general" rule the rest of
 #: Hindsight's config hierarchy follows.
-ENV_BASE_URL = "HINDSIGHT_API_XAI_OAUTH_BASE_URL"
 
-DEFAULT_BASE_URL = "https://api.x.ai/v1"
+DEFAULT_BASE_URL = DEFAULT_XAI_OAUTH_BASE_URL
+ENV_BASE_URL = ENV_XAI_OAUTH_BASE_URL
 
 #: Body marker xAI returns when the account's spending limit stopped the call.
 SPENDING_LIMIT_CODE = "personal-team-blocked:spending-limit"
@@ -102,7 +113,8 @@ MAX_ERROR_DETAIL_CHARS = 200
 
 #: Debug-only response-header logging on a non-2xx reply (default off). See
 #: the module docstring's Logging section for the exact carve-out.
-ENV_DEBUG_HEADERS = "HINDSIGHT_API_XAI_OAUTH_DEBUG_HEADERS"
+ENV_DEBUG_HEADERS = ENV_XAI_OAUTH_DEBUG_HEADERS
+
 
 #: Response headers safe to log verbatim under ``ENV_DEBUG_HEADERS``: routing
 #: and diagnostic metadata that names no credential and carries no request
@@ -142,19 +154,8 @@ class _ChatUsage(BaseModel):
     completion_tokens_details: _CompletionTokensDetails | None = None
 
 
-class _ChatToolCallFunction(BaseModel):
-    name: str = ""
-    arguments: str = ""
-
-
-class _ChatToolCall(BaseModel):
-    id: str = ""
-    function: _ChatToolCallFunction = Field(default_factory=_ChatToolCallFunction)
-
-
 class _ChatMessage(BaseModel):
     content: str | None = None
-    tool_calls: list[_ChatToolCall] | None = None
 
 
 class _ChatChoice(BaseModel):
@@ -285,22 +286,13 @@ def _token_counts(usage: _ChatUsage | None) -> _TokenCounts:
     )
 
 
-def _strip_code_fence(content: str) -> str:
-    """Unwrap a markdown-fenced JSON payload, if the model produced one."""
-    if "```json" in content:
-        return content.split("```json")[1].split("```")[0].strip()
-    if "```" in content:
-        return content.split("```")[1].split("```")[0].strip()
-    return content
-
-
-def _retry_after_seconds(response: httpx.Response) -> float | None:
+def _retry_after_seconds(headers: Mapping[str, str]) -> float | None:
     """Read ``Retry-After`` as delta-seconds, or None.
 
     Only the delta-seconds form is honored; the HTTP-date form falls back to
     the caller's backoff schedule (not enforced here).
     """
-    raw = response.headers.get("Retry-After")
+    raw = headers.get("Retry-After")
     if not raw:
         return None
     try:
@@ -333,10 +325,10 @@ def _actual_host(base_url: str) -> str:
 
 
 def _debug_headers_enabled() -> bool:
-    return os.getenv(ENV_DEBUG_HEADERS, "false").lower() == "true"
+    return get_config().xai_oauth_debug_headers
 
 
-def _log_non_2xx_response_headers(response: httpx.Response) -> None:
+def _log_non_2xx_response_headers(status_code: int, headers: Mapping[str, str]) -> None:
     """Log status + an allowlisted subset of response headers, non-2xx only.
 
     Gated behind ``ENV_DEBUG_HEADERS`` (default off): the module's logging
@@ -349,8 +341,8 @@ def _log_non_2xx_response_headers(response: httpx.Response) -> None:
     """
     if not _debug_headers_enabled():
         return
-    present = {name: response.headers[name] for name in _DEBUG_HEADER_ALLOWLIST if name in response.headers}
-    logger.info("xai-oauth non-2xx reply: status=%s headers=%s", response.status_code, present)
+    present = {name: headers[name] for name in _DEBUG_HEADER_ALLOWLIST if name in headers}
+    logger.info("xai-oauth non-2xx reply: status=%s headers=%s", status_code, present)
 
 
 class XaiOAuthLLM(LLMInterface):
@@ -375,16 +367,19 @@ class XaiOAuthLLM(LLMInterface):
         """
         super().__init__(provider, api_key, base_url, model, reasoning_effort, **kwargs)
 
-        self.base_url = (os.environ.get(ENV_BASE_URL, "").strip() or self.base_url or DEFAULT_BASE_URL).rstrip("/")
+        # None means the operator named no deployment-wide endpoint, so the caller's
+        # base_url still gets its turn ahead of the vendor default.
+        self.base_url = (get_config().xai_oauth_base_url or self.base_url or DEFAULT_BASE_URL).rstrip("/")
 
         # Honour the engine-resolved per-operation timeout; fall back to the
         # same global default the OpenAI-compatible providers use.
-        self.timeout = timeout if timeout is not None else float(os.getenv(ENV_LLM_TIMEOUT, str(DEFAULT_LLM_TIMEOUT)))
+        self.timeout = timeout if timeout is not None else get_config().llm_timeout
 
         self._auth = auth_manager or XaiOAuthManager()
-        self._auth_lock = asyncio.Lock()
         self._client_lock = asyncio.Lock()
-        self._client = httpx.AsyncClient(timeout=self.timeout)
+        # One aiohttp session per event loop, created lazily. Per-phase so the
+        # connect leg is capped independently (issue #3881).
+        self._client = self._new_client()
         # In-flight request count per client object, and the future that fires
         # when a retired client's last request lands. Both keyed by the client
         # itself, because a recycle can leave more than one alive at a time.
@@ -406,23 +401,20 @@ class XaiOAuthLLM(LLMInterface):
         (the request timeout). Passing the timeout alone would silently defeat
         the skew on short-timeout lanes.
         """
-        return max(DEFAULT_REFRESH_SKEW_SECONDS, self.timeout)
+        # `timeout` is resolved from config in __init__ and is a number from then on.
+        return max(DEFAULT_REFRESH_SKEW_SECONDS, cast(float, self.timeout))
 
     async def _access_token(self) -> str:
         """Return a token good for at least :meth:`_admission_ttl` seconds."""
-        return await asyncio.to_thread(self._auth.get_access_token, self._admission_ttl())
+        return await self._auth.get_access_token(self._admission_ttl())
 
     async def _refresh_after_rejection(self, rejected: str) -> str:
         """Refresh once after the API rejected ``rejected``.
 
-        The asyncio lock keeps concurrent coroutines to one refresh attempt;
-        the manager's own store lock and recheck cover threads and sibling
-        provider instances.
+        The manager's store lock and recheck keep concurrent coroutines, event
+        loops and sibling provider instances to one refresh attempt.
         """
-        async with self._auth_lock:
-            return await asyncio.to_thread(
-                lambda: self._auth.refresh(reason="reactive (HTTP 401 from api.x.ai)", rejected_token=rejected)
-            )
+        return await self._auth.refresh(reason="reactive (HTTP 401 from api.x.ai)", rejected_token=rejected)
 
     # ------------------------------------------------------------------
     # Transport
@@ -451,21 +443,29 @@ class XaiOAuthLLM(LLMInterface):
         client = self._client
         self._inflight[client] = self._inflight.get(client, 0) + 1
         try:
-            response = await client.post(f"{self.base_url}/chat/completions", json=body, headers=headers)
+            # Wall-clock cap: the session's sock_read restarts on every byte, so an upstream
+            # trickling keep-alive whitespace never trips it and the call hangs (#4763).
+            async with asyncio.timeout(self.timeout):
+                async with client.get().post(
+                    f"{self.base_url}/chat/completions", json=body, headers=headers
+                ) as response:
+                    status_code = response.status
+                    response_headers = response.headers
+                    body_text = await response.text(errors="replace")
         finally:
             self._release_client(client)
 
-        if not (200 <= response.status_code < 300):
-            _log_non_2xx_response_headers(response)
+        if not (200 <= status_code < 300):
+            _log_non_2xx_response_headers(status_code, response_headers)
         return _UpstreamReply(
-            status_code=response.status_code,
-            body_text=response.text,
-            retry_after=_retry_after_seconds(response),
+            status_code=status_code,
+            body_text=body_text,
+            retry_after=_retry_after_seconds(response_headers),
         )
 
-    def _new_client(self) -> httpx.AsyncClient:
+    def _new_client(self) -> LoopLocalSession:
         """Build a replacement pooled client. A seam tests override directly."""
-        return httpx.AsyncClient(timeout=self.timeout)
+        return LoopLocalSession(timeout=build_aiohttp_timeout(cast(float, self.timeout)))
 
     async def _recycle_client(self) -> None:
         """Drop the shared client's pooled connections after a retryable >=500.
@@ -491,7 +491,7 @@ class XaiOAuthLLM(LLMInterface):
         The stale client is closed once its last in-flight request lands, not
         immediately. This provider instance is shared by every concurrent call
         on its lane, so closing on the spot would yank the connection out from
-        under siblings mid-response: measured, they surface ``httpx.ReadError``
+        under siblings mid-response: measured, they surface a read error
         and retry, which re-sends completions the upstream had already accepted
         and can fail outright a sibling that was on its final attempt. One
         backend's 5xx must not cost the other requests in flight.
@@ -505,7 +505,7 @@ class XaiOAuthLLM(LLMInterface):
                 self._drained[stale] = waiter
 
         if not busy:
-            await stale.aclose()
+            await stale.close()
             return
 
         task = asyncio.create_task(self._close_when_drained(stale, waiter))
@@ -536,7 +536,7 @@ class XaiOAuthLLM(LLMInterface):
             self._drained.pop(stale, None)
             self._inflight.pop(stale, None)
             with suppress(Exception):
-                await stale.aclose()
+                await stale.close()
 
     def _classify_forbidden(self, reply: _UpstreamReply) -> Exception:
         """Turn a 403 into one of three classifications, none of them credential failures.
@@ -616,7 +616,7 @@ class XaiOAuthLLM(LLMInterface):
         max_completion_tokens: int | None,
         temperature: float | None,
     ) -> dict[str, Any]:
-        """Assemble the OpenAI-shaped request body common to both call paths."""
+        """Assemble the OpenAI-shaped request body."""
         body: dict[str, Any] = {
             "model": self.model,
             "messages": [dict(message) for message in messages],
@@ -654,6 +654,10 @@ class XaiOAuthLLM(LLMInterface):
     # ------------------------------------------------------------------
     # LLMInterface
     # ------------------------------------------------------------------
+
+    def supports_vision(self) -> bool:
+        """Grok models are multimodal."""
+        return True
 
     async def verify_connection(self) -> None:
         """Verify the lane with one tiny completion."""
@@ -698,20 +702,19 @@ class XaiOAuthLLM(LLMInterface):
         max_backoff: float = 60.0,
         skip_validation: bool = False,
         strict_schema: bool = False,
-        return_usage: bool = False,
         attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> Any:
+    ) -> LLMCallResult:
         """Make a non-streaming completion call with retry logic.
 
         Non-streaming is deliberate for the first implementation: the engine
         buffers every response anyway, and a streaming path would lose
         ``prompt_tokens_details``, so cached-token accounting would read low.
         """
-        start_time = time.time()
+        start_time = time.perf_counter()
         body = self._build_body(list(messages), max_completion_tokens, temperature)
 
         if response_format is not None and hasattr(response_format, "model_json_schema"):
-            schema = strict_json_schema(response_format) if strict_schema else response_format.model_json_schema()
+            schema = strict_json_schema(response_format) if strict_schema else provider_json_schema(response_format)
             if strict_schema:
                 body["response_format"] = {
                     "type": "json_schema",
@@ -720,10 +723,13 @@ class XaiOAuthLLM(LLMInterface):
             else:
                 schema_msg = (
                     "\n\nYou must respond with valid JSON matching this schema:\n"
-                    f"{json.dumps(schema, indent=2, ensure_ascii=False)}"
+                    f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
                 )
                 first = body["messages"][0] if body["messages"] else None
-                if isinstance(first, dict) and isinstance(first.get("content"), str):
+                on_turn = with_schema_on_turn(body["messages"], schema_msg)
+                if on_turn is not None:
+                    body["messages"] = on_turn
+                elif isinstance(first, dict) and isinstance(first.get("content"), str):
                     first["content"] = f"{first['content']}{schema_msg}"
                 else:
                     body["messages"].append({"role": "system", "content": schema_msg.strip()})
@@ -731,6 +737,7 @@ class XaiOAuthLLM(LLMInterface):
 
         last_exception: Exception | None = None
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             try:
                 async with attempt_context() if attempt_context is not None else nullcontext():
                     set_stage(f"llm.xai_oauth.{scope}.attempt={attempt + 1}/{max_retries + 1}")
@@ -744,6 +751,7 @@ class XaiOAuthLLM(LLMInterface):
                         input_tokens=counts.input_tokens,
                         output_tokens=counts.output_tokens,
                         cached_tokens=counts.cached_tokens,
+                        thoughts_tokens=counts.thoughts_tokens,
                     )
                 )
 
@@ -752,7 +760,14 @@ class XaiOAuthLLM(LLMInterface):
 
                 if response_format is not None:
                     try:
-                        json_data = json.loads(_strip_code_fence(content))
+                        # A small slip is repaired rather than retried (#7231); a reply the
+                        # token cap cut ("length") is parsed strictly, never repaired.
+                        result = parse_json_reply(
+                            content,
+                            response_format,
+                            skip_validation=skip_validation,
+                            complete=completion_content.finish_reason != "length",
+                        )
                     except json.JSONDecodeError as json_err:
                         logger.warning(
                             "xai-oauth JSON parse error (attempt %d/%d, scope=%s, %d chars): %s",
@@ -763,15 +778,22 @@ class XaiOAuthLLM(LLMInterface):
                             json_err,
                         )
                         if attempt < max_retries:
+                            record_retried_attempt(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                messages=messages,
+                                error=json_err,
+                                started=attempt_started,
+                            )
                             await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                             last_exception = json_err
                             continue
                         raise
-                    result = json_data if skip_validation else response_format.model_validate(json_data)
                 else:
                     result = content
 
-                duration = time.time() - start_time
+                duration = time.perf_counter() - start_time
                 self._record_success(scope=scope, duration=duration, counts=counts)
                 self._record_span(
                     scope=scope,
@@ -782,15 +804,16 @@ class XaiOAuthLLM(LLMInterface):
                     finish_reason=completion_content.finish_reason,
                 )
 
-                if return_usage:
-                    return result, TokenUsage(
+                return LLMCallResult(
+                    content=result,
+                    usage=TokenUsage(
                         input_tokens=counts.input_tokens,
                         output_tokens=counts.output_tokens,
                         total_tokens=counts.total_tokens,
                         cached_tokens=counts.cached_tokens,
                         thoughts_tokens=counts.thoughts_tokens,
-                    )
-                return result
+                    ),
+                )
 
             # XaiOAuthRefreshError is retried alongside the transport errors: a
             # credential-side blip (a network error reaching auth.x.ai, a 5xx
@@ -800,7 +823,7 @@ class XaiOAuthLLM(LLMInterface):
             # retry while an identical failure one hop later got ten. The
             # states a retry cannot fix raise XaiOAuthLoginRequiredError, which
             # is deliberately absent here and stays fatal.
-            except (_UpstreamStatusError, httpx.RequestError, XaiOAuthRefreshError) as e:
+            except (_UpstreamStatusError, aiohttp.ClientError, XaiOAuthRefreshError, TimeoutError) as e:
                 last_exception = e
                 retryable = e.retryable if isinstance(e, _UpstreamStatusError) else True
                 if retryable and attempt < max_retries:
@@ -813,6 +836,14 @@ class XaiOAuthLLM(LLMInterface):
                         scope,
                         e,
                     )
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     await asyncio.sleep(self._backoff_seconds(e, attempt, initial_backoff, max_backoff))
                     continue
                 logger.error("xai-oauth call failed (scope=%s, attempt %d): %s", scope, attempt + 1, e)
@@ -822,108 +853,6 @@ class XaiOAuthLLM(LLMInterface):
             raise last_exception
         raise RuntimeError("xai-oauth call failed after all retries with no exception captured")
 
-    async def call_with_tools(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-        max_completion_tokens: int | None = None,
-        temperature: float | None = None,
-        scope: str = "tools",
-        max_retries: int = 5,
-        initial_backoff: float = 1.0,
-        max_backoff: float = 30.0,
-        tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_AUTO,
-        attempt_context: Callable[[], AbstractAsyncContextManager[None]] | None = None,
-    ) -> LLMToolCallResult:
-        """Make a non-streaming tool-calling completion.
-
-        One round of the agentic loop the caller drives: tool calls are returned
-        as proposed, never executed here.
-        """
-        start_time = time.time()
-        body = self._build_body(list(messages), max_completion_tokens, temperature)
-
-        if tool_choice.mode is LLMToolChoiceMode.NAMED:
-            forced_name = tool_choice.selected_function_name
-            filtered = [tool for tool in tools if tool.get("function", {}).get("name") == forced_name]
-            if len(filtered) != 1:
-                raise ValueError(
-                    f"Named tool_choice must reference exactly one declared tool; "
-                    f"found {len(filtered)} definitions for {forced_name!r}"
-                )
-            body["tools"] = filtered
-            body["tool_choice"] = LLMToolChoiceMode.REQUIRED.value
-        else:
-            body["tools"] = tools
-            if tool_choice.mode is not LLMToolChoiceMode.AUTO:
-                body["tool_choice"] = tool_choice.mode.value
-
-        last_exception: Exception | None = None
-        for attempt in range(max_retries + 1):
-            try:
-                async with attempt_context() if attempt_context is not None else nullcontext():
-                    set_stage(f"llm.xai_oauth.tools.attempt={attempt + 1}/{max_retries + 1}")
-                    completion = await self._request_completion(body, body["messages"])
-
-                counts = _token_counts(completion.usage)
-                choice = completion.choices[0] if completion.choices else None
-                message = choice.message if choice is not None else None
-                content = message.content if message is not None else None
-                tool_calls: list[LLMToolCall] = []
-                for raw_call in (message.tool_calls or []) if message is not None else []:
-                    try:
-                        arguments = json.loads(raw_call.function.arguments) if raw_call.function.arguments else {}
-                    except json.JSONDecodeError:
-                        # Keep the raw payload so the caller can see what the
-                        # model emitted rather than a silently empty tool call.
-                        arguments = {"_raw": raw_call.function.arguments}
-                    tool_calls.append(LLMToolCall(id=raw_call.id, name=raw_call.function.name, arguments=arguments))
-
-                duration = time.time() - start_time
-                finish_reason = choice.finish_reason if choice is not None else None
-                self._record_success(scope=scope, duration=duration, counts=counts)
-                self._record_span(
-                    scope=scope,
-                    messages=body["messages"],
-                    response_content=content,
-                    counts=counts,
-                    duration=duration,
-                    finish_reason=finish_reason,
-                    tool_calls=tool_calls,
-                )
-
-                return LLMToolCallResult(
-                    content=content,
-                    tool_calls=tool_calls,
-                    finish_reason=finish_reason,
-                    input_tokens=counts.input_tokens,
-                    output_tokens=counts.output_tokens,
-                    cached_tokens=counts.cached_tokens,
-                    thoughts_tokens=counts.thoughts_tokens,
-                )
-
-            except (_UpstreamStatusError, httpx.RequestError, XaiOAuthRefreshError) as e:
-                last_exception = e
-                retryable = e.retryable if isinstance(e, _UpstreamStatusError) else True
-                if retryable and attempt < max_retries:
-                    if isinstance(e, _UpstreamStatusError) and e.status_code is not None and e.status_code >= 500:
-                        await self._recycle_client()
-                    logger.warning(
-                        "xai-oauth tool call error (attempt %d/%d, scope=%s): %s",
-                        attempt + 1,
-                        max_retries + 1,
-                        scope,
-                        e,
-                    )
-                    await asyncio.sleep(self._backoff_seconds(e, attempt, initial_backoff, max_backoff))
-                    continue
-                logger.error("xai-oauth tool call failed (scope=%s, attempt %d): %s", scope, attempt + 1, e)
-                raise
-
-        if last_exception:
-            raise last_exception
-        raise RuntimeError("xai-oauth tool call failed after all retries with no exception captured")
-
     async def cleanup(self) -> None:
         """Close every HTTP client and the credential manager's own client.
 
@@ -932,13 +861,29 @@ class XaiOAuthLLM(LLMInterface):
         and :meth:`_close_when_drained` closes them on the way out.
         """
         draining = list(self._draining)
+        # Captured before cancelling: _close_when_drained's `finally` pops each entry
+        # out of _drained on its way through, so after the awaits below this map is
+        # empty whether or not the close actually happened.
+        retired = list(self._drained)
         for task in draining:
             task.cancel()
         for task in draining:
             with suppress(asyncio.CancelledError):
                 await task
-        await self._client.aclose()
-        self._auth.close()
+
+        # A cancelled drain task cannot be relied on to have closed its client. The
+        # cancellation is delivered at that task's next await -- which is the
+        # `await stale.close()` in its `finally` -- so the close never runs, and
+        # CancelledError is a BaseException, so the `suppress(Exception)` there does
+        # not catch it either. The client then leaked its connections on shutdown.
+        # Closing here is where it is actually guaranteed to happen; close() is
+        # idempotent, so a drain that did complete on its own costs nothing.
+        for stale in retired:
+            with suppress(Exception):
+                await stale.close()
+
+        await self._client.close()
+        await self._auth.close()
 
     def supports_attempt_scoped_concurrency(self) -> bool:
         return True
@@ -956,6 +901,12 @@ class XaiOAuthLLM(LLMInterface):
             )
         choice = completion.choices[0]
         content = choice.message.content if choice.message is not None else None
+        if not content and choice.finish_reason == "content_filter":
+            # A content block is permanent: fail once, don't retry (#6503).
+            raise ProviderContentPolicyError(
+                f"{_actual_host(self.base_url)} blocked the request (model={self.model}, scope={scope}, "
+                "finish_reason=content_filter); not retrying"
+            )
         if not content:
             raise _UpstreamStatusError(
                 f"{_actual_host(self.base_url)} returned empty message content (model={self.model}, scope={scope}, "
@@ -997,7 +948,6 @@ class XaiOAuthLLM(LLMInterface):
         counts: _TokenCounts,
         duration: float,
         finish_reason: str | None,
-        tool_calls: list[LLMToolCall] | None = None,
     ) -> None:
         """Record the GenAI span. Best-effort, but never silently swallowed."""
         try:
@@ -1015,11 +965,7 @@ class XaiOAuthLLM(LLMInterface):
                 finish_reason=finish_reason,
                 error=None,
                 cached_tokens=counts.cached_tokens,
-                tool_calls=(
-                    [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls]
-                    if tool_calls
-                    else None
-                ),
+                thoughts_tokens=counts.thoughts_tokens,
             )
         except Exception as span_error:
             # Tracing stays best-effort, but instrumentation bugs that would

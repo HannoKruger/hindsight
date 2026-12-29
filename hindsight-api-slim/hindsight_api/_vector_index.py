@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
-import os
+from typing import TYPE_CHECKING
 
-from sqlalchemy import text
-from sqlalchemy.engine import Connection
+# sqlalchemy is imported where it is used, not here: config.py imports this module, and
+# loading sqlalchemy at config time costs ~0.5 s on every process, `--help` included.
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Connection
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +91,10 @@ def ann_max_scan_tuples() -> int:
     default the memory ceiling is never approached: squeezing work_mem to 256kB
     changes neither the rows returned nor the latency.
 
-    Approximate, and the initial scan is not counted, so even 1 leaves intact the
-    depth a query had before scans could resume.
+    On pgvector it is approximate, and the initial scan is not counted, so even 1
+    leaves intact the depth a query had before scans could resume. On VectorChord
+    (vchordrq.max_scan_tuples) it counts every row the scan visits, the first ones
+    included, so a value below an arm's LIMIT returns fewer rows.
     """
     from .config import get_config
 
@@ -102,7 +106,7 @@ def ann_max_scan_tuples() -> int:
 #
 # - pgvector exposes hnsw.ef_search. The 60 / 200 pair is unchanged from the
 #   pre-dispatcher code (internal benchmarks tuned around our embedding count
-#   and recall floor; see the link_utils / pool init call sites for the
+#   and recall floor; see the memories/pg/links / pool init call sites for the
 #   latency-vs-recall framing). With iterative scans on (below) the ef value is a
 #   batch size rather than a ceiling, so a query's own LIMIT decides its depth.
 # - vchord exposes vchordrq.probes, but its shape must match the index's
@@ -112,8 +116,13 @@ def ann_max_scan_tuples() -> int:
 #   Hindsight's built-in vchord clause does not set lists, so the safe default
 #   is no session-level probe override; deployments that partition vchordrq
 #   indexes should attach probes to the index storage parameters instead.
+# - vchord's vchordrq.max_scan_tuples bounds a resumed scan like pgvector's
+#   hnsw.max_scan_tuples, and takes the same value.
 # - pgvectorscale / pg_diskann / scann do not expose an equivalent per-statement
 #   knob in the engine today, so the dispatcher returns no statements for them.
+#   Their scans are bounded by the query shape instead: the semantic arms apply
+#   the similarity floor outside the scan (build_semantic_arm), so the scan stops
+#   at its LIMIT however few rows clear the floor.
 #
 # hnsw.iterative_scan is what makes ef_search a *batch* size rather than a ceiling.
 # With it off (pgvector's default, and what Hindsight ran until now) the ground-layer
@@ -138,19 +147,29 @@ _ANN_TUNING_HIGH_RECALL: dict[str, tuple[tuple[str, str], ...]] = {
         # Value filled in per call by ann_search_tuning_settings().
         ("hnsw.max_scan_tuples", ""),
     ),
+    # VectorChord's scan always resumes until its LIMIT is met, and its own default
+    # (-1) puts no ceiling on that: a query whose filters (tags, dates) reject most
+    # rows walked the whole (bank, fact_type) index — ~100 s on a 594k-row bank
+    # (#7005). Same knob, same value as pgvector's. With vchordrq.prefilter off (the
+    # default) every candidate counts toward it, so the scan stops after that many.
+    # Like pgvector's, it is per session, so it also caps searches over the one
+    # mental_models vector index all banks share (page search): there, as on
+    # pgvector, a bank with few pages in a large table can get fewer vector hits
+    # than it has — bounded rather than a walk of every bank's pages.
+    "vchord": (("vchordrq.max_scan_tuples", ""),),
 }
 
-_EXTENSION_INSTALL_SQL = {
-    "pgvector": ("CREATE EXTENSION IF NOT EXISTS vector",),
-    "pgvectorscale": (
-        "CREATE EXTENSION IF NOT EXISTS vector",
-        "CREATE EXTENSION IF NOT EXISTS vectorscale CASCADE",
-    ),
-    "vchord": ("CREATE EXTENSION IF NOT EXISTS vchord CASCADE",),
-    "scann": (
-        "CREATE EXTENSION IF NOT EXISTS vector",
-        "CREATE EXTENSION IF NOT EXISTS alloydb_scann CASCADE",
-    ),
+# The scan ceilings filled in per call from ann_max_scan_tuples().
+_SCAN_CAP_GUCS = frozenset({"hnsw.max_scan_tuples", "vchordrq.max_scan_tuples"})
+
+# (extension name, needs CASCADE) per configured backend, in install order.
+# Creation goes through _pg_extensions.create_extension so every extension lands
+# in ``public`` even when migrations run with a tenant schema on the search_path.
+_EXTENSION_INSTALL_PLAN: dict[str, tuple[tuple[str, bool], ...]] = {
+    "pgvector": (("vector", False),),
+    "pgvectorscale": (("vector", False), ("vectorscale", True)),
+    "vchord": (("vchord", True),),
+    "scann": (("vector", False), ("alloydb_scann", True)),
 }
 
 _INSTALL_HINTS = {
@@ -164,13 +183,17 @@ _INSTALL_HINTS = {
 def configured_vector_extension() -> str:
     """Return the user-configured vector backend extension.
 
-    Reads ``HINDSIGHT_API_VECTOR_EXTENSION`` (default ``"pgvector"``) and
-    validates it via :func:`validate_extension`. This is the single source of
-    truth for runtime code that needs to dispatch behaviour by vector backend;
-    callers should prefer this over reading the env var directly, so the
-    default value and the lookup mechanism live in one place.
+    Reads ``vector_extension`` off the resolved config, which is where
+    ``HINDSIGHT_API_VECTOR_EXTENSION`` and its default are parsed. This is the single
+    source of truth for runtime code that needs to dispatch behaviour by vector
+    backend; callers should prefer this over reading the env var directly.
+
+    The config import is deferred because ``config.py`` imports this module for
+    :func:`validate_extension` — at module scope the two would form a cycle.
     """
-    return validate_extension(os.getenv("HINDSIGHT_API_VECTOR_EXTENSION", "pgvector"))
+    from .config import get_config
+
+    return validate_extension(get_config().vector_extension)
 
 
 def validate_extension(name: str) -> str:
@@ -239,9 +262,14 @@ def ann_search_tuning_settings(ext: str, *, kind: str) -> tuple[tuple[str, str],
         raise ValueError(f"Unknown ANN tuning kind: {kind!r}")
     settings = table.get(_normalize_resolved(ext), ())
     if not iterative_scan_enabled():
-        return tuple(pair for pair in settings if pair[0] not in _ITERATIVE_SCAN_GUCS)
+        settings = tuple(pair for pair in settings if pair[0] not in _ITERATIVE_SCAN_GUCS)
+    cap = ann_max_scan_tuples()
+    # A cap below 1 is only accepted with iterative scans off, where it would make
+    # VectorChord return nothing: leave vchord unbounded rather than empty.
     return tuple(
-        (name, str(ann_max_scan_tuples()) if name == "hnsw.max_scan_tuples" else value) for name, value in settings
+        (name, str(cap) if name in _SCAN_CAP_GUCS else value)
+        for name, value in settings
+        if not (name in _SCAN_CAP_GUCS and cap < 1)
     )
 
 
@@ -337,14 +365,22 @@ def per_bank_index_min_submit_interval_seconds() -> int:
 
 
 def bootstrap_extension(conn: Connection, ext: str) -> None:
-    """Install the configured vector extension and any prerequisites if possible."""
+    """Install the configured vector extension and any prerequisites if possible.
+
+    ``create_extension`` skips anything already installed, so this issues no
+    DDL on a database that is already set up.
+    """
+    from ._pg_extensions import create_extension
+
     normalized = validate_extension(ext)
-    for statement in _EXTENSION_INSTALL_SQL[normalized]:
-        conn.execute(text(statement))
+    for name, cascade in _EXTENSION_INSTALL_PLAN[normalized]:
+        create_extension(conn, name, cascade=cascade)
 
 
 def detect_vector_extension(conn: Connection, vector_extension: str = "pgvector") -> str:
     """Validate the configured vector extension exists and return the index backend."""
+    from sqlalchemy import text
+
     configured_ext = validate_extension(vector_extension)
 
     if configured_ext == "pgvectorscale":

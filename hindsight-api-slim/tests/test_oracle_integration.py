@@ -9,17 +9,19 @@ produces identical behavior through the database abstraction layer.
 """
 
 import asyncio
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, NoReturn
 
 import pytest
-import pytest_asyncio
 
 from hindsight_api import MemoryEngine, RequestContext
 from hindsight_api.engine.db import DatabaseConnection
-from hindsight_api.engine.memory_engine import Budget
+from hindsight_api.engine.response_models import Budget
+from hindsight_api.engine.retain.types import embedding_to_pgvector
+from tests import consolidation_actions
 from tests.test_bank_config_atomicity import (
     assert_one_sided_budget_update_sees_stored_state,
     assert_recall_budget_race_is_serialized,
@@ -82,7 +84,7 @@ class TestCoreCRUD:
     async def test_create_bank(self, oracle_memory: MemoryEngine, request_context: RequestContext):
         bank_id = _bank_id("bank")
         try:
-            profile = await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            profile = await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             assert profile is not None
             assert profile["bank_id"] == bank_id
         finally:
@@ -300,7 +302,7 @@ class TestCoreCRUD:
         bank_id = _bank_id("profile")
         try:
             # Create
-            profile = await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            profile = await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             assert profile["bank_id"] == bank_id
 
             # Update. mission is an Oracle CLOB; regression guard for ORA-00932 —
@@ -313,7 +315,7 @@ class TestCoreCRUD:
                 mission="Testing Oracle integration",
                 request_context=request_context,
             )
-            updated = await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            updated = await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             assert updated["name"] == "Test Oracle Bank"
             assert updated["mission"] == "Testing Oracle integration"
 
@@ -323,7 +325,7 @@ class TestCoreCRUD:
                 mission="Revised Oracle mission",
                 request_context=request_context,
             )
-            remissioned = await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            remissioned = await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             assert remissioned["mission"] == "Revised Oracle mission"
             assert remissioned["name"] == "Test Oracle Bank"
         finally:
@@ -629,6 +631,165 @@ class TestRetainPipeline:
 
 
 # ===================================================================
+# Retain SQL that used to be PostgreSQL-only
+#
+# Early in the file for the same reason as Tier 1b: the Oracle Free container
+# tends to drop every connection during the edge-case tier at the end.
+# ===================================================================
+
+
+class TestOracleRetainSql:
+    """Seeds rows through the backend ops, so no LLM is involved (#4629, #4630, #4631)."""
+
+    @staticmethod
+    async def _seed(conn, backend, bank_id: str, dim: int) -> tuple[str, list[str]]:
+        doc_id, chunk_id = "doc-1", f"{bank_id}_doc-1_0"
+        await conn.execute(
+            "INSERT INTO documents (id, bank_id, original_text, content_hash) VALUES ($1, $2, 'x', 'h')",
+            doc_id,
+            bank_id,
+        )
+        await backend.ops.bulk_upsert_chunks(conn, "chunks", [chunk_id], [doc_id], [bank_id], ["x"], [0], ["h"])
+        near = [1.0] + [0.0] * (dim - 1)
+        also_near = [0.99, 0.01] + [0.0] * (dim - 2)
+        n = 2
+        unit_ids = await backend.ops.insert_facts_batch(
+            conn,
+            bank_id,
+            # The second text is past VARCHAR2's 4000 bytes, behind a short first row:
+            # executemany typed the column from row one and failed with ORA-01461 (#4630).
+            fact_texts=["short fact", "long fact " + "é" * 3000],
+            embeddings=[embedding_to_pgvector(near), embedding_to_pgvector(also_near)],
+            # event_date is NOT NULL on Oracle; the other temporal columns are optional.
+            event_dates=[datetime(2024, 1, 1, tzinfo=timezone.utc)] * n,
+            occurred_starts=[None] * n,
+            occurred_ends=[None] * n,
+            mentioned_ats=[None] * n,
+            contexts=[""] * n,
+            fact_types=["world"] * n,
+            metadata_jsons=["{}"] * n,
+            chunk_ids=[chunk_id] * n,
+            document_ids=[doc_id] * n,
+            tags_list=["[]"] * n,
+            observation_scopes_list=[None] * n,
+            text_signals_list=[None] * n,
+            attachment_ids_list=[None] * n,
+        )
+        return chunk_id, unit_ids
+
+    @pytest.mark.asyncio
+    async def test_semantic_ann_links_delete_chunks(self, oracle_memory: MemoryEngine, request_context: RequestContext):
+        from hindsight_api.engine.memories.pg.links import compute_semantic_links_ann
+        from hindsight_api.engine.retain.chunk_storage import delete_chunks_by_ids
+
+        bank_id = _bank_id("retainsql")
+        dim = oracle_memory.embeddings.dimension
+        try:
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+            backend = await oracle_memory._get_backend()
+            async with backend.transaction() as conn:
+                chunk_id, unit_ids = await self._seed(conn, backend, bank_id, dim)
+
+            # Raw SQL throughout: this checks the Oracle SQL paths themselves -- the stored
+            # CLOB length, and that the chunks row and the link rows went with the delete,
+            # which no engine read method exposes.
+            async with backend.acquire() as conn:
+                long_len = await conn.fetchval(
+                    "SELECT DBMS_LOB.GETLENGTH(text) FROM memory_units WHERE id = $1", unit_ids[1]
+                )
+                assert long_len == len("long fact ") + 3000
+
+                # #4629: the ANN probe finds the stored neighbour instead of failing on PG-only SQL.
+                links = await compute_semantic_links_ann(
+                    conn,
+                    bank_id,
+                    ["seed"],
+                    [[1.0] + [0.0] * (dim - 1)],
+                    fact_types=["world"],
+                    top_k=5,
+                    threshold=0.9,
+                )
+                assert {lnk[1] for lnk in links} == {str(u) for u in unit_ids}
+                assert all(lnk[0] == "seed" and lnk[2] == "semantic" for lnk in links)
+
+            async with backend.transaction() as conn:
+                await conn.execute(
+                    "INSERT INTO memory_links (from_unit_id, to_unit_id, link_type, weight, bank_id) "
+                    "VALUES ($1, $2, 'semantic', 0.9, $3)",
+                    unit_ids[0],
+                    unit_ids[1],
+                    bank_id,
+                )
+                # #4631: re-retaining a document deletes its changed chunks.
+                await delete_chunks_by_ids(conn, [chunk_id], bank_id, ops=backend.ops)
+
+            async with backend.acquire() as conn:
+                for table in ("chunks", "memory_units", "memory_links"):
+                    count = await conn.fetchval(f"SELECT COUNT(*) FROM {table} WHERE bank_id = $1", bank_id)
+                    assert count == 0, f"{table} still has rows for the deleted chunk"
+        finally:
+            await _safe_cleanup(oracle_memory, bank_id, request_context)
+
+    @pytest.mark.asyncio
+    async def test_batch_parent_siblings_lookup_and_rollup(
+        self, oracle_memory: MemoryEngine, request_context: RequestContext
+    ):
+        """result_metadata @> is the parent/sibling lookup: on Oracle it must
+        filter on the bound key. The generic JSON_EXISTS(..., '$' PASSING :N)
+        rewrite matched no row at all, so a batch_retain parent never found its
+        children and stayed pending forever."""
+        bank_id = _bank_id("batchparent")
+        parent_id, child_a, child_b, stray = (uuid.uuid4() for _ in range(4))
+        try:
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+            backend = await oracle_memory._get_backend()
+            async with backend.transaction() as conn:
+                await conn.execute(
+                    "INSERT INTO async_operations (operation_id, bank_id, operation_type, status) "
+                    "VALUES ($1, $2, 'batch_retain', 'pending')",
+                    parent_id,
+                    bank_id,
+                )
+                for child_id in (child_a, child_b):
+                    await conn.execute(
+                        "INSERT INTO async_operations (operation_id, bank_id, operation_type, status, "
+                        "result_metadata, completed_at) VALUES ($1, $2, 'retain', 'completed', $3, now())",
+                        child_id,
+                        bank_id,
+                        json.dumps({"parent_operation_id": str(parent_id)}),
+                    )
+                # Unrelated op in the same bank: containment must not match it.
+                await conn.execute(
+                    "INSERT INTO async_operations (operation_id, bank_id, operation_type, status, result_metadata) "
+                    "VALUES ($1, $2, 'retain', 'pending', $3)",
+                    stray,
+                    bank_id,
+                    json.dumps({"other": True}),
+                )
+
+            # The rollup's own query shape: only the two children are siblings.
+            async with backend.acquire() as conn:
+                siblings = await conn.fetch(
+                    "SELECT status FROM async_operations WHERE bank_id = $1 AND result_metadata::jsonb @> $2::jsonb",
+                    bank_id,
+                    json.dumps({"parent_operation_id": str(parent_id)}),
+                )
+                assert len(siblings) == 2
+
+            async with backend.transaction() as conn:
+                await oracle_memory._maybe_update_parent_operation(str(child_a), conn)
+
+            async with backend.acquire() as conn:
+                status = await conn.fetchval(
+                    "SELECT status FROM async_operations WHERE operation_id = $1",
+                    parent_id,
+                )
+                assert status == "completed"
+        finally:
+            await _safe_cleanup(oracle_memory, bank_id, request_context)
+
+
+# ===================================================================
 # Tier 3 — Search & Retrieval
 # ===================================================================
 
@@ -878,7 +1039,7 @@ class TestAdvancedFeatures:
     async def test_mental_model_crud(self, oracle_memory: MemoryEngine, request_context: RequestContext):
         bank_id = _bank_id("mmcrud")
         try:
-            await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
             model = await oracle_memory.create_mental_model(
                 bank_id=bank_id,
@@ -934,7 +1095,7 @@ class TestAdvancedFeatures:
             await _safe_cleanup(oracle_memory, bank_id, request_context)
 
     @pytest.mark.asyncio
-    async def test_knowledge_page_failure_rolls_back_mental_model(
+    async def test_page_page_failure_rolls_back_mental_model(
         self, oracle_memory: MemoryEngine, request_context: RequestContext, monkeypatch
     ):
         bank_id = _bank_id("kb-rollback")
@@ -948,7 +1109,7 @@ class TestAdvancedFeatures:
         monkeypatch.setattr(oracle_memory, "_insert_pinned_mental_model", insert_then_fail)
         try:
             with pytest.raises(RuntimeError, match="page write failed"):
-                await oracle_memory.create_knowledge_page(
+                await oracle_memory.create_page(
                     bank_id,
                     "Rolled back",
                     "What is rolled back?",
@@ -1033,7 +1194,7 @@ class TestAdvancedFeatures:
     async def test_directives_crud(self, oracle_memory: MemoryEngine, request_context: RequestContext):
         bank_id = _bank_id("directives")
         try:
-            await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
 
             directive = await oracle_memory.create_directive(
                 bank_id=bank_id,
@@ -1078,6 +1239,227 @@ class TestAdvancedFeatures:
             await _safe_cleanup(oracle_memory, bank_id, request_context)
 
     @pytest.mark.asyncio
+    async def test_observation_scope_counts(self, oracle_memory: MemoryEngine, request_context: RequestContext):
+        """#6585: the scope histogram and the exact tag match (`<@`) run on Oracle."""
+        from hindsight_api.engine.memories import get_memories
+        from hindsight_api.engine.schema import fq_table
+        from hindsight_api.engine.search.tags import TagGroupLeaf
+
+        bank_id = _bank_id("scopes")
+        dim = oracle_memory.embeddings.dimension
+        tag_sets = [["a", "b"], ["b", "a"], [], ["a", "a"], ["a", "b"]]
+        n = len(tag_sets)
+        try:
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+            backend = await oracle_memory._get_backend()
+            async with backend.transaction() as conn:
+                await backend.ops.insert_facts_batch(
+                    conn,
+                    bank_id,
+                    fact_texts=[f"fact {i}" for i in range(n)],
+                    embeddings=[embedding_to_pgvector([1.0] + [0.0] * (dim - 1))] * n,
+                    event_dates=[datetime(2024, 1, 1, tzinfo=timezone.utc)] * n,
+                    occurred_starts=[None] * n,
+                    occurred_ends=[None] * n,
+                    mentioned_ats=[None] * n,
+                    contexts=[""] * n,
+                    # The last row is not an observation, so it is not counted.
+                    fact_types=["observation"] * (n - 1) + ["world"],
+                    metadata_jsons=["{}"] * n,
+                    chunk_ids=[None] * n,
+                    document_ids=[None] * n,
+                    tags_list=[json.dumps(t) for t in tag_sets],
+                    observation_scopes_list=[None] * n,
+                    text_signals_list=[None] * n,
+                    attachment_ids_list=[None] * n,
+                )
+
+            page = await oracle_memory.list_observation_scopes(bank_id, request_context=request_context)
+            assert page["scopes"] == [
+                {"tags": ["a", "b"], "count": 2},
+                {"tags": ["a", "a"], "count": 1},
+                {"tags": [], "count": 1},
+            ]
+            assert page["total"] == 3
+
+            past_end = await oracle_memory.list_observation_scopes(
+                bank_id, limit=1, offset=3, request_context=request_context
+            )
+            assert past_end["scopes"] == [] and past_end["total"] == 3
+
+            # The engine passes only the caller's forced tag scope, so drive an exact
+            # match through the store directly.
+            async with backend.acquire() as conn:
+                exact = await get_memories().observation_scope_counts(
+                    conn=conn,
+                    fq_table=fq_table,
+                    bank_id=bank_id,
+                    tag_groups=[TagGroupLeaf(tags=["a", "b"], match="exact")],
+                )
+            assert exact["scopes"] == [{"tags": ["a", "b"], "count": 2}] and exact["total"] == 1
+        finally:
+            await _safe_cleanup(oracle_memory, bank_id, request_context)
+
+    @pytest.mark.asyncio
+    async def test_expand_observations_scores_shared_sources(
+        self, oracle_memory: MemoryEngine, request_context: RequestContext
+    ):
+        """#6592: set-wise observation expansion returns the right observations and scores.
+
+        One entity links the seed's source to two other sources. An observation built on
+        both of them shares two sources (score 2), one built on one shares one (score 1),
+        and neither the seed nor an unrelated observation comes back.
+        """
+        from hindsight_api.engine.db.ops import UpdatedWindow
+        from hindsight_api.engine.db.ops_oracle import OracleOps
+
+        # Seeds store tables directly, as the store would; fq_table refuses them (#4969).
+        from hindsight_api.engine.schema import fq_store_table as fq_table
+
+        bank_id = _bank_id("obsexp")
+        dim = oracle_memory.embeddings.dimension
+        fact_types = ["world"] * 4 + ["observation"] * 4
+        n = len(fact_types)
+        try:
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+            backend = await oracle_memory._get_backend()
+            async with backend.transaction() as conn:
+                ids = await backend.ops.insert_facts_batch(
+                    conn,
+                    bank_id,
+                    fact_texts=[f"fact {i}" for i in range(n)],
+                    embeddings=[embedding_to_pgvector([1.0] + [0.0] * (dim - 1))] * n,
+                    event_dates=[datetime(2024, 1, 1, tzinfo=timezone.utc)] * n,
+                    occurred_starts=[None] * n,
+                    occurred_ends=[None] * n,
+                    mentioned_ats=[None] * n,
+                    contexts=[""] * n,
+                    fact_types=fact_types,
+                    metadata_jsons=["{}"] * n,
+                    chunk_ids=[None] * n,
+                    document_ids=[None] * n,
+                    tags_list=["[]"] * n,
+                    observation_scopes_list=[None] * n,
+                    text_signals_list=[None] * n,
+                    attachment_ids_list=[None] * n,
+                )
+                s_seed, s_a, s_b, s_lone = ids[:4]
+                o_seed, o_two, o_one, o_none = ids[4:]
+                entity_id = str(uuid.uuid4())
+                await conn.execute(
+                    f"INSERT INTO {fq_table('entities')} (id, bank_id, canonical_name) VALUES ($1, $2, $3)",
+                    entity_id,
+                    bank_id,
+                    "shared entity",
+                )
+                for unit_id in (s_seed, s_a, s_b):
+                    await conn.execute(
+                        f"INSERT INTO {fq_table('unit_entities')} (unit_id, entity_id) VALUES ($1, $2)",
+                        unit_id,
+                        entity_id,
+                    )
+                for obs, src in ((o_seed, s_seed), (o_two, s_a), (o_two, s_b), (o_one, s_a), (o_none, s_lone)):
+                    await conn.execute(
+                        f"INSERT INTO {fq_table('observation_sources')} (observation_id, source_id) VALUES ($1, $2)",
+                        obs,
+                        src,
+                    )
+
+            async with backend.acquire() as conn:
+                rows = await OracleOps().expand_observations(
+                    conn,
+                    fq_table("memory_units"),
+                    fq_table("unit_entities"),
+                    fq_table("memory_links"),
+                    [o_seed],
+                    budget=10,
+                    per_entity_limit=10,
+                    window=UpdatedWindow(after=None, before=None, first_param_index=3),
+                )
+            scores = {str(r["id"]): float(r["score"]) for r in rows.entity}
+            assert scores == {str(o_two): 2.0, str(o_one): 1.0}
+        finally:
+            await _safe_cleanup(oracle_memory, bank_id, request_context)
+
+    @pytest.mark.asyncio
+    async def test_observation_inherits_entities_only_from_sources_in_its_scope(
+        self, oracle_memory: MemoryEngine, request_context: RequestContext
+    ):
+        """#7380 on the observation_sources junction: a company observation built on a company
+        fact (Marta) and a private one (Dr. Bianchi) is labelled Marta only, in the memory view
+        and in the scope's entity list."""
+        # Seeds store tables directly, as the store would; fq_table refuses them (#4969).
+        from hindsight_api.engine.schema import fq_store_table as fq_table
+
+        bank_id = _bank_id("obsscope")
+        dim = oracle_memory.embeddings.dimension
+        company = json.dumps(["audience:company"])
+        try:
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+            backend = await oracle_memory._get_backend()
+            async with backend.transaction() as conn:
+                ids = await backend.ops.insert_facts_batch(
+                    conn,
+                    bank_id,
+                    fact_texts=["Marta's leave is covered", "Marta sees Dr. Bianchi", "Marta is away on Monday"],
+                    embeddings=[embedding_to_pgvector([1.0] + [0.0] * (dim - 1))] * 3,
+                    event_dates=[datetime(2024, 1, 1, tzinfo=timezone.utc)] * 3,
+                    occurred_starts=[None] * 3,
+                    occurred_ends=[None] * 3,
+                    mentioned_ats=[None] * 3,
+                    contexts=[""] * 3,
+                    fact_types=["world", "world", "observation"],
+                    metadata_jsons=["{}"] * 3,
+                    chunk_ids=[None] * 3,
+                    document_ids=[None] * 3,
+                    tags_list=[
+                        json.dumps(["audience:company", "user:marta"]),
+                        json.dumps(["audience:private"]),
+                        company,
+                    ],
+                    observation_scopes_list=[None] * 3,
+                    text_signals_list=[None] * 3,
+                    attachment_ids_list=[None] * 3,
+                )
+                company_fact, private_fact, obs = ids
+                names = {}
+                for name in ("Marta", "Dr. Bianchi"):
+                    names[name] = str(uuid.uuid4())
+                    await conn.execute(
+                        f"INSERT INTO {fq_table('entities')} (id, bank_id, canonical_name) VALUES ($1, $2, $3)",
+                        names[name],
+                        bank_id,
+                        name,
+                    )
+                for unit_id, name in ((company_fact, "Marta"), (private_fact, "Marta"), (private_fact, "Dr. Bianchi")):
+                    await conn.execute(
+                        f"INSERT INTO {fq_table('unit_entities')} (unit_id, entity_id) VALUES ($1, $2)",
+                        unit_id,
+                        names[name],
+                    )
+                for src in (company_fact, private_fact):
+                    await conn.execute(
+                        f"INSERT INTO {fq_table('observation_sources')} (observation_id, source_id) VALUES ($1, $2)",
+                        obs,
+                        src,
+                    )
+
+            unit = await oracle_memory.get_memory_unit(
+                bank_id=bank_id, memory_id=str(obs), request_context=request_context
+            )
+            assert unit is not None and unit["entities"] == ["Marta"]
+            listing = await oracle_memory.list_entities(
+                bank_id, tags=["audience:company"], tags_match="all_strict", request_context=request_context
+            )
+            assert {e["canonical_name"]: e["mention_count"] for e in listing["items"]} == {"Marta": 2}
+            graph = await oracle_memory.get_graph_data(
+                bank_id, "observation", tags=["audience:company"], request_context=request_context
+            )
+            assert [(r["id"], r["entities"]) for r in graph["table_rows"]] == [(str(obs), "Marta")]
+        finally:
+            await _safe_cleanup(oracle_memory, bank_id, request_context)
+
+    @pytest.mark.asyncio
     async def test_task_queue(self, oracle_memory: MemoryEngine, request_context: RequestContext):
         bank_id = _bank_id("taskq")
         try:
@@ -1100,7 +1482,7 @@ class TestAdvancedFeatures:
     async def test_bank_config(self, oracle_memory: MemoryEngine, request_context: RequestContext):
         bank_id = _bank_id("config")
         try:
-            profile = await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            profile = await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             assert profile is not None
 
             # Update bank name
@@ -1109,7 +1491,7 @@ class TestAdvancedFeatures:
                 name="Config Test Bank",
                 request_context=request_context,
             )
-            updated = await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            updated = await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             assert updated["name"] == "Config Test Bank"
         finally:
             await _safe_cleanup(oracle_memory, bank_id, request_context)
@@ -1184,14 +1566,14 @@ class TestOracleSpecific:
         bank_id = _bank_id("json")
         try:
             # Bank profile is stored as JSON CLOB in Oracle
-            await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             await oracle_memory.update_bank(
                 bank_id=bank_id,
                 name="JSON Test Bank",
                 mission="Test JSON CLOB storage",
                 request_context=request_context,
             )
-            profile = await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            profile = await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             assert profile is not None
             assert profile["name"] == "JSON Test Bank"
             assert profile["mission"] == "Test JSON CLOB storage"
@@ -1223,8 +1605,6 @@ class TestOracleSpecific:
         """
         from hindsight_api.config import _get_raw_config
         from hindsight_api.engine.consolidation.consolidator import (
-            _execute_create_action,
-            _execute_update_action,
             _TemporalBounds,
         )
         from hindsight_api.engine.response_models import MemoryFact
@@ -1236,7 +1616,7 @@ class TestOracleSpecific:
         previous_observations = config.enable_observations
         config.enable_observations = False  # the test drives consolidation itself
         try:
-            await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             await oracle_memory.retain_async(
                 bank_id=bank_id,
                 content="Dana learned to sail.",
@@ -1253,7 +1633,7 @@ class TestOracleSpecific:
 
             # An observation built from an undated fact: event_date/mentioned_at are stamped at
             # creation time, occurred_start/occurred_end stay NULL.
-            action = await _execute_create_action(
+            action = await consolidation_actions.execute_create_action(
                 pool=backend,
                 memory_engine=oracle_memory,
                 bank_id=bank_id,
@@ -1269,7 +1649,7 @@ class TestOracleSpecific:
                 )
             assert seeded["occurred_start"] is None and seeded["occurred_end"] is None
 
-            await _execute_update_action(
+            await consolidation_actions.execute_update_action(
                 pool=backend,
                 memory_engine=oracle_memory,
                 bank_id=bank_id,
@@ -1462,7 +1842,7 @@ class TestEdgeCases:
         bank_id = _bank_id("emptyrecall")
         try:
             # Create bank
-            await oracle_memory.get_bank_profile(bank_id=bank_id, request_context=request_context)
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
             result = await oracle_memory.recall_async(
                 bank_id=bank_id,
                 query="anything at all",
@@ -1544,5 +1924,45 @@ class TestEdgeCases:
             docs_after = await oracle_memory.list_documents(bank_id=bank_id, request_context=request_context)
             items_after = docs_after.get("items", docs_after.get("documents", []))
             assert len(items_after) >= 2
+        finally:
+            await _safe_cleanup(oracle_memory, bank_id, request_context)
+
+
+class TestOracleDocumentHistory:
+    """The history is read out of async_operations.result_metadata. Oracle needs its own JSON path
+    filter there (the rewriter turns any `result_metadata @> :N` into a parent-operation lookup), so
+    the round trip — events written onto operations, then found again by document — runs here too."""
+
+    @pytest.mark.asyncio
+    async def test_retain_and_edit_events_round_trip(
+        self, oracle_memory: MemoryEngine, request_context: RequestContext
+    ):
+        bank_id = _bank_id("dochist")
+        doc_id = "call-1"
+        try:
+            await oracle_memory.submit_async_retain(
+                bank_id,
+                [{"content": "Alice started physio on Monday after her knee surgery.", "document_id": doc_id}],
+                request_context=request_context,
+            )
+            page = await oracle_memory.list_memory_units(
+                bank_id, document_id=doc_id, fact_type=["world", "experience"], request_context=request_context
+            )
+            facts = [m["id"] for m in page["items"]]
+            assert facts
+
+            await oracle_memory.update_memory_unit(
+                bank_id, facts[0], occurred_start="2026-10-01T10:00:00Z", request_context=request_context
+            )
+
+            history = await oracle_memory.get_document_history(bank_id, doc_id, request_context=request_context)
+            assert history is not None
+            kinds = [e.kind for e in history.items]
+            assert "retain" in kinds and "fact_edited" in kinds, kinds
+            assert all(e.document_id == doc_id for e in history.items)
+            assert history.total >= 2
+
+            other = await oracle_memory.get_document_history(bank_id, "another-doc", request_context=request_context)
+            assert other is not None and other.items == []
         finally:
             await _safe_cleanup(oracle_memory, bank_id, request_context)

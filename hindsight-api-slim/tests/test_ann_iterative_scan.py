@@ -30,8 +30,9 @@ import pytest
 
 from hindsight_api._vector_index import ann_max_scan_tuples, ann_search_tuning_settings
 from hindsight_api.engine.memories.postgres import PostgresMemories
-from hindsight_api.engine.search import retrieval as retrieval_mod
-from hindsight_api.engine.search.link_expansion_retrieval import GRAPH_SEED_LIMIT
+from hindsight_api.engine.search import bm25_term_selection as bm25_mod
+from hindsight_api.engine.memories.pg import recall as recall_mod
+from hindsight_api.engine.memories.base import GRAPH_SEED_LIMIT
 
 BUDGET_MID = 300
 
@@ -63,7 +64,7 @@ def test_retain_link_probing_does_not_resume():
 
 
 def test_backends_without_the_knobs_get_no_settings():
-    for ext in ("vchord", "pgvectorscale", "pg_diskann", "scann"):
+    for ext in ("pgvectorscale", "pg_diskann", "scann"):
         assert ann_search_tuning_settings(ext, kind="high_recall") == ()
         assert ann_search_tuning_settings(ext, kind="low_latency") == ()
 
@@ -82,6 +83,9 @@ class FakeDialect:
     def build_semantic_arm(self, *, fetch_limit, **kwargs):
         self.fetch_limits.append(fetch_limit)
         return "SELECT 'semantic' AS source"
+
+    def build_semantic_arms(self, *, fact_types, **kwargs):
+        return [self.build_semantic_arm(fact_type=ft, **kwargs) for ft in fact_types]
 
     def build_bm25_arm(self, **kwargs):
         return "SELECT 'bm25' AS source"
@@ -117,10 +121,10 @@ def search_path(monkeypatch):
         text_search_extension="native",
         text_search_extension_native_language="english",
     )
-    monkeypatch.setattr(retrieval_mod, "create_sql_dialect", lambda backend: dialect)
-    monkeypatch.setattr(retrieval_mod, "get_config", lambda: config)
-    monkeypatch.setattr(retrieval_mod, "fq_table", lambda name: name)
-    monkeypatch.setattr(retrieval_mod, "get_current_schema", lambda: None)
+    monkeypatch.setattr(recall_mod, "create_sql_dialect", lambda backend: dialect)
+    monkeypatch.setattr(recall_mod, "get_config", lambda: config)
+    monkeypatch.setattr(recall_mod, "fq_table", lambda name: name)
+    monkeypatch.setattr(bm25_mod, "get_current_schema", lambda: None)
     return dialect
 
 
@@ -185,6 +189,7 @@ def _near_query_vector(seed: int) -> str:
     return "[" + ",".join(f"{v / norm:.5f}" for v in values) + "]"
 
 
+@pytest.mark.memory_backend_incompatible
 @pytest.mark.asyncio
 async def test_the_kill_switch_flips_real_retrieval_depth(memory, request_context, ann_config):
     """End to end, through the pool: on, the budget reaches the index; off, it does not.
@@ -200,9 +205,18 @@ async def test_the_kill_switch_flips_real_retrieval_depth(memory, request_contex
     index are built directly: the property belongs to the index scan, and going through
     retain would drag in extraction and consolidation.
     """
-    from hindsight_api.engine.search.retrieval import retrieve_semantic_bm25_combined_sql
-    from hindsight_api.engine.retain.bank_utils import get_or_create_bank_profile
-    from hindsight_api.engine.task_backend import fq_table
+    from hindsight_api._vector_index import uses_per_bank_vector_indexes
+    from hindsight_api.config import get_config
+    from hindsight_api.engine.memories.pg.recall import retrieve_semantic_bm25_combined_sql
+    from hindsight_api.engine.retain.bank_utils import (
+        _bank_index_name,
+        create_bank_vector_indexes,
+        get_or_create_bank_profile,
+    )
+    from hindsight_api.engine.schema import fq_store_table_explicit
+
+    if not uses_per_bank_vector_indexes(get_config().vector_extension):
+        pytest.skip("backend uses a global vector index, so there is no per-bank ANN index to name")
 
     bank_id = f"test_iter_scan_{uuid.uuid4().hex[:8]}"
     budget = 400  # deliberately above the standing ef_search of 200
@@ -211,9 +225,30 @@ async def test_the_kill_switch_flips_real_retrieval_depth(memory, request_contex
     await get_or_create_bank_profile(memory._backend, bank_id)
     pool = await memory._get_pool()
     probe = _near_query_vector(0)
-    table = fq_table("memory_units")
+    table = fq_store_table_explicit("memory_units")
     try:
         async with pool.acquire() as conn:
+            internal_id = await conn.fetchval(
+                f"SELECT internal_id FROM {fq_store_table_explicit('banks')} WHERE bank_id = $1", bank_id
+            )
+            assert internal_id is not None, f"bank {bank_id} was created without an internal_id"
+            # The plan is asserted against this exact name below. "Index Scan" alone is
+            # not enough: memory_units carries ~19 btrees, any of which can feed a scan
+            # plus a Sort and satisfy the substring while returning every row regardless
+            # of the candidate list — the very plan this test exists to exclude (#3619).
+            index_name = _bank_index_name("world", str(internal_id))
+            # Unqualified, like the table names above: resolved through the session's
+            # search_path, so it names the same index the query below would plan against.
+            if not await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", index_name):
+                # Only reachable with HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS set, where a
+                # fresh bank has not earned its indexes and vector_index_maintenance owns
+                # them. Build them here so the assertion measures the plan rather than the
+                # threshold. Deliberately not unconditional: at the default of 0 this
+                # branch does not run, so the test still fails if bank creation ever stops
+                # building the index recall depends on.
+                ann_config("vector_index_min_rows", 0)
+                await create_bank_vector_indexes(conn, bank_id, str(internal_id), ops=memory._backend.ops)
+
             await conn.executemany(
                 f"INSERT INTO {table} (bank_id, text, fact_type, embedding) VALUES ($1, $2, 'world', $3::vector)",
                 [(bank_id, f"filler fact {i}", _near_query_vector(i)) for i in range(_ROWS)],
@@ -222,9 +257,14 @@ async def test_the_kill_switch_flips_real_retrieval_depth(memory, request_contex
 
         async def semantic_rows(iterative: bool) -> int:
             ann_config("ann_iterative_scan", iterative)
-            # The pool re-applies its session settings on every acquire, so a fresh
-            # connection resolves the flag again rather than inheriting the value the
-            # process started with.
+            # The pool's setup can only ADD a session GUC: it stops *sending*
+            # hnsw.iterative_scan when the flag goes off, and nothing unsets it on an
+            # already-open connection, because the pool no longer runs asyncpg's
+            # release-time RESET ALL (see tests/test_db_pool_reset.py). Production
+            # never notices — the flag is process-static, so every connection in a
+            # pool agrees — but this test rewrites it mid-process, so it has to ask
+            # for connections that were opened after the rewrite.
+            await pool.expire_connections()
             async with pool.acquire() as conn:
                 # The property under test belongs to the ANN scan, not to the planner's
                 # choice: on a table this size a full scan plus a sort is genuinely
@@ -241,11 +281,10 @@ async def test_the_kill_switch_flips_real_retrieval_depth(memory, request_contex
                         probe,
                     )
                 )
-                # "Index Scan" alone is not enough — a btree scan plus a Sort also
-                # matches, and it returns every row regardless of the candidate list,
-                # which would make this quietly measure nothing. An ANN scan emits rows
-                # already ordered, so the giveaway is the absence of a Sort node.
-                assert "Index Scan" in plan and "Sort" not in plan, f"expected an ANN scan, got:\n{plan}"
+                # An ANN scan emits rows already ordered, so a Sort node means the
+                # planner fell back to a btree plus a top-N sort.
+                assert index_name in plan, f"expected an ANN scan using {index_name}, got:\n{plan}"
+                assert "Sort" not in plan, f"expected an ANN scan without a Sort, got:\n{plan}"
                 result = await retrieve_semantic_bm25_combined_sql(
                     conn, probe, "", bank_id, ["world"], budget, min_semantic=0.0
                 )
@@ -322,3 +361,20 @@ def test_retain_probing_is_unaffected_by_the_switch(ann_config):
     settings = dict(ann_search_tuning_settings("pgvector", kind="low_latency"))
 
     assert settings == {"hnsw.ef_search": "60"}
+
+
+@pytest.mark.parametrize(
+    ("iterative", "cap", "expected"),
+    [
+        (True, 1234, (("vchordrq.max_scan_tuples", "1234"),)),
+        # VectorChord's scan always resumes, so its ceiling holds with pgvector's iterative scans off.
+        (False, 1234, (("vchordrq.max_scan_tuples", "1234"),)),
+        # 0 is only valid with iterative scans off, and would make VectorChord return nothing.
+        (False, 0, ()),
+    ],
+)
+def test_vchord_scan_ceiling_follows_max_scan_tuples(ann_config, iterative, cap, expected):
+    """VectorChord's default (-1) leaves a selective scan unbounded: ~100 s recalls (#7005)."""
+    ann_config("ann_iterative_scan", iterative)
+    ann_config("ann_max_scan_tuples", cap)
+    assert ann_search_tuning_settings("vchord", kind="high_recall") == expected

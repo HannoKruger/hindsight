@@ -321,6 +321,67 @@ def split_markdown(markdown: str) -> StructuredDocument:
     return StructuredDocument(sections=sections)
 
 
+def promote_embedded_headings(doc: StructuredDocument, reserved_ids: set[str]) -> StructuredDocument:
+    """Turn a heading written inside a block into the section a reader sees.
+
+    A model sometimes writes a heading into block text (``"### History\\n\\n- …"``).
+    Stored as one block, the structure says it belongs to the section it was
+    added to, while the render — and every reader of it — shows a new section
+    from that heading on. The next edit to the old section then lands visually
+    under the embedded heading (#6379). Splitting here keeps the structure equal
+    to ``split_markdown(render_document(doc))`` at section level: the heading
+    opens a real section, and the blocks after it move under it, as they render.
+
+    Blocks without a heading keep their id. New blocks get ids not already in
+    ``reserved_ids``, which is updated in place.
+    """
+    if not any(_has_heading(b.text) for s in doc.sections for b in s.blocks):
+        return doc
+    used_section_ids = {s.id for s in doc.sections}
+    sections: list[Section] = []
+    for section in doc.sections:
+        current = section.model_copy(update={"blocks": []})
+        sections.append(current)
+        for block in section.blocks:
+            if not _has_heading(block.text):
+                current.blocks.append(block)
+                continue
+            for part in split_markdown(block.text).sections:
+                if part.heading:
+                    section_id = make_unique_id(part.id, used_section_ids)
+                    used_section_ids.add(section_id)
+                    current = Section(id=section_id, heading=part.heading, level=part.level)
+                    sections.append(current)
+                for piece in part.blocks:
+                    block_id = make_block_id(piece.text, reserved_ids)
+                    reserved_ids.add(block_id)
+                    current.blocks.append(Block(id=block_id, text=piece.text))
+    return doc.model_copy(update={"sections": sections})
+
+
+def _has_heading(text: str) -> bool:
+    return any(s.heading for s in split_markdown(text).sections)
+
+
+class DocumentSectionsInvalidError(ValueError):
+    """The ``done`` tool's ``document`` argument did not match the declared shape.
+
+    Not coerced, by the same reasoning that made delta operations all-or-nothing
+    (#4443): the schema asks for sections of plain-string blocks, so a block that
+    arrives as an object is the model writing to a shape it invented, and there is
+    no reading of that payload we can trust the rest of. Guessing one is how
+    ``str({"text": ...})`` put the literal ``{'text': '...'}`` into
+    ``mental_models.content`` and every prompt built from it (#4910).
+
+    ``errors`` is the text handed back to the model, one line per offending
+    field, so the retry can fix the shape instead of repeating it.
+    """
+
+    def __init__(self, errors: list[str]) -> None:
+        self.errors = errors
+        super().__init__("; ".join(errors))
+
+
 def document_from_sections(payload: dict) -> StructuredDocument:
     """Build a document from the ``done`` tool's emitted sections.
 
@@ -329,19 +390,79 @@ def document_from_sections(payload: dict) -> StructuredDocument:
     ever read back to work out what it meant. Ids are assigned here — the model
     is never asked for one, since a generated document has no prior ids to echo.
 
-    Tolerant by design, because a tool call is still model output: a missing
-    heading, an out-of-range level or a non-string block is coerced rather than
-    rejected. A block holding several blank-line-separated fragments is split
-    into one block each, so the document keeps the granularity delta operations
-    address even when the model packs a whole section into one string.
+    Normalising, but not guessing. A missing heading, an out-of-range level or a
+    heading that kept its ``#`` are rewritten, because each has one correct
+    reading and nothing is lost either way. A block holding several
+    blank-line-separated fragments is split into one block each, so the document
+    keeps the granularity delta operations address even when the model packs a
+    whole section into one string.
+
+    The same goes for ``blocks`` sent as one string instead of an array of them:
+    it is the section's single block, as the brackets would have made it.
+
+    A *type* violation is refused instead: a block that is not a string, or a
+    section that is not an object, raises :class:`DocumentSectionsInvalidError`
+    for the caller to feed back to the model. There is no correct reading of
+    those to pick, and the coercion that used to stand in for one stored
+    ``str()`` of the object — the Python repr, ``{'text': '...'}`` — as the
+    block's markdown, then rendered it into ``mental_models.content`` and into
+    every prompt that content reaches (#4910).
+
+    That tolerance now extends to the wrapper itself. A one-section document is
+    the shape a model most often flattens — it emits the section *as* the
+    document, ``{"heading": …, "level": …, "blocks": […]}``, with no ``sections``
+    array around it. Every fact it was asked for is present and correctly
+    structured; only the wrapper is missing. Read literally that payload has no
+    sections at all, so it rendered to an empty string and reflect raised
+    ReflectNoAnswerError — a whole refresh thrown away, and retried against the
+    same prompt, over one absent key (observed from Gemini on the mental-model
+    refresh path). Take it as the single section it plainly is.
     """
+    if "sections" not in payload and isinstance(payload.get("blocks"), list):
+        payload = {"sections": [payload]}
+
+    raw_sections = payload.get("sections") or []
+    if not isinstance(raw_sections, list):
+        raise DocumentSectionsInvalidError(
+            [f"sections: expected an array of section objects, got {type(raw_sections).__name__}"]
+        )
+
+    # Validate every section before building any of them, so the caller gets the
+    # whole list of what is wrong in one error and the model fixes it in one
+    # re-ask rather than one round-trip per field.
+    errors: list[str] = []
+    validated: list[dict] = []
+    for i, raw_section in enumerate(raw_sections):
+        if not isinstance(raw_section, dict):
+            errors.append(
+                f"sections[{i}]: expected an object with heading/level/blocks, got {type(raw_section).__name__}"
+            )
+            continue
+        raw_blocks = raw_section.get("blocks") or []
+        if isinstance(raw_blocks, str):
+            # The list's brackets dropped around its one entry -- seen most on a section that is
+            # a single markdown list. One reading, nothing lost: it is that block, split below
+            # like any block holding several fragments.
+            raw_blocks = [raw_blocks]
+            raw_section = {**raw_section, "blocks": raw_blocks}
+        if not isinstance(raw_blocks, list):
+            errors.append(f"sections[{i}].blocks: expected an array of strings, got {type(raw_blocks).__name__}")
+            continue
+        for j, raw_block in enumerate(raw_blocks):
+            if not isinstance(raw_block, str):
+                errors.append(
+                    f"sections[{i}].blocks[{j}]: expected a markdown string, got {type(raw_block).__name__} "
+                    f"({raw_block!r:.80}) — write the markdown itself, not an object wrapping it"
+                )
+        validated.append(raw_section)
+    if errors:
+        raise DocumentSectionsInvalidError(errors)
+
     sections: list[Section] = []
     used_ids: set[str] = set()
     block_ids: set[str] = set()
 
-    for raw_section in payload.get("sections") or []:
-        if not isinstance(raw_section, dict):
-            continue
+    for raw_section in validated:
         heading = str(raw_section.get("heading") or "").strip().lstrip("#").strip()
         try:
             level = int(raw_section.get("level") or 2)
@@ -351,9 +472,7 @@ def document_from_sections(payload: dict) -> StructuredDocument:
 
         lines: list[str] = []
         for raw_block in raw_section.get("blocks") or []:
-            if raw_block is None:
-                continue
-            text = normalize_block_text(str(raw_block))
+            text = normalize_block_text(raw_block)
             if not text.strip():
                 continue
             if lines:
@@ -368,7 +487,7 @@ def document_from_sections(payload: dict) -> StructuredDocument:
         used_ids.add(section_id)
         sections.append(Section(id=section_id, heading=heading, level=level, blocks=blocks))
 
-    return StructuredDocument(sections=sections)
+    return promote_embedded_headings(StructuredDocument(sections=sections), block_ids)
 
 
 class CanonicalDocument(BaseModel):

@@ -15,8 +15,10 @@
  * can rotate under them.
  */
 import { applyBankConfig, loadConfig, type Config } from "./config";
-import { deriveBankId } from "./bank";
+import { bankProjectName, deriveBankIdOrSkip } from "./bank";
 import { HindsightClient } from "./hindsight";
+import { resolveRecallTags } from "./retain-stamp";
+import { commandHeaders } from "./header-command";
 
 /** A host's resolved memory: the config for THIS workspace, the bank it resolved to, and a client
  *  bound to both. */
@@ -30,15 +32,28 @@ export interface HostMemory {
  *  section for the bank that directory maps to, with `optInOnly` enforced. */
 export function resolveHostConfig(
   harness: string,
-  directory: string
-): { cfg: Config; bankId: string } {
-  const cfg0 = loadConfig({ harness });
-  // A globally disabled plugin stops HERE, before bank derivation: that path shells out to git,
-  // and `disabled` exists to be a zero-overhead baseline — the same agent with no memory — not
-  // merely a silent one. Callers return early on `cfg.disabled`, so the empty bank id never
-  // reaches a request.
+  directory: string,
+  /** Fields forced over the loaded config, for a caller that must ask "what if" (dsh's tool
+   *  template). Never a way to grant memory: the result is not used for a session. */
+  overrides: Partial<Config> = {}
+): { cfg: Config; bankId: string; project?: string } {
+  const cfg0 = { ...loadConfig({ harness }), ...overrides };
+  // A globally disabled plugin stops HERE, before bank derivation: `disabled` exists to be a
+  // zero-overhead baseline — the same agent with no memory — not merely a silent one. Callers
+  // return early on `cfg.disabled`, so the empty bank id never reaches a request.
   if (cfg0.disabled) return { cfg: cfg0, bankId: "" };
-  return applyBankConfig(cfg0, deriveBankId(cfg0, directory, harness), directory);
+  const bankId = deriveBankIdOrSkip(cfg0, directory, harness);
+  // An unidentifiable repository takes the same exit: no bank id is safer than a guessed one, and
+  // `disabled` is the signal every caller already handles (#3950).
+  if (bankId === null) return { cfg: { ...cfg0, disabled: true }, bankId: "" };
+  const resolved = applyBankConfig(cfg0, bankId, directory);
+  // The repository the bank is ABOUT, for page scoping — the same rule as deepen.ts: only a bank
+  // that is this repo's, not one a `banks.<id>.bank` rename points several repos at (#4490).
+  const project =
+    resolved.bankId === bankId
+      ? bankProjectName(resolved.cfg, directory, undefined, harness)
+      : undefined;
+  return { ...resolved, project };
 }
 
 /**
@@ -49,22 +64,46 @@ export function resolveHostConfig(
  * the global switch and the per-bank opt-out. Building a client has no side effect: nothing is
  * sent until a caller asks for something.
  */
-export function resolveHostMemory(harness: string, directory: string): HostMemory {
-  const { cfg, bankId } = resolveHostConfig(harness, directory);
+export function resolveHostMemory(
+  harness: string,
+  directory: string,
+  overrides: Partial<Config> = {}
+): HostMemory {
+  const { cfg, bankId, project } = resolveHostConfig(harness, directory, overrides);
   return {
     cfg,
     bankId,
     client: new HindsightClient({
       apiUrl: cfg.apiUrl,
       apiToken: cfg.apiToken,
+      headers: cfg.apiHeaders,
+      headersProvider: commandHeaders(cfg.apiHeadersCommand),
       bank: bankId,
+      // Names the repo in the initiative pages this host captures, as the seeded pages do.
+      project,
+      pageScope: cfg.pageScope,
       maxParallelRetains: cfg.maxParallelRetains,
       observationScopes: cfg.observationScopes,
+      pageSearchLimit: cfg.pageSearchLimit,
+      pageSearchMinScores: cfg.pageSearchMinScores,
+      recallOptions: cfg.recallOptions,
+      recallTags: resolveRecallTags(
+        cfg.recallTags,
+        { directory, harness, bankId },
+        cfg.recallTagGroups,
+        cfg.recallTagsMatch
+      ),
+      recallTagsMatch: cfg.recallTagsMatch,
       // The credential a host STARTED with is not the one it must keep using: enable auth or
       // rotate the key mid-session and the snapshot 401s every call until restart (#3600). Read
       // through the same pipeline the constructor used, so a per-bank `banks.<id>.apiToken` is
       // honoured on re-resolution exactly as it was on the first one.
-      tokenProvider: () => resolveHostConfig(harness, directory).cfg.apiToken,
+      // The URL stays the one this client was built with, so a token re-read after the config
+      // moved this directory to ANOTHER server is that server's credential: never send it here.
+      tokenProvider: () => {
+        const live = resolveHostConfig(harness, directory).cfg;
+        return live.apiUrl === cfg.apiUrl ? live.apiToken : cfg.apiToken;
+      },
     }),
   };
 }

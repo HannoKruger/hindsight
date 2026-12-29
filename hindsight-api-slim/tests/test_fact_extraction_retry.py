@@ -16,6 +16,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from hindsight_api.engine.response_models import LLMCallResult, TokenUsage
+from hindsight_api.engine.retain.fact_extraction import ExtractionPrompt
+
 
 def test_output_retry_split_preserves_conversation_array_boundaries():
     """OutputTooLong retry splitting must keep conversation chunks valid JSON arrays."""
@@ -60,7 +63,7 @@ def test_output_retry_split_divides_single_oversized_turn_content():
 
 
 def test_output_retry_split_returns_none_when_no_progress_possible():
-    """Pathological tiny chunks should be dropped instead of recursively retried."""
+    """Pathological tiny chunks cannot be split further (the caller then fails the retain)."""
     from hindsight_api.engine.retain.fact_extraction import _split_chunk_for_output_retry
 
     assert _split_chunk_for_output_retry("x") is None
@@ -106,8 +109,12 @@ def test_output_retry_split_drops_subchunk_below_minimum_floor():
 
 
 @pytest.mark.asyncio
-async def test_output_too_long_drops_unsplittable_subchunk_without_recursing():
-    """If a chunk cannot be reduced further, auto-split exits gracefully."""
+async def test_output_too_long_on_unsplittable_chunk_raises_without_recursing():
+    """A chunk that overflows the output cap and cannot be split fails the retain.
+
+    Returning [] here committed the document with 0 facts and reported success,
+    losing the content silently (#6129). It must raise, and still not recurse.
+    """
     from hindsight_api.engine.llm_wrapper import OutputTooLongError
     from hindsight_api.engine.retain.fact_extraction import _extract_facts_with_auto_split
 
@@ -118,18 +125,18 @@ async def test_output_too_long_drops_unsplittable_subchunk_without_recursing():
         "hindsight_api.engine.retain.fact_extraction._extract_facts_from_chunk",
         side_effect=OutputTooLongError("too long"),
     ) as extract:
-        facts, usage = await _extract_facts_with_auto_split(
-            chunk="x",
-            chunk_index=0,
-            total_chunks=1,
-            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
-            context="",
-            llm_config=llm_config,
-            config=config,
-            agent_name="agent",
-        )
+        with pytest.raises(RuntimeError, match="too small to split"):
+            await _extract_facts_with_auto_split(
+                chunk="x",
+                chunk_index=0,
+                total_chunks=1,
+                event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+                context="",
+                llm_config=llm_config,
+                config=config,
+                agent_name="agent",
+            )
 
-    assert facts == []
     assert extract.call_count == 1
 
 
@@ -160,9 +167,10 @@ def _make_llm_config(mock_response):
 
     llm = MagicMock(spec=LLMProvider)
     llm.provider = "mock"
-    token_usage = MagicMock()
-    token_usage.__add__ = lambda self, other: self
-    llm.call = AsyncMock(return_value=(mock_response, token_usage))
+    # Set explicitly: ``model`` is an instance attribute, so ``spec=LLMProvider``
+    # does not provide it, and the extraction error paths name the model.
+    llm.model = "mock-model"
+    llm.call = AsyncMock(return_value=LLMCallResult(content=mock_response, usage=TokenUsage()))
     return llm
 
 
@@ -185,9 +193,9 @@ async def test_non_dict_json_all_retries_raises():
 
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
-        return_value=("system prompt", MagicMock()),
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
     ):
-        with pytest.raises(RuntimeError, match="non-dict JSON"):
+        with pytest.raises(RuntimeError, match="no top-level .facts. list"):
             await _extract_facts_from_chunk(
                 chunk="Alice visited Paris in 2023.",
                 chunk_index=0,
@@ -229,7 +237,7 @@ async def test_top_level_fact_list_is_accepted_without_retry():
 
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
-        return_value=("system prompt", MagicMock()),
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
     ):
         facts, _usage = await _extract_facts_from_chunk(
             chunk="Alice visited Paris in 2023.",
@@ -244,20 +252,87 @@ async def test_top_level_fact_list_is_accepted_without_retry():
 
     assert llm_config.call.call_count == 1
     assert len(facts) == 1
-    assert "Alice visited Paris" in facts[0].fact
+    # The place must reach the stored text, not only the entities (#6129).
+    assert facts[0].fact == "Alice visited Paris | When: 2023 | Where: Paris | Involving: Alice | vacation"
+
+
+@pytest.mark.asyncio
+async def test_missing_facts_key_retries_with_correction():
+    """A dict without a top-level ``facts`` list is a broken envelope, not an empty
+    extraction (#5582): the retry must tell the model what was wrong, and the
+    corrected reply's facts must be kept."""
+    from hindsight_api.engine.retain.fact_extraction import _ENVELOPE_CORRECTION, _extract_facts_from_chunk
+
+    fact = {"what": "Alice visited Paris", "when": "2023", "where": "Paris", "who": "Alice", "why": "N/A"}
+    fact |= {"fact_type": "world", "fact_kind": "conversation"}
+    wrapped = {"final": {"facts": [fact]}}
+    config = _make_config(llm_max_retries=3, retain_llm_max_retries=None)
+    llm_config = _make_llm_config(mock_response=None)
+    llm_config.call.side_effect = [
+        LLMCallResult(content=wrapped, usage=TokenUsage()),
+        LLMCallResult(content={"facts": [fact]}, usage=TokenUsage()),
+    ]
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="Alice visited Paris in 2023.",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=llm_config,
+            config=config,
+            agent_name="test-agent",
+        )
+
+    assert len(facts) == 1
+    assert llm_config.call.call_count == 2
+    retry_messages = llm_config.call.call_args_list[1].kwargs["messages"]
+    assert retry_messages[-1] == {"role": "user", "content": _ENVELOPE_CORRECTION}
+    # The refused reply is replayed before the correction, so the model sees what it got wrong.
+    assert retry_messages[-2] == {"role": "assistant", "content": json.dumps(wrapped)}
+
+
+@pytest.mark.asyncio
+async def test_missing_facts_key_on_every_attempt_raises():
+    """A model that never returns the envelope fails loudly, never commits 0 facts."""
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    config = _make_config(llm_max_retries=1, retain_llm_max_retries=None)
+    llm_config = _make_llm_config(mock_response={"final": {"facts": []}})
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        with pytest.raises(RuntimeError, match="no top-level .facts. list"):
+            await _extract_facts_from_chunk(
+                chunk="Alice visited Paris in 2023.",
+                chunk_index=0,
+                total_chunks=1,
+                event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+                context="",
+                llm_config=llm_config,
+                config=config,
+                agent_name="test-agent",
+            )
+
+    assert llm_config.call.call_count == 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("fact_fields", "expected_count", "expected_text"),
+    ("fact_fields", "expected_text"),
     [
-        ({"text": "Alice visited Paris"}, 1, "Alice visited Paris"),
-        ({"what": "Alice visited Paris"}, 1, "Alice visited Paris"),
-        ({}, 0, None),
+        ({"text": "Alice visited Paris"}, "Alice visited Paris"),
+        ({"what": "Alice visited Paris"}, "Alice visited Paris"),
     ],
 )
-async def test_fact_text_alias_is_recovered_without_accepting_empty_facts(fact_fields, expected_count, expected_text):
-    """Recover schema-drifted ``text`` facts while still skipping empty facts."""
+async def test_fact_text_alias_is_recovered(fact_fields, expected_text):
+    """Recover schema-drifted ``text`` facts (the empty case is #3708 below)."""
     from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
 
     config = _make_config(llm_max_retries=0, retain_llm_max_retries=None)
@@ -273,7 +348,7 @@ async def test_fact_text_alias_is_recovered_without_accepting_empty_facts(fact_f
 
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
-        return_value=("system prompt", MagicMock()),
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
     ):
         facts, _usage = await _extract_facts_from_chunk(
             chunk="Alice visited Paris.",
@@ -286,9 +361,173 @@ async def test_fact_text_alias_is_recovered_without_accepting_empty_facts(fact_f
             agent_name="test-agent",
         )
 
-    assert len(facts) == expected_count
-    if expected_text:
-        assert expected_text in facts[0].fact
+    assert len(facts) == 1
+    assert expected_text in facts[0].fact
+
+
+def _drifted_fact(index: int) -> dict:
+    """A well-formed JSON fact object that carries none of the text keys (#3708)."""
+    return {"when": f"202{index}", "who": "Alice", "why": "vacation", "fact_type": "world"}
+
+
+@pytest.mark.asyncio
+async def test_schema_drifted_facts_are_retried_then_raise():
+    """Issue #3708.
+
+    A model without strict-schema support can return well-formed JSON whose fact
+    objects have the wrong shape (no 'what'/'factual_core'/'text'). Every fact is
+    then dropped. That must (a) count as malformed so the re-prompt loop runs, and
+    (b) raise once the retries are exhausted rather than returning [] — otherwise
+    the retain commits the document with 0 memory units and reports `completed`.
+    """
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    config = _make_config(llm_max_retries=2, retain_llm_max_retries=None)
+    llm_config = _make_llm_config(mock_response={"facts": [_drifted_fact(3), _drifted_fact(4)]})
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        with pytest.raises(RuntimeError, match="all 2 facts returned by the LLM were unusable"):
+            await _extract_facts_from_chunk(
+                chunk="Alice visited Paris in 2023.",
+                chunk_index=0,
+                total_chunks=1,
+                event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+                context="travel notes",
+                llm_config=llm_config,
+                config=config,
+                agent_name="test-agent",
+            )
+
+    # Budget 2 => the initial request plus 2 re-prompts.
+    assert llm_config.call.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_schema_drifted_facts_do_not_discard_the_usable_ones():
+    """A partially drifted response keeps its valid facts and does not raise."""
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    config = _make_config(llm_max_retries=0, retain_llm_max_retries=None)
+    llm_config = _make_llm_config(
+        mock_response={
+            "facts": [
+                {"what": "Alice visited Paris", "when": "2023", "fact_type": "world"},
+                _drifted_fact(4),
+            ]
+        }
+    )
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="Alice visited Paris in 2023.",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="travel notes",
+            llm_config=llm_config,
+            config=config,
+            agent_name="test-agent",
+        )
+
+    assert len(facts) == 1
+    assert "Alice visited Paris" in facts[0].fact
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placeholder", ["", "N/A", None])
+async def test_placeholder_what_is_skipped_without_retry_or_raise(placeholder):
+    """A *present* but empty/"N/A" 'what' is the model saying "nothing here".
+
+    That is schema-conformant, so it must stay a quiet skip: no re-prompt (which
+    could not improve it) and no failure (#3708 must not turn "no facts in this
+    content" into a hard error).
+    """
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    config = _make_config(llm_max_retries=3, retain_llm_max_retries=None)
+    llm_config = _make_llm_config(mock_response={"facts": [{"what": placeholder, "fact_type": "world"}]})
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="ok thanks",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=llm_config,
+            config=config,
+            agent_name="test-agent",
+        )
+
+    assert facts == []
+    assert llm_config.call.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_empty_facts_list_is_not_treated_as_schema_drift():
+    """``{"facts": []}`` is a valid "nothing to extract" answer, not a failure."""
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    config = _make_config(llm_max_retries=3, retain_llm_max_retries=None)
+    llm_config = _make_llm_config(mock_response={"facts": []})
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="ok thanks",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=llm_config,
+            config=config,
+            agent_name="test-agent",
+        )
+
+    assert facts == []
+    assert llm_config.call.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_verbatim_mode_tolerates_facts_without_what():
+    """In verbatim mode 'what' is intentionally absent — text is backfilled from
+    the chunk later, so those facts must not be counted as schema drift."""
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    config = dataclasses.replace(
+        _make_config(llm_max_retries=3, retain_llm_max_retries=None),
+        retain_extraction_mode="verbatim",
+    )
+    llm_config = _make_llm_config(mock_response={"facts": [{"fact_type": "world", "entities": ["Alice"]}]})
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="Alice visited Paris in 2023.",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="travel notes",
+            llm_config=llm_config,
+            config=config,
+            agent_name="test-agent",
+        )
+
+    assert len(facts) == 1
+    assert llm_config.call.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -304,9 +543,9 @@ async def test_non_dict_json_with_default_max_retries_raises():
 
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
-        return_value=("system prompt", MagicMock()),
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
     ):
-        with pytest.raises(RuntimeError, match="non-dict JSON"):
+        with pytest.raises(RuntimeError, match="no top-level .facts. list"):
             await _extract_facts_from_chunk(
                 chunk="Some text.",
                 chunk_index=0,
@@ -335,9 +574,9 @@ async def test_retain_llm_max_retries_overrides_global():
 
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
-        return_value=("system prompt", MagicMock()),
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
     ):
-        with pytest.raises(RuntimeError, match="non-dict JSON"):
+        with pytest.raises(RuntimeError, match="no top-level .facts. list"):
             await _extract_facts_from_chunk(
                 chunk="Bob likes Python.",
                 chunk_index=0,
@@ -357,8 +596,8 @@ async def test_retain_llm_max_retries_overrides_global():
 async def test_zero_retry_budget_performs_single_chunk_extraction_call():
     """
     Direct _extract_facts_from_chunk with a retry budget of 0 (issue #2731):
-    the outer loop must still run once, and the RAW budget (0) must reach the
-    provider so it stays the single owner of transport retries.
+    the outer loop must still run once, and no per-call budget is forwarded, so
+    the provider's own configured default stays the single owner of transport retries.
     """
     from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
 
@@ -369,7 +608,7 @@ async def test_zero_retry_budget_performs_single_chunk_extraction_call():
 
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
-        return_value=("system prompt", MagicMock()),
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
     ):
         facts, _usage = await _extract_facts_from_chunk(
             chunk="Alice visited Paris in 2023.",
@@ -383,8 +622,43 @@ async def test_zero_retry_budget_performs_single_chunk_extraction_call():
         )
 
     assert llm_config.call.call_count == 1
-    assert llm_config.call.call_args.kwargs["max_retries"] == 0
+    assert "max_retries" not in llm_config.call.call_args.kwargs
     assert len(facts) == 1
+
+
+@pytest.mark.asyncio
+async def test_schema_echo_on_a_chain_is_answered_by_the_fallback_member():
+    """No retry budget and a two-member chain: a reply that copies the JSON schema instead
+    of the facts must reach the fallback member, not fail the document."""
+    from hindsight_api.config import LLMStrategyConfig
+    from hindsight_api.engine.multi_llm import MultiLLMProvider
+    from hindsight_api.engine.retain.fact_extraction import _extract_facts_from_chunk
+
+    config = _make_config(llm_max_retries=3, retain_llm_max_retries=0)
+    echo = {"$defs": {"ExtractedFact": {"properties": {"what": {"type": "string"}}}}, "properties": {}}
+    primary = _make_llm_config(mock_response=echo)
+    fallback = _make_llm_config(
+        mock_response={"facts": [{"what": "Alice visited Paris", "when": "2023", "who": "Alice", "why": "vacation"}]}
+    )
+    chain = MultiLLMProvider([primary, fallback], LLMStrategyConfig(mode="failover"))
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
+    ):
+        facts, _usage = await _extract_facts_from_chunk(
+            chunk="Alice visited Paris in 2023.",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=chain,
+            config=config,
+            agent_name="test-agent",
+        )
+
+    assert [f.fact.split(" | ")[0] for f in facts] == ["Alice visited Paris"]
+    assert (primary.call.call_count, fallback.call.call_count) == (1, 1)
 
 
 @pytest.mark.asyncio
@@ -404,7 +678,7 @@ async def test_none_event_date_with_empty_facts_no_crash():
 
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
-        return_value=("system prompt", MagicMock()),
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
     ):
         facts, usage = await _extract_facts_from_chunk(
             chunk="A plain text document with no timestamp.",
@@ -445,7 +719,7 @@ async def test_none_event_date_with_valid_facts_no_crash():
 
     with patch(
         "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
-        return_value=("system prompt", MagicMock()),
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=MagicMock()),
     ):
         facts, usage = await _extract_facts_from_chunk(
             chunk="Alice visited Paris in 2023.",
@@ -565,7 +839,7 @@ def _make_recording_llm(mock_response):
 
     llm = MagicMock(spec=LLMProvider)
     llm.provider = "mock"
-    llm.call = AsyncMock(return_value=(mock_response, TokenUsage()))
+    llm.call = AsyncMock(return_value=LLMCallResult(content=mock_response, usage=TokenUsage()))
     return llm
 
 
@@ -594,20 +868,18 @@ def retain_config(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "retain_budget, expected_forwarded_retries",
+    "retain_budget",
     [
         # The reported repro: a gateway owns transport retries, so the operator
         # sets the budget to 0. This used to perform ZERO extraction requests and
         # raise "Fact extraction failed after 0 attempts".
-        pytest.param("0", 0, id="zero_budget_gateway_owns_retries"),
-        pytest.param("1", 1, id="budget_one"),
-        pytest.param("3", 3, id="budget_three"),
-        pytest.param(None, 3, id="unset_falls_back_to_global"),
+        pytest.param("0", id="zero_budget_gateway_owns_retries"),
+        pytest.param("1", id="budget_one"),
+        pytest.param("3", id="budget_three"),
+        pytest.param(None, id="unset_falls_back_to_global"),
     ],
 )
-async def test_retry_budget_always_performs_initial_extraction_request(
-    retain_config, retain_budget, expected_forwarded_retries
-):
+async def test_retry_budget_always_performs_initial_extraction_request(retain_config, retain_budget):
     """Any retry budget — including 0 — must still perform the initial request."""
     from hindsight_api.engine.retain.fact_extraction import extract_facts_from_text
 
@@ -626,9 +898,9 @@ async def test_retry_budget_always_performs_initial_extraction_request(
     assert llm.call.call_count == 1
     assert len(facts) == 1
     assert "Alice visited Paris" in facts[0].fact
-    # The RAW budget reaches the provider — not the outer attempt count — so the
-    # provider stays the single retry owner (0 => gateway owns transport retries).
-    assert llm.call.call_args.kwargs["max_retries"] == expected_forwarded_retries
+    # No per-call budget is forwarded — neither the raw budget nor the outer attempt
+    # count — so the provider's configured default stays the single retry owner.
+    assert "max_retries" not in llm.call.call_args.kwargs
 
 
 @pytest.mark.asyncio
@@ -653,7 +925,7 @@ async def test_malformed_response_still_attempts_then_fails_loudly(retain_config
     config = retain_config(retain_budget)
     llm = _make_recording_llm(["not a dict"])
 
-    with pytest.raises(RuntimeError, match="non-dict JSON") as exc:
+    with pytest.raises(RuntimeError, match="no top-level .facts. list") as exc:
         await extract_facts_from_text(
             text="Alice visited Paris in 2023.",
             event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
@@ -665,3 +937,198 @@ async def test_malformed_response_still_attempts_then_fails_loudly(retain_config
 
     assert llm.call.call_count == expected_calls
     assert "after 0 attempts" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_retain_through_chain_uses_each_members_own_retry_budget(retain_config):
+    """Retain must not flatten a chain's per-member retry budgets.
+
+    The production shape: a saturated local primary with no retries fails over
+    at once to a remote terminal member that keeps a budget of its own. If retain
+    forwarded its operation budget per call, it would win over both members'
+    defaults and the terminal member would get 0 retries too.
+    """
+    from hindsight_api.config import LLMStrategyConfig
+    from hindsight_api.engine.llm_wrapper import LLMProvider
+    from hindsight_api.engine.multi_llm import MultiLLMProvider
+    from hindsight_api.engine.retain.fact_extraction import extract_facts_from_text
+
+    config = retain_config("0")
+    primary = LLMProvider(provider="mock", api_key="", base_url="", model="local", max_retries=0)
+    terminal = LLMProvider(provider="mock", api_key="", base_url="", model="remote", max_retries=2)
+    primary._provider_impl.call = AsyncMock(side_effect=RuntimeError("503 saturated"))
+    terminal._provider_impl.call = AsyncMock(
+        return_value=LLMCallResult(content=_VALID_EXTRACTION_RESPONSE, usage=TokenUsage())
+    )
+    chain = MultiLLMProvider([primary, terminal], LLMStrategyConfig(mode="failover"))
+
+    facts, _chunks, _usage = await extract_facts_from_text(
+        text="Alice visited Paris in 2023.",
+        event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+        llm_config=chain,
+        agent_name="test-agent",
+        config=config,
+        context="",
+    )
+
+    assert len(facts) == 1
+    assert primary._provider_impl.call.call_args.kwargs["max_retries"] == 0
+    assert terminal._provider_impl.call.call_args.kwargs["max_retries"] == 2
+
+
+def _vendor_schema_fact(index: int) -> dict:
+    """A fact in the shape #5280's relay-served model invented: subject/predicate/object."""
+    return {"type": "action", "subject": "Alice", "predicate": "visited", "object": f"Paris {index}"}
+
+
+@pytest.mark.asyncio
+async def test_drifted_keys_are_named_back_to_the_model_on_retry():
+    """Issue #5280.
+
+    A model answering in its own schema keeps answering in it: the shape is stable
+    across attempts, so a bare re-ask cannot converge. Each retry must carry a
+    corrective user turn naming the keys the model used and the keys the schema
+    requires — and it must be a USER turn, because the endpoints that silently drop
+    ``response_format`` also drop or truncate the system message, so nothing added
+    to the system prompt would reach the model.
+
+    The first request must NOT carry it: the correction costs input tokens, and the
+    happy path must pay nothing.
+    """
+    from hindsight_api.engine.retain.fact_extraction import (
+        FactExtractionResponseNoCausal,
+        _extract_facts_from_chunk,
+    )
+
+    config = _make_config(llm_max_retries=1, retain_llm_max_retries=None)
+    llm_config = _make_llm_config(mock_response={"facts": [_vendor_schema_fact(1), _vendor_schema_fact(2)]})
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=FactExtractionResponseNoCausal),
+    ):
+        with pytest.raises(RuntimeError) as excinfo:
+            await _extract_facts_from_chunk(
+                chunk="Alice visited Paris in 2023.",
+                chunk_index=0,
+                total_chunks=1,
+                event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+                context="travel notes",
+                llm_config=llm_config,
+                config=config,
+                agent_name="test-agent",
+            )
+
+    assert llm_config.call.call_count == 2
+
+    def user_turns(call):
+        return [m for m in call.kwargs["messages"] if m["role"] == "user"]
+
+    # First attempt: just the chunk. No correction, no extra tokens.
+    assert len(user_turns(llm_config.call.call_args_list[0])) == 1
+
+    # Retry: the chunk plus one corrective user turn, naming both key sets.
+    retry_users = user_turns(llm_config.call.call_args_list[1])
+    assert len(retry_users) == 2
+    correction = retry_users[1]["content"]
+    for used in ("subject", "predicate", "object"):
+        assert used in correction
+    for required in ("what", "when", "where", "who", "why"):
+        assert required in correction
+    # It must not land in the system turn, which the offending endpoints drop.
+    systems = [m for m in llm_config.call.call_args_list[1].kwargs["messages"] if m["role"] == "system"]
+    assert all("subject" not in m["content"] for m in systems)
+
+    # And the final error names the offending shape, not just the absent field.
+    detail = str(excinfo.value)
+    assert "subject, predicate, object, type" in detail or "object, predicate, subject, type" in detail
+    assert "what" in detail
+
+
+@pytest.mark.asyncio
+async def test_retry_names_only_the_unread_fact_and_its_foreign_key():
+    """Issue #7306: two of three facts were fine, the third said "was" for "what".
+
+    The re-ask must say one fact could not be read and name only "was" — not tell the
+    model every fact was wrong, nor list the valid keys it used as mistakes.
+    """
+    from hindsight_api.engine.retain.fact_extraction import (
+        FactExtractionResponseNoCausal,
+        _extract_facts_from_chunk,
+    )
+
+    def fact(text_key: str, text: str) -> dict:
+        return {
+            text_key: text,
+            "when": "N/A",
+            "where": "N/A",
+            "who": "Alice",
+            "why": "N/A",
+            "fact_type": "world",
+            "fact_kind": "conversation",
+        }
+
+    reply = {
+        "facts": [fact("what", "Alice likes tea"), fact("what", "Alice lives in Oslo"), fact("was", "Alice is 40")]
+    }
+    llm_config = _make_llm_config(mock_response=reply)
+
+    with patch(
+        "hindsight_api.engine.retain.fact_extraction._build_extraction_prompt_and_schema",
+        return_value=ExtractionPrompt(system_prompt="system prompt", response_schema=FactExtractionResponseNoCausal),
+    ):
+        await _extract_facts_from_chunk(
+            chunk="Alice likes tea, lives in Oslo and is 40.",
+            chunk_index=0,
+            total_chunks=1,
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            context="",
+            llm_config=llm_config,
+            config=_make_config(llm_max_retries=1, retain_llm_max_retries=None),
+            agent_name="test-agent",
+        )
+
+    correction = llm_config.call.call_args_list[1].kwargs["messages"][-1]["content"]
+    assert "1 of the 3 facts" in correction
+    assert "Keys you used that are not in the schema: was\n" in correction
+
+
+def _json_error_for(text: str) -> json.JSONDecodeError:
+    """The exact error a provider raises after failing to parse ``text``."""
+    try:
+        json.loads(text)
+    except json.JSONDecodeError as e:
+        return e
+    raise AssertionError(f"{text!r} parsed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "I cannot help with that.",
+        # #5516 once counted "no facts" prose as zero facts (#5443), but the same
+        # wording also covers a fault in disguise (#5565), so prose always fails.
+        "No extractable facts were found in the provided chunk.",
+        "no facts could be extracted due to an error",
+        "Rate limited, nothing to extract right now.",
+        # Truncated JSON mentions no facts in prose; it is a real failure.
+        '{"facts": [{"what": "no facts',
+    ],
+)
+async def test_non_json_replies_fail_the_retain(retain_config, reply):
+    """A reply that is not JSON always fails the chunk; only JSON says "zero facts"."""
+    from hindsight_api.engine.retain.fact_extraction import extract_facts_from_text
+
+    llm = _make_recording_llm({})
+    llm.call = AsyncMock(side_effect=_json_error_for(reply))
+
+    with pytest.raises(RuntimeError, match="Fact extraction failed: 1/1 chunks failed"):
+        await extract_facts_from_text(
+            text="Alice visited Paris in 2023.",
+            event_date=datetime(2023, 1, 1, tzinfo=timezone.utc),
+            llm_config=llm,
+            agent_name="test-agent",
+            config=retain_config("0"),
+            context="",
+        )

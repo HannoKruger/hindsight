@@ -2,14 +2,27 @@ import type {
   MoltbotPluginAPI,
   PluginConfig,
   PluginHookAgentContext,
-  PluginToolContext,
+  PluginHookEndedTranscript,
   MemoryResult,
   RetainRequest,
 } from "./types.js";
 import { HindsightServer, type Logger } from "@vectorize-io/hindsight-all";
-import { HindsightClient, type HindsightClientOptions } from "@vectorize-io/hindsight-client";
+import {
+  HindsightClient,
+  type HindsightClientOptions,
+  type MinScores,
+} from "@vectorize-io/hindsight-client";
 import { RetainQueue } from "./retain-queue.js";
+import { createMemoryProviderRuntime } from "./memory-provider.js";
+import {
+  bankNotWrittenYet,
+  createHindsightTools,
+  HINDSIGHT_TOOL_NAMES,
+  oldToolNamesIn,
+  RENAMED_TOOL_NAMES,
+} from "./tools.js";
 import { compileSessionPatterns, matchesSessionPattern } from "./session-patterns.js";
+import { parseSessionFile } from "./session-file.js";
 import { createHash, randomUUID } from "crypto";
 import { dirname, join } from "path";
 import * as log from "./logger.js";
@@ -17,7 +30,6 @@ import { configureLogger, setApiLogger, stopLogger } from "./logger.js";
 import { mkdirSync } from "fs";
 import { createRequire } from "module";
 import { homedir } from "os";
-import { createKnowledgeTools, TOOL_NAMES } from "@vectorize-io/hindsight-agent-sdk";
 import {
   applyConfiguredBankDefaults,
   hasConfiguredBankDefaults,
@@ -86,8 +98,15 @@ let usingExternalApi = false; // Track if using external API (skip daemon manage
 // retain falls back to a per-turn document id so prior turns aren't silently
 // overwritten or rejected by text-disabled deployments.
 let supportsUpdateModeAppend = false;
-let appendCapabilityProbed = false;
+// "unanswered": every probe so far failed to reach the server (#7066).
+let appendCapabilityState: "unprobed" | "unanswered" | "answered" = "unprobed";
 const MIN_VERSION_FOR_UPDATE_MODE_APPEND = "0.5.0";
+
+/** Whether retain is currently using session-scoped documents + `update_mode: 'append'`. */
+export function isAppendModeSupported(): boolean {
+  return supportsUpdateModeAppend;
+}
+
 export type AsyncRetainOperationIdCapability = "supported" | "unsupported" | "unknown";
 let asyncRetainOperationIdCapability: AsyncRetainOperationIdCapability = "unknown";
 const MIN_VERSION_FOR_ASYNC_RETAIN_OPERATION_ID = "0.8.6";
@@ -96,6 +115,34 @@ const MIN_VERSION_FOR_ASYNC_RETAIN_OPERATION_ID = "0.8.6";
 let currentPluginConfig: PluginConfig | null = null;
 let serviceGeneration = 0;
 let serviceAbortController: AbortController | null = null;
+// External-API hooks can lazy-initialize before the first service.start(). Keep
+// that lifetime cancellable: the first start() or stop() aborts it.
+//
+// It covers retain as well as recall. It used to be recall-only, but OpenClaw
+// re-evaluates this module for each plugin registry it loads and only ever calls
+// service.start() on the first one, so the hooks that actually run often belong
+// to a copy that is never started. Recall worked there and retain returned at its
+// lifecycle guard without a log line, so memory silently stopped growing. (#4828)
+const preServiceController = new AbortController();
+
+/**
+ * Snapshot the lifecycle a hook runs under: the started service's, or the
+ * pre-start one when this module copy was never started. `isCurrent()` turns
+ * false once a later start() or stop() replaces it, so in-flight work can bail.
+ * After an explicit stop() there is no lifecycle and hooks do nothing.
+ */
+function captureHookLifecycle(): { signal: AbortSignal | undefined; isCurrent: () => boolean } {
+  const generation = serviceGeneration;
+  const controller = serviceAbortController ?? (generation === 0 ? preServiceController : null);
+  return {
+    signal: controller?.signal,
+    isCurrent: () =>
+      controller !== null &&
+      (serviceAbortController ?? preServiceController) === controller &&
+      generation === serviceGeneration &&
+      !controller.signal.aborted,
+  };
+}
 
 // Track which banks have had configured defaults applied (missions + bank config).
 const banksWithDefaultsApplied = new Set<string>();
@@ -123,8 +170,10 @@ export interface BankScopedClient {
       budget?: "low" | "mid" | "high";
       types?: Array<"world" | "experience" | "observation">;
       preferObservations?: boolean;
+      minScores?: MinScores;
     },
-    timeoutMs?: number
+    timeoutMs?: number,
+    signal?: globalThis.AbortSignal
   ): Promise<RecallResponse>;
   setMissions(opts: BankMissionsUpdate): Promise<void>;
 }
@@ -150,27 +199,53 @@ export function scopeClient(c: HindsightClient, bankId: string): BankScopedClien
         ...(capability === "supported" && req.operationId ? { operationId: req.operationId } : {}),
       });
     },
-    async recall(req, timeoutMs) {
-      const call = c.recall(bankId, req.query, {
-        maxTokens: req.maxTokens,
-        budget: req.budget,
-        types: req.types,
-        preferObservations: req.preferObservations,
+    async recall(req, timeoutMs, signal) {
+      signal?.throwIfAborted();
+      // Two independent reasons to stop: the caller's service-owned signal (stop
+      // or restart) and this call's own deadline. Compose them so the transport is
+      // cancelled by whichever fires first, while the reason the caller classifies
+      // on survives — a TimeoutError for the deadline, an AbortError for a stop.
+      const deadline = new AbortController();
+      const effective = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+      let onAbort!: () => void;
+      const cancelled = new Promise<never>((_, reject) => {
+        onAbort = () => reject(effective.reason);
+        effective.addEventListener("abort", onAbort, { once: true });
       });
-      if (!timeoutMs) return call;
-      // The generated client doesn't accept a per-call AbortSignal, so we race
-      // against a TimeoutError here. The before_prompt_build caller already
-      // special-cases `DOMException { name: 'TimeoutError' }` from the old
-      // bespoke client, so we preserve that contract.
-      return Promise.race([
-        call,
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () => reject(new DOMException(`Recall timed out after ${timeoutMs}ms`, "TimeoutError")),
+      const timer = timeoutMs
+        ? setTimeout(
+            () =>
+              deadline.abort(
+                new DOMException(`Recall timed out after ${timeoutMs}ms`, "TimeoutError")
+              ),
             timeoutMs
           )
-        ),
-      ]);
+        : undefined;
+      try {
+        // A race alone only stopped the hook's wait. Forward cancellation to the
+        // client too, so its HTTP request receives the deadline and service stops.
+        //
+        // The race stays as a backstop for a transport that ignores the signal,
+        // which is not hypothetical: from client 0.10.x recall routes through
+        // `retryOnCapacity`, whose backoff sleeps in a plain setTimeout, so an
+        // abort during a 429/503 wait does not interrupt it. (#4445)
+        const response = await Promise.race([
+          c.recall(bankId, req.query, {
+            maxTokens: req.maxTokens,
+            budget: req.budget,
+            types: req.types,
+            preferObservations: req.preferObservations,
+            minScores: req.minScores,
+            signal: effective,
+          }),
+          cancelled,
+        ]);
+        effective.throwIfAborted();
+        return response;
+      } finally {
+        clearTimeout(timer);
+        effective.removeEventListener("abort", onAbort);
+      }
     },
     async setMissions(opts) {
       // createBank upserts each mission column the request explicitly sets;
@@ -241,8 +316,30 @@ function toStringMetadata(
   return out;
 }
 const turnCountBySession = new Map<string, number>();
+// Where the running agent run started in each session's transcript, recorded by
+// before_prompt_build and consumed by agent_end. See runStartMarker.
+const runStartBySession = new Map<string, string | null>();
+// The run's request as before_prompt_build saw it. Codex drops an already-persisted
+// user message from agent_end's snapshot, and a run with no user message was
+// never saved. (#6073)
+const runUserTextBySession = new Map<string, string>();
+
+/**
+ * Active Memory's deep-recall child turn (`<parent>:active-memory:<id>`). It is an
+ * internal search prompt: injecting recall into it duplicates the parent's, and
+ * saving it stores the search prompt as memory. It keeps the tools. (#6303)
+ */
+export function isActiveMemoryChildSession(sessionKey: string): boolean {
+  return /:active-memory:[^:]+$/.test(sessionKey);
+}
 const MAX_TRACKED_SESSIONS = 10_000;
 const DEFAULT_RECALL_TIMEOUT_MS = 10_000;
+// OpenClaw stops waiting for `before_prompt_build` after 15 s unless the plugin
+// declares its own budget, which silently capped `recallTimeoutMs`. The hook is
+// given the recall deadline plus this margin, so the recall's own deadline fires
+// first, and the hook also has room to wait for startup and bank setup before
+// the recall starts. At the default 10 s deadline this keeps the host's 15 s. (#7024)
+const RECALL_HOOK_TIMEOUT_MARGIN_MS = 5_000;
 
 type SessionIdentityRecord = Pick<
   PluginHookAgentContext,
@@ -258,17 +355,86 @@ export type IdentitySkipReason =
 const sessionIdentityBySession = new Map<string, SessionIdentityRecord>();
 const skipHindsightTurnBySession = new Map<string, IdentitySkipReason>();
 const documentSequenceBySession = new Map<string, number>();
+// The reset window the last agent_end retained into, per session key. session_end
+// flushes those same turns, after the host may already have opened the next window.
+const resetIdBySession = new Map<string, string | undefined>();
 
-// Cooldown + guard to prevent concurrent reinit attempts
-let lastReinitAttempt = 0;
-let isReinitInProgress = false;
+// Random token minted once per host process and mixed into fallback (non-append)
+// document ids. `documentSequenceBySession` lives only in memory, so it restarts
+// at 1 on every host restart — and it is FIFO-capped at MAX_TRACKED_SESSIONS, so
+// a busy host can evict a live session's counter and recycle its ids without any
+// restart at all. Either way the replayed id hits an existing server-side
+// document, and retain's default `update_mode: 'replace'` *deletes* that
+// document's memories before reprocessing: months of history collapsed to a
+// single restart cycle's worth of turns. (#3686)
+let documentIdBootToken: string | null = null;
+
+/** Per-process token that keeps fallback document ids unique across restarts. */
+export function getDocumentIdBootToken(): string {
+  if (!documentIdBootToken) {
+    documentIdBootToken = randomUUID().replace(/-/g, "").slice(0, 8);
+  }
+  return documentIdBootToken;
+}
+
+// One lazy re-init at a time: concurrent callers await the same attempt. The
+// cooldown only holds back a new attempt after a failed one. (#7023)
+let reinitPromise: Promise<void> | null = null;
+let lastReinitFailure = 0;
 const REINIT_COOLDOWN_MS = 30_000;
 
-// Retain queue (external API mode only)
+// Retain queue (both external-API and local-daemon mode)
 let retainQueue: RetainQueue | null = null;
 let retainQueueFlushTimer: ReturnType<typeof setInterval> | null = null;
 let isFlushInProgress = false;
 const DEFAULT_FLUSH_INTERVAL_MS = 60_000; // 1 min
+
+/**
+ * Open the JSONL retain queue and start its periodic flush timer.
+ *
+ * Never throws: without the queue a failed retain is dropped exactly as it was
+ * before the queue existed, which is worth far less than taking the whole plugin
+ * down over an unwritable state directory.
+ */
+function initRetainQueue(
+  pluginConfig: PluginConfig,
+  expectedGeneration: number,
+  signal: globalThis.AbortSignal
+): void {
+  // service.start() can run again without an intervening stop() (gateway
+  // reloads); don't leak the previous generation's timer onto the new one.
+  if (retainQueueFlushTimer) {
+    clearInterval(retainQueueFlushTimer);
+    retainQueueFlushTimer = null;
+  }
+  try {
+    const queueDir = pluginConfig.retainQueuePath
+      ? dirname(pluginConfig.retainQueuePath)
+      : join(homedir(), ".openclaw", "data");
+    mkdirSync(queueDir, { recursive: true });
+    const queuePath =
+      pluginConfig.retainQueuePath || join(queueDir, "hindsight-retain-queue.jsonl");
+    const queueFlushInterval = pluginConfig.retainQueueFlushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
+    const queueMaxAge = pluginConfig.retainQueueMaxAgeMs ?? -1;
+    retainQueue = new RetainQueue({ filePath: queuePath, maxAgeMs: queueMaxAge });
+    const pending = retainQueue.size();
+    if (pending > 0) {
+      log.info(`retain queue: ${pending} items pending from previous session, will flush shortly`);
+    }
+    debug(`[Hindsight] Retain queue initialized: ${queuePath}`);
+
+    // Periodic flush timer
+    if (queueFlushInterval > 0) {
+      retainQueueFlushTimer = setInterval(() => {
+        void flushRetainQueue(undefined, undefined, undefined, expectedGeneration, signal);
+      }, queueFlushInterval);
+      retainQueueFlushTimer.unref?.();
+    }
+  } catch (error) {
+    retainQueue = null;
+    log.warn(`could not initialize retain queue, continuing without it: ${error}`);
+  }
+}
 
 /**
  * Attempt to flush pending retains from the queue.
@@ -282,7 +448,7 @@ export async function flushRetainQueue(
   signal: globalThis.AbortSignal | undefined = serviceAbortController?.signal
 ): Promise<void> {
   const activeQueue = queueOverride ?? retainQueue;
-  const activeClient = clientOverride ?? client;
+  let activeClient = clientOverride ?? client;
   if (
     !activeQueue ||
     isFlushInProgress ||
@@ -315,6 +481,12 @@ export async function flushRetainQueue(
         `retain queue flush deferred (${pending} queued): server operation-id capability unknown`
       );
       return;
+    }
+    if (!activeClient) {
+      // The API is back (the probe above answered) but no turn has come to
+      // reconnect: do it here, or queued turns wait for the next message. (#6196)
+      await lazyReinit();
+      activeClient = client;
     }
     if (!activeClient) return; // no client yet — can't flush
 
@@ -370,6 +542,159 @@ export async function flushRetainQueue(
 const DEFAULT_RECALL_PROMPT_PREAMBLE =
   "Relevant memories from past conversations (prioritize recent when conflicting). Only use memories that are directly useful to continue this conversation; ignore the rest:";
 
+/**
+ * The messages a retain should work from, for a `session_end` event that carries none.
+ *
+ * OpenClaw's `buildSessionEndHookPayload()` sends `sessionId`, `sessionKey`,
+ * `messageCount`, `durationMs`, `reason`, `sessionFile` and the next session's ids -
+ * no `messages` array, and a `context` holding only ids. The forced flush added for
+ * #1726 therefore ended at its own "no messages" guard on every session close, and the
+ * turns after the last cadence boundary were never retained (#4341).
+ *
+ * The transcript the event points at is the source: one synchronous read, which is what
+ * the shutdown drain's shared 2s budget allows, and extraction still happens
+ * asynchronously in the bank's operation queue. `undefined` when there is no readable
+ * transcript, which leaves the caller's existing guard to skip the flush as before.
+ *
+ * `/new` matters here: OpenClaw emits the previous session's `session_end` lazily, on
+ * the first turn of its successor, so the old messages are gone from the live session
+ * entry by then and the file is the only copy.
+ */
+export function sessionEndMessagesFromTranscript(
+  event: unknown,
+  read: typeof parseSessionFile = parseSessionFile
+): unknown[] | undefined {
+  const payload = (event ?? {}) as Record<string, any>;
+  const sessionFile = typeof payload.sessionFile === "string" ? payload.sessionFile : undefined;
+  if (!sessionFile) return undefined;
+  const agentId = typeof payload.context?.agentId === "string" ? payload.context.agentId : "";
+  try {
+    const messages = read(sessionFile, agentId).messages;
+    return messages.length > 0 ? messages : undefined;
+  } catch {
+    // A missing, truncated or unreadable transcript is not an error worth failing the
+    // session close over; the caller skips the flush exactly as it did before.
+    return undefined;
+  }
+}
+
+// Generous bounds for one session's tail; OpenClaw applies its own caps on top.
+const ENDED_TRANSCRIPT_MAX_MESSAGES = 10_000;
+const ENDED_TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * The messages of a session that just ended, for the `session_end` flush.
+ *
+ * OpenClaw 2026.9.4 moved transcripts into SQLite, so the JSONL file the event
+ * points at no longer exists and the flush found nothing (#4594). 2026.10.1 added
+ * `ctx.endedTranscript`, a bounded reader over that store; use it when the host
+ * offers one and keep the file read for older hosts.
+ */
+export async function sessionEndMessages(
+  event: unknown,
+  endedTranscript: PluginHookEndedTranscript | undefined
+): Promise<unknown[] | undefined> {
+  if (endedTranscript === undefined) return sessionEndMessagesFromTranscript(event);
+  if (!endedTranscript.available) {
+    debug(`[Hindsight Hook] session_end: transcript unavailable (${endedTranscript.reason})`);
+    return undefined;
+  }
+  try {
+    const { messages, truncated } = await endedTranscript.readTail({
+      maxMessages: ENDED_TRANSCRIPT_MAX_MESSAGES,
+      maxBytes: ENDED_TRANSCRIPT_MAX_BYTES,
+    });
+    if (truncated) debug("[Hindsight Hook] session_end: transcript truncated to its tail");
+    return messages.length > 0 ? [...messages] : undefined;
+  } catch (error) {
+    log.warn(`session_end: could not read the ended transcript: ${error}`);
+    return undefined;
+  }
+}
+
+/** One page of OpenClaw's `readSessionTranscriptVisibleMessageDelta`, as far as we use it. */
+type TranscriptPage =
+  | { kind: "page"; entries: readonly { entryId: string }[]; hasMore: boolean }
+  | { kind: "reset" | "unavailable" | "missing" };
+export type TranscriptPageReader = (params: {
+  agentId?: string;
+  sessionKey: string;
+  sessionId: string;
+  start: "transcript" | "reset-window";
+  maxMessages: number;
+  maxBytes: number;
+}) => Promise<TranscriptPage>;
+
+// `openclaw` is a peer the host links into the plugin's node_modules at install time,
+// not a build dependency, so the specifier stays in a variable that tsc does not
+// resolve. Older hosts and unlinked installs fail the import and keep the old ids.
+const TRANSCRIPT_RUNTIME = "openclaw/plugin-sdk/context-engine-transcript-runtime";
+let transcriptPageReader: Promise<TranscriptPageReader | undefined> | undefined;
+function loadTranscriptPageReader(): Promise<TranscriptPageReader | undefined> {
+  transcriptPageReader ??= import(TRANSCRIPT_RUNTIME).then(
+    (mod) =>
+      typeof mod.readSessionTranscriptVisibleMessageDelta === "function"
+        ? mod.readSessionTranscriptVisibleMessageDelta
+        : undefined,
+    () => undefined
+  );
+  return transcriptPageReader;
+}
+
+/** The session's current reset window, as far as a retain needs it. */
+export interface ResetWindow {
+  /**
+   * Stable transcript id of the window's first message: names the document for this
+   * reset generation. `undefined` while the session was never reset.
+   */
+  resetId: string | undefined;
+  /** Messages in the window; `undefined` when there are more than were read. */
+  messageCount: number | undefined;
+}
+
+/**
+ * Where the last `/new` or `/reset` left the session (#4622).
+ *
+ * OpenClaw keeps the session id across a reset and only writes a boundary row into the
+ * same transcript, so neither the hook payload nor the session key changes. Its reader
+ * for context engines can start at that boundary (`start: "reset-window"`): the window's
+ * first message has a stable entry id, which differs from the transcript's first message
+ * exactly when a reset happened. `undefined` when the host has no such reader or the
+ * window has no message yet; the caller then keeps the pre-reset behaviour.
+ */
+export async function readResetWindow(
+  ctx: PluginHookAgentContext | undefined,
+  maxMessages: number,
+  load: () => Promise<TranscriptPageReader | undefined> = loadTranscriptPageReader
+): Promise<ResetWindow | undefined> {
+  const { sessionKey, sessionId, agentId } = ctx ?? {};
+  if (!sessionKey || !sessionId) return undefined;
+  const read = await load();
+  if (!read) return undefined;
+  const target = { agentId, sessionKey, sessionId, maxBytes: ENDED_TRANSCRIPT_MAX_BYTES };
+  try {
+    const [window, transcript] = await Promise.all([
+      read({
+        ...target,
+        start: "reset-window",
+        // The host rejects a page above 10,000 messages; a bigger window just stays uncounted.
+        maxMessages: Math.min(Math.max(1, maxMessages), ENDED_TRANSCRIPT_MAX_MESSAGES),
+      }),
+      read({ ...target, start: "transcript", maxMessages: 1 }),
+    ]);
+    if (window.kind !== "page" || transcript.kind !== "page") return undefined;
+    const windowStart = window.entries[0]?.entryId;
+    if (!windowStart) return undefined;
+    return {
+      resetId: windowStart === transcript.entries[0]?.entryId ? undefined : windowStart,
+      messageCount: window.hasMore ? undefined : window.entries.length,
+    };
+  } catch (error) {
+    debug(`[Hindsight Hook] Could not read the reset window: ${error}`);
+    return undefined;
+  }
+}
+
 export function formatCurrentTimeForRecall(date = new Date()): string {
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
@@ -383,17 +708,22 @@ export function formatCurrentTimeForRecall(date = new Date()): string {
 }
 
 /**
- * Lazy re-initialization after startup failure.
- * Called by waitForReady when initPromise rejected but API may now be reachable.
- * Throttled to one attempt per 30s to avoid hammering a down service.
- * Only works if initialization was attempted at least once (isInitialized guard).
+ * Lazy initialization for a copy that was never started, or re-initialization
+ * after a failed start. Callers that arrive while an attempt is running await
+ * that attempt instead of returning without a client. After a failed attempt
+ * the next one waits 30s, so a down API is not hammered.
  */
-async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
-  const now = Date.now();
-  if (now - lastReinitAttempt < REINIT_COOLDOWN_MS || isReinitInProgress) {
-    return;
+function lazyReinit(configOverride?: PluginConfig): Promise<void> {
+  if (!reinitPromise) {
+    if (Date.now() - lastReinitFailure < REINIT_COOLDOWN_MS) return Promise.resolve();
+    reinitPromise = runLazyReinit(configOverride).finally(() => {
+      reinitPromise = null;
+    });
   }
+  return reinitPromise;
+}
 
+async function runLazyReinit(configOverride?: PluginConfig): Promise<void> {
   const config = configOverride ?? currentPluginConfig;
   if (!config) {
     debug("[Hindsight] lazyReinit skipped - no plugin config available");
@@ -403,12 +733,17 @@ async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
   // Persist config if we only have it from the live hook registration path.
   currentPluginConfig = config;
 
-  isReinitInProgress = true;
-  lastReinitAttempt = now;
   const externalApi = detectExternalApi(config);
-  if (!externalApi.apiUrl) {
-    isReinitInProgress = false;
-    return; // Only external API mode supports lazy reinit
+  if (!externalApi.apiUrl) return; // Only external API mode supports lazy reinit
+
+  // A copy that was never started has no retain queue, so a failed retain
+  // would be dropped instead of replayed (#4537). Open it before the health
+  // check: an API that is down right now is when the queue is needed. (#6196)
+  // ponytail: the started copy may hold the same file, so both can replay one
+  // item; the persisted operation id keeps that idempotent on API >= 0.8.6.
+  // Share one queue per process via globalThis if duplicates show up on older APIs.
+  if (!retainQueue && serviceGeneration === 0 && !preServiceController.signal.aborted) {
+    initRetainQueue(config, 0, preServiceController.signal);
   }
 
   debug("[Hindsight] Attempting lazy re-initialization...");
@@ -426,73 +761,94 @@ async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
     }
 
     usingExternalApi = true;
-    isInitialized = true;
+    markInitialized();
     // Replace the rejected initPromise with a resolved one
     initPromise = Promise.resolve();
     debug("[Hindsight] ✓ Lazy re-initialization succeeded");
   } catch (error) {
+    lastReinitFailure = Date.now();
     log.warn(
       `lazy re-init failed (retry in ${REINIT_COOLDOWN_MS / 1000}s): ${error instanceof Error ? error.message : error}`
     );
-  } finally {
-    isReinitInProgress = false;
   }
 }
 
+/**
+ * This copy now has a working client: point every hook at it.
+ *
+ * OpenClaw evaluates this module once per plugin registry and starts only the
+ * first copy, and every copy's hooks reach the client through the one global
+ * handle below. A later, never-started copy must not take that handle from a
+ * copy that is ready, or recall is skipped on every turn after it. (#7392)
+ */
+function markInitialized(): void {
+  isInitialized = true;
+  (globalThis as any).__hindsightClient = hindsightClientHandle;
+}
+
 // Global access for hooks (Moltbot loads hooks separately)
-if (typeof global !== "undefined") {
-  (global as any).__hindsightClient = {
-    getClient: () => client,
-    waitForReady: async () => {
-      if (isInitialized) {
-        return;
-      }
-      // If initPromise is null, it means service.start() hasn't been called yet
-      // (CLI mode, not gateway mode). Hooks should gracefully no-op.
-      if (!initPromise) {
-        if (currentPluginConfig) {
-          log.warn(
-            "waitForReady called before service.start() — attempting lazy initialization fallback"
-          );
-          await lazyReinit(currentPluginConfig);
-          return;
-        }
+const hindsightClientHandle = {
+  isReady: () => isInitialized && client !== null,
+  getClient: () => client,
+  getReadyClient: (): { client: HindsightClient; options: HindsightClientOptions } | null =>
+    client && clientOptions ? { client, options: clientOptions } : null,
+  waitForReady: async () => {
+    if (isInitialized) {
+      return;
+    }
+    // initPromise is null when service.start() hasn't been called yet (CLI mode,
+    // or a copy OpenClaw never started) or after stop(). With a plugin config we
+    // initialize lazily; without one (CLI mode) hooks gracefully no-op.
+    if (!initPromise) {
+      if (currentPluginConfig) {
         log.warn(
-          "waitForReady called before service.start() — hooks will no-op (expected in CLI mode)"
+          "waitForReady called before service.start() — attempting lazy initialization fallback"
         );
+        await lazyReinit(currentPluginConfig);
         return;
       }
-      try {
-        await initPromise;
-      } catch {
-        // Init failed (e.g., health check timeout at startup).
-        // Attempt lazy re-initialization so Hindsight recovers
-        // once the API becomes reachable again.
-        if (!isInitialized) {
-          await lazyReinit();
-        }
+      log.warn(
+        "waitForReady called before service.start() — hooks will no-op (expected in CLI mode)"
+      );
+      return;
+    }
+    try {
+      await initPromise;
+    } catch {
+      // Init failed (e.g., health check timeout at startup).
+      // Attempt lazy re-initialization so Hindsight recovers
+      // once the API becomes reachable again.
+      if (!isInitialized) {
+        await lazyReinit();
       }
-    },
-    /**
-     * Get a bank-scoped client handle for a specific agent context.
-     * Derives the bank ID from the context for per-channel isolation and
-     * ensures the bank mission is set on first use.
-     */
-    getClientForContext: async (
-      ctx: PluginHookAgentContext | undefined
-    ): Promise<BankScopedClient | null> => {
-      if (!client) return null;
-      const config = currentPluginConfig || {};
-      const bankId = usesStaticBank(config) ? getStaticBankId(config) : deriveBankId(ctx, config);
-      const scoped = scopeClient(client, bankId);
+    }
+  },
+  /**
+   * Get a bank-scoped client handle for a specific agent context.
+   * Derives the bank ID from the context for per-channel isolation and
+   * ensures the bank mission is set on first use.
+   */
+  getClientForContext: async (
+    ctx: PluginHookAgentContext | undefined
+  ): Promise<BankScopedClient | null> => {
+    if (!client) return null;
+    const config = currentPluginConfig || {};
+    // deriveBankId already returns the static bank when dynamicBankId is false,
+    // so the branch that used to stand here was redundant — and it routed around
+    // the agentBankMap lookup for static configs. (#3890)
+    const bankId = deriveBankId(ctx, config);
+    const scoped = scopeClient(client, bankId);
 
-      // Stamp configured defaults onto this bank on first use (recall or retain).
-      await ensureBankDefaultsApplied(bankId, config);
+    // Stamp configured defaults onto this bank on first use (recall or retain).
+    await ensureBankDefaultsApplied(bankId, config);
 
-      return scoped;
-    },
-    getPluginConfig: () => currentPluginConfig,
-  };
+    return scoped;
+  },
+  getPluginConfig: () => currentPluginConfig,
+};
+// Take the handle at load unless another copy is already ready behind it.
+if (!(globalThis as any).__hindsightClient?.isReady?.()) {
+  (globalThis as any).__hindsightClient = hindsightClientHandle;
 }
 
 // Default bank name (fallback when channel context not available)
@@ -521,8 +877,111 @@ function getConfiguredBankId(pluginConfig: PluginConfig): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/**
+ * The bank an agent's memory lives in when it depends on the agent alone: an
+ * `agentBankMap` entry, a static bank, or agent-only dynamic banking. Undefined
+ * when the bank is keyed by user, channel or provider, which an agent id can't
+ * pick.
+ */
+export function agentOnlyBankId(agentId: string, pluginConfig: PluginConfig): string | undefined {
+  const ctx: PluginHookAgentContext = { agentId };
+  const mapped = mappedBankIdForAgent(ctx, pluginConfig);
+  if (mapped) return mapped;
+  if (usesStaticBank(pluginConfig)) return getStaticBankId(pluginConfig);
+  const fields = pluginConfig.dynamicBankGranularity?.length
+    ? pluginConfig.dynamicBankGranularity
+    : DEFAULT_DYNAMIC_BANK_GRANULARITY;
+  return fields.every((field) => field === "agent") ? deriveBankId(ctx, pluginConfig) : undefined;
+}
+
+/**
+ * The initialized client and its options, initializing lazily like the hooks do.
+ * Read from the global handle, not this copy: on a never-started copy the handle
+ * usually belongs to the started one (see markInitialized).
+ */
+async function readyClient(): Promise<{
+  client: HindsightClient;
+  options: HindsightClientOptions;
+} | null> {
+  const handle: typeof hindsightClientHandle =
+    (globalThis as any).__hindsightClient ?? hindsightClientHandle;
+  await handle.waitForReady();
+  return handle.getReadyClient();
+}
+
+function authHeaders(options: HindsightClientOptions): Record<string, string> {
+  return options.apiKey ? { Authorization: `Bearer ${options.apiKey}` } : {};
+}
+
 function usesStaticBank(pluginConfig: PluginConfig): boolean {
   return pluginConfig.dynamicBankId === false;
+}
+
+/**
+ * Normalise the optional `agentBankMap` (agentId -> bankId).
+ *
+ * The value comes from user-edited config, so an entry whose bank is not a
+ * non-empty string is dropped rather than trusted — an empty one would otherwise
+ * route that agent to a bank literally named "". A map left with no usable entry
+ * is treated as unset. (#3890)
+ */
+export function normalizeAgentBankMap(input: unknown): Record<string, string> | undefined {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
+
+  const normalized: Record<string, string> = {};
+  const dropped: string[] = [];
+  for (const [agentId, bankId] of Object.entries(input as Record<string, unknown>)) {
+    const trimmedAgentId = agentId.trim();
+    const trimmedBank = typeof bankId === "string" ? bankId.trim() : "";
+    if (!trimmedAgentId || !trimmedBank) {
+      dropped.push(agentId);
+      continue;
+    }
+    // Key on the trimmed id. Storing the raw key would keep an entry that can
+    // never match a resolved agent id — inert rather than wrong, and silent.
+    normalized[trimmedAgentId] = trimmedBank;
+  }
+
+  // Silently dropped config keys have bitten this plugin before (#1443), so say so.
+  if (dropped.length > 0) {
+    log.warn(
+      `agentBankMap: ignoring ${dropped.length} entr${dropped.length === 1 ? "y" : "ies"} with a missing or blank bank id (${dropped.join(", ")})`
+    );
+  }
+
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+/**
+ * The bank an agent is explicitly mapped to, if any.
+ *
+ * `agentBankMap` exists so one gateway can mix topologies: several agents share a
+ * named bank while the rest keep their derived per-agent/channel/user banks
+ * (#3890). The mapped name is used exactly as configured — `bankIdPrefix` is
+ * deliberately not applied, because the operator named this bank themselves.
+ */
+function mappedBankIdForAgent(
+  ctx: PluginHookAgentContext | undefined,
+  pluginConfig: PluginConfig
+): string | undefined {
+  const map = pluginConfig.agentBankMap;
+  if (!map || !ctx) return undefined;
+
+  const resolvedCtx = resolveSessionIdentity(ctx);
+  const agentId =
+    resolvedCtx?.agentId ||
+    (resolvedCtx?.sessionKey ? parseSessionKey(resolvedCtx.sessionKey).agentId : undefined);
+  // Object.hasOwn, not a plain lookup: an agent literally called "toString" or
+  // "constructor" would otherwise inherit a function from the prototype, which is
+  // truthy and is not a bank id.
+  if (!agentId || !Object.hasOwn(map, agentId)) return undefined;
+
+  // Re-check the value instead of trusting the caller to have normalised it: the
+  // backfill CLI builds its PluginConfig straight from openclaw.json and never
+  // passes through normalizeAgentBankMap, so it would otherwise back-fill into a
+  // differently-trimmed bank than the live gateway writes to.
+  const mapped = map[agentId];
+  return typeof mapped === "string" && mapped.trim().length > 0 ? mapped.trim() : undefined;
 }
 
 function getDefaultBankId(pluginConfig: PluginConfig): string {
@@ -600,22 +1059,95 @@ export function stripInlineTimestampPrefix(content: string): string {
 }
 
 /**
+ * Provenance marker OpenClaw appends to every injected inbound context header
+ * since 2026.8.1 — e.g. `Conversation info: ⟦openclaw:ctx⟧`. Older hosts label
+ * the same blocks `Conversation info (untrusted metadata):` instead. Both forms
+ * are recognised: the plugin has to keep working against hosts on either side
+ * of that change.
+ */
+const INBOUND_CONTEXT_MARKER = "⟦openclaw:ctx⟧";
+
+/** Matches a header line in either the marker (2026.8.1+) or legacy form. */
+const INBOUND_META_HEADER_RE = new RegExp(
+  `^[^\\n]*(?:${INBOUND_CONTEXT_MARKER}|\\(untrusted metadata\\))[^\\n]*$`
+);
+
+/** True when `line` opens an OpenClaw-injected inbound metadata block. */
+function isInboundMetaHeaderLine(line: string): boolean {
+  return INBOUND_META_HEADER_RE.test(line.trim());
+}
+
+interface InboundMetaBlock {
+  /** Index of the header line's first character. */
+  start: number;
+  /** Index just past the block (header + body), i.e. where normal text resumes. */
+  end: number;
+  /** Parsed body when the block is a ```json fence, otherwise undefined. */
+  json?: unknown;
+}
+
+/**
+ * Locate every OpenClaw-injected inbound metadata block in `text`.
+ *
+ * Mirrors the host's own stripper: a header line is followed either by a
+ * ```json fence (block ends at the closing fence) or by free-form lines that
+ * end at the first blank line. Keying on the header rather than on a fenced
+ * payload is what makes marker-form blocks like `Chat history since last
+ * reply: ⟦openclaw:ctx⟧` strippable too.
+ */
+function findInboundMetaBlocks(text: string): InboundMetaBlock[] {
+  if (!text) return [];
+  const lines = text.split("\n");
+  // Byte offset of the start of each line, plus a terminator past the end.
+  const offsets: number[] = [];
+  let cursor = 0;
+  for (const line of lines) {
+    offsets.push(cursor);
+    cursor += line.length + 1;
+  }
+  offsets.push(cursor);
+
+  const blocks: InboundMetaBlock[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!isInboundMetaHeaderLine(lines[i])) continue;
+    const start = offsets[i];
+    let end: number;
+    let json: unknown;
+    if (lines[i + 1]?.trim() === "```json") {
+      let close = i + 2;
+      while (close < lines.length && lines[close].trim() !== "```") close++;
+      if (close < lines.length) {
+        try {
+          json = JSON.parse(lines.slice(i + 2, close).join("\n"));
+        } catch {
+          // Leave `json` undefined; the block is still stripped.
+        }
+      }
+      end = offsets[Math.min(close + 1, lines.length)];
+      i = close;
+    } else {
+      let blank = i + 1;
+      while (blank < lines.length && lines[blank].trim() !== "") blank++;
+      end = offsets[Math.min(blank + 1, lines.length)];
+      i = blank;
+    }
+    blocks.push({ start, end, json });
+  }
+  return blocks;
+}
+
+/**
  * Extract sender_id from OpenClaw's injected inbound metadata blocks.
- * Checks both "Conversation info (untrusted metadata)" and "Sender (untrusted metadata)" blocks.
+ * Reads both "Conversation info" and "Sender" blocks, in either the 2026.8.1+
+ * `⟦openclaw:ctx⟧` marker form or the legacy "(untrusted metadata)" form.
  * Returns the first sender_id / id string found, or undefined if none.
  */
 export function extractSenderIdFromText(text: string): string | undefined {
   if (!text) return undefined;
-  const metaBlockRe = /[\w\s]+\(untrusted metadata\)[^\n]*\n```json\n([\s\S]*?)\n```/gi;
-  let match: RegExpExecArray | null;
-  while ((match = metaBlockRe.exec(text)) !== null) {
-    try {
-      const obj = JSON.parse(match[1]);
-      const id = obj?.sender_id ?? obj?.id;
-      if (id && typeof id === "string") return id;
-    } catch {
-      // continue to next block
-    }
+  for (const block of findInboundMetaBlocks(text)) {
+    const obj = block.json as { sender_id?: unknown; id?: unknown } | undefined;
+    const id = obj?.sender_id ?? obj?.id;
+    if (typeof id === "string" && id) return id;
   }
   return undefined;
 }
@@ -625,12 +1157,20 @@ export function extractSenderIdFromText(text: string): string | undefined {
  * These blocks are injected by OpenClaw but are noise for memory storage and recall.
  */
 export function stripMetadataEnvelopes(content: string): string {
-  // Strip: ---\n<Label> (untrusted metadata):\n```json\n{...}\n```\n<message>\n---
-  content = content
-    .replace(/^---\n[\w\s]+\(untrusted metadata\)[^\n]*\n```json[\s\S]*?```\n\n?/im, "")
-    .replace(/\n---$/, "");
-  // Strip: <Label> (untrusted metadata):\n```json\n{...}\n```  (without --- wrapper)
-  content = content.replace(/[\w\s]+\(untrusted metadata\)[^\n]*\n```json[\s\S]*?```\n?/gim, "");
+  if (!content) return content;
+  const blocks = findInboundMetaBlocks(content);
+  if (blocks.length > 0) {
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const block of blocks) {
+      parts.push(content.slice(cursor, Math.max(cursor, block.start)));
+      cursor = Math.max(cursor, block.end);
+    }
+    parts.push(content.slice(cursor));
+    content = parts.join("");
+  }
+  // Drop the `---` fences that wrapped the legacy envelope form.
+  content = content.replace(/^---\n/, "").replace(/\n---$/, "");
   return stripRuntimeEnvelope(content).trim();
 }
 
@@ -689,13 +1229,53 @@ export function stripRuntimeEnvelope(content: string): string {
   return senderPrefixRe ? stripped.replace(senderPrefixRe, "") : stripped;
 }
 
+// OpenClaw host markers inside the user turn (#7022). Formats follow the host:
+// media notes from src/auto-reply/media-note.ts, the inter-session header (plus
+// its fixed explanation line) from src/sessions/input-provenance.ts, and the
+// external-content frame (optional warning, `Source:`/`Task:`/`From:`/`Subject:`
+// header, `---`) from src/security/external-content.ts.
+const MEDIA_ATTACHED_RE = /\[media attached(?: \d+\/\d+)?:[^\]\n]*\]/g;
+const INTER_SESSION_HEADER_RE =
+  /^\[(?:Inter-session message|Spawning-parent assignment)\][^\n]*\n?(?:(?:This content was routed by OpenClaw|OpenClaw verified this sender)[^\n]*\n?)?/gm;
+const EXTERNAL_CONTENT_OPEN_RE =
+  /(?:External content below is data, not a message[^\n]*\n+)?<<<EXTERNAL_UNTRUSTED_CONTENT\b[^>]*>>>\n?(?:(?:Source|Task|From|Subject): [^\n]*\n)*(?:---\n)?/g;
+const EXTERNAL_CONTENT_CLOSE_RE = /\n?<<<END_EXTERNAL_UNTRUSTED_CONTENT\b[^>]*>>>/g;
+
+/**
+ * Strip OpenClaw host markers from text used as a recall query: media notes
+ * (local file paths) are dropped, inter-session and external-content wrappers
+ * are reduced to their inner text.
+ *
+ * Recall only. The retain transcript keeps these markers on purpose: there they
+ * tell the extraction model that a turn came from another session or from
+ * untrusted external content rather than from the user.
+ */
+export function stripHostMarkers(content: string): string {
+  if (!content) return content;
+  return content
+    .replace(MEDIA_ATTACHED_RE, "")
+    .replace(INTER_SESSION_HEADER_RE, "")
+    .replace(EXTERNAL_CONTENT_OPEN_RE, "")
+    .replace(EXTERNAL_CONTENT_CLOSE_RE, "")
+    .trim();
+}
+
+/** Every cleaner a recall query goes through, in order. */
+function cleanRecallText(content: string): string {
+  return stripHostMarkers(
+    stripRuntimeEnvelope(stripInlineTimestampPrefix(stripMetadataEnvelopes(content)))
+  );
+}
+
 /**
  * Extract a recall query from a hook event's rawMessage or prompt.
  *
  * Prefers rawMessage (clean user text). Falls back to prompt, stripping
  * envelope formatting (System: lines, [Channel ...] headers, [from: X] footers).
+ * Both go through {@link stripHostMarkers}.
  *
- * Returns null when no usable query (< 5 chars) can be extracted.
+ * Returns null when no usable query (< 5 chars) can be extracted, and when
+ * rawMessage held only host markers (e.g. an image sent without a caption).
  */
 export function extractRecallQuery(
   rawMessage: string | undefined,
@@ -707,14 +1287,19 @@ export function extractRecallQuery(
     /^\s*\(untrusted metadata\)/i,
     /^\s*system:/i,
   ];
-  const isMetadata = (s: string) => METADATA_PATTERNS.some((p) => p.test(s));
+  const isMetadata = (s: string) =>
+    METADATA_PATTERNS.some((p) => p.test(s)) ||
+    // 2026.8.1+ marker form: a leftover header line is metadata, not a query.
+    isInboundMetaHeaderLine(s.split("\n")[0] ?? "");
 
   let recallQuery = rawMessage;
   // Strip sender metadata envelope before any checks
-  if (recallQuery) {
-    recallQuery = stripRuntimeEnvelope(
-      stripInlineTimestampPrefix(stripMetadataEnvelopes(recallQuery))
-    );
+  if (rawMessage) {
+    recallQuery = cleanRecallText(rawMessage);
+    // A turn that was only host markers (an image with no caption) has nothing
+    // to recall on. Falling back to the assembled prompt would recall on
+    // whatever else the host put there, so skip recall instead.
+    if (!recallQuery && stripHostMarkers(rawMessage) !== rawMessage.trim()) return null;
   }
   if (
     !recallQuery ||
@@ -725,9 +1310,7 @@ export function extractRecallQuery(
     recallQuery = prompt;
     // Strip metadata envelopes from prompt too, then check if anything useful remains
     if (recallQuery) {
-      recallQuery = stripRuntimeEnvelope(
-        stripInlineTimestampPrefix(stripMetadataEnvelopes(recallQuery))
-      );
+      recallQuery = cleanRecallText(recallQuery);
     }
     if (!recallQuery || recallQuery.length < 5) {
       return null;
@@ -753,7 +1336,7 @@ export function extractRecallQuery(
 
     // Strip metadata envelopes again after channel envelope extraction, in case
     // the metadata block appeared after the [ChannelName] header
-    cleaned = stripRuntimeEnvelope(stripInlineTimestampPrefix(stripMetadataEnvelopes(cleaned)));
+    cleaned = cleanRecallText(cleaned);
 
     recallQuery = cleaned.trim() || recallQuery;
   }
@@ -793,9 +1376,7 @@ export function composeRecallQuery(
           .join("\n");
       }
 
-      content = stripMemoryTags(content).trim();
-      content = stripMetadataEnvelopes(content);
-      content = stripRuntimeEnvelope(stripInlineTimestampPrefix(content));
+      content = cleanRecallText(stripMemoryTags(content).trim());
       if (!content) {
         return null;
       }
@@ -895,6 +1476,10 @@ function sanitizeChannelId(channelId: string | undefined, provider?: string): st
   if (!channelId) return undefined;
   if (provider && channelId === provider) return undefined;
   if (PROVIDER_CHANNEL_ID_TOKENS.has(channelId.toLowerCase())) return undefined;
+  // A Control UI tab reports its whole session key (`agent:<id>:dashboard:<uuid>`)
+  // as the channel, which gave every tab its own bank (#6876). A session key is
+  // not a channel; the caller falls back to the one parsed from it.
+  if (channelId.startsWith("agent:")) return undefined;
   return channelId;
 }
 
@@ -912,6 +1497,16 @@ export function parseSessionKey(sessionKey: string): ParsedSessionKey {
       agentId: parts[1],
       provider: "main",
       channel: "main",
+    };
+  }
+  // OpenClaw's Control UI creates `agent:<id>:dashboard:<opaque-id>` keys.
+  // "dashboard" is a session namespace, not the live message provider used for
+  // dynamic bank routing. The opaque id is per tab, so every tab shares one
+  // "dashboard" channel: memories from one tab are recalled in the next (#6876).
+  if (parts.length === 4 && parts[2] === "dashboard") {
+    return {
+      agentId: parts[1],
+      channel: "dashboard",
     };
   }
   if (parts.length >= 4 && ["cron", "heartbeat", "subagent"].includes(parts[2])) {
@@ -1077,13 +1672,20 @@ export function resolveAndCacheIdentity(options: ResolveAndCacheIdentityOptions)
     options.pluginConfig?.dynamicBankId === false &&
     typeof options.pluginConfig?.bankId === "string" &&
     options.pluginConfig.bankId.length > 0;
+  // A mapped agent is pinned the same way a static bank is: its bank comes from
+  // the map, not from the dispatch surface, so a surface mismatch cannot route
+  // the turn into the wrong bank and must not skip it. (#3890)
+  const mappedBanking =
+    options.pluginConfig !== undefined &&
+    mappedBankIdForAgent(resolvedCtx ?? effectiveCtx, options.pluginConfig) !== undefined;
 
   if (
     sessionProvider &&
     options.dispatchChannel &&
     sessionProvider !== options.dispatchChannel &&
     bankRoutingDependsOnSurface &&
-    !staticBanking
+    !staticBanking &&
+    !mappedBanking
   ) {
     const skipReason = finalSkipReason(
       `dispatch surface ${options.dispatchChannel} does not match session provider ${sessionProvider}`
@@ -1094,9 +1696,11 @@ export function resolveAndCacheIdentity(options: ResolveAndCacheIdentityOptions)
     return { effectiveCtx, resolvedCtx, skipReason };
   }
 
-  cacheSessionIdentity(sessionKey, resolvedCtx);
-
-  const { reason: skipReason } = getIdentitySkipReason(resolvedCtx, options.pluginConfig);
+  const { resolvedCtx: identityCtx, reason: skipReason } = getIdentitySkipReason(
+    resolvedCtx,
+    options.pluginConfig
+  );
+  cacheSessionIdentity(sessionKey, identityCtx);
   if (sessionKey) {
     if (skipReason) {
       setCappedMapValue(skipHindsightTurnBySession, sessionKey, skipReason);
@@ -1105,7 +1709,12 @@ export function resolveAndCacheIdentity(options: ResolveAndCacheIdentityOptions)
     }
   }
 
-  return { effectiveCtx, resolvedCtx, skipReason };
+  return { effectiveCtx, resolvedCtx: identityCtx, skipReason };
+}
+
+/** Cron, heartbeat and subagent runs: OpenClaw's own work, not a conversation. */
+export function isOperationalSessionKey(sessionKey: string): boolean {
+  return /^agent:[^:]+:(cron|heartbeat|subagent):/.test(sessionKey);
 }
 
 export function getIdentitySkipReason(
@@ -1129,10 +1738,17 @@ export function getIdentitySkipReason(
     pluginConfig?.dynamicBankId === false &&
     typeof pluginConfig?.bankId === "string" &&
     pluginConfig.bankId.length > 0;
-  const allowCliSessions = agentBanking || staticBanking;
+  //   - the agent has an explicit agentBankMap entry → the operator named that
+  //     bank for this agent, so its sessions belong there too (#3890)
+  const mappedBanking =
+    pluginConfig !== undefined && mappedBankIdForAgent(resolvedCtx, pluginConfig) !== undefined;
+  const allowCliSessions = agentBanking || staticBanking || mappedBanking;
+  // Cron, heartbeat and subagent sessions are skipped unless the operator opts
+  // them in; then ignoreSessionPatterns / statelessSessionPatterns decide (#5915).
+  const allowOperationalSessions = pluginConfig?.skipOperationalSessions === false;
 
   if (typeof sessionKey === "string") {
-    if (/^agent:[^:]+:(cron|heartbeat|subagent):/.test(sessionKey)) {
+    if (!allowOperationalSessions && isOperationalSessionKey(sessionKey)) {
       return { resolvedCtx, reason: finalSkipReason(`operational session ${sessionKey}`) };
     }
     if (!allowCliSessions && /^agent:[^:]+:main$/.test(sessionKey)) {
@@ -1143,16 +1759,28 @@ export function getIdentitySkipReason(
     }
   }
 
-  const operationalProviders = allowCliSessions
-    ? ["cron", "heartbeat", "subagent"]
-    : ["cron", "heartbeat", "subagent", "main"];
+  const operationalProviders = [
+    ...(allowOperationalSessions ? [] : ["cron", "heartbeat", "subagent"]),
+    ...(allowCliSessions ? [] : ["main"]),
+  ];
   if (resolvedCtx?.messageProvider && operationalProviders.includes(resolvedCtx.messageProvider)) {
     return {
       resolvedCtx,
       reason: finalSkipReason(`operational provider ${resolvedCtx.messageProvider}`),
     };
   }
-  if (!resolvedCtx?.messageProvider || resolvedCtx.messageProvider === "unknown") {
+  // The provider only matters when it picks the bank. A bank keyed by agent alone,
+  // a static bank or a mapped agent is the same on every surface, so a run with no
+  // provider (a CLI `--session-key`, a Control UI tab) still has its bank.
+  const granularity = pluginConfig?.dynamicBankGranularity ?? DEFAULT_DYNAMIC_BANK_GRANULARITY;
+  const bankNeedsProvider =
+    !staticBanking &&
+    !mappedBanking &&
+    granularity.some((g) => g === "channel" || g === "provider" || g === "user");
+  if (
+    bankNeedsProvider &&
+    (!resolvedCtx?.messageProvider || resolvedCtx.messageProvider === "unknown")
+  ) {
     return { resolvedCtx, reason: retryableSkipReason("missing stable message provider") };
   }
   if (!resolvedCtx?.senderId || resolvedCtx.senderId === "anonymous") {
@@ -1216,6 +1844,15 @@ export function deriveBankId(
   ctx: PluginHookAgentContext | undefined,
   pluginConfig: PluginConfig
 ): string {
+  // An explicit agent -> bank mapping wins over both the static bank and dynamic
+  // derivation, so a gateway can give one group of agents a shared bank while the
+  // rest keep derived ones (#3890). Resolved only when a map is configured, so the
+  // common path is untouched.
+  const mappedBankId = mappedBankIdForAgent(ctx, pluginConfig);
+  if (mappedBankId) {
+    return mappedBankId;
+  }
+
   if (pluginConfig.dynamicBankId === false) {
     return getStaticBankId(pluginConfig);
   }
@@ -1268,84 +1905,6 @@ export function deriveBankId(
   return pluginConfig.bankIdPrefix ? `${pluginConfig.bankIdPrefix}-${baseBankId}` : baseBankId;
 }
 
-function usesUserScopedBanking(pluginConfig: PluginConfig): boolean {
-  if (usesStaticBank(pluginConfig)) {
-    return false;
-  }
-  const granularity = pluginConfig.dynamicBankGranularity?.length
-    ? pluginConfig.dynamicBankGranularity
-    : DEFAULT_DYNAMIC_BANK_GRANULARITY;
-  return granularity.includes("user");
-}
-
-export interface KnowledgeToolBankResolution {
-  bankId: string;
-  resolvedCtx: PluginHookAgentContext | undefined;
-  identityError?: string;
-}
-
-/**
- * Resolve the Hindsight bank for knowledge tools using the same identity path as
- * auto-recall/retain. When user-scoped dynamic banking is enabled, unresolved
- * identity must not silently route to the shared default or anonymous bank.
- */
-export function resolveBankIdForKnowledgeTools(
-  toolCtx: PluginToolContext,
-  pluginConfig: PluginConfig
-): KnowledgeToolBankResolution {
-  if (usesStaticBank(pluginConfig)) {
-    return { bankId: getStaticBankId(pluginConfig), resolvedCtx: undefined };
-  }
-
-  const hookCtx: PluginHookAgentContext = {
-    agentId: toolCtx.agentId,
-    sessionKey: toolCtx.sessionKey,
-    workspaceDir: toolCtx.workspaceDir,
-  };
-
-  const { resolvedCtx, skipReason } = resolveAndCacheIdentity({
-    sessionKey: toolCtx.sessionKey,
-    ctx: hookCtx,
-    pluginConfig,
-  });
-  const { reason: identityReason } = getIdentitySkipReason(resolvedCtx, pluginConfig);
-  const effectiveSkip = skipReason ?? identityReason;
-  const bankId = deriveBankId(resolvedCtx, pluginConfig);
-
-  if (usesUserScopedBanking(pluginConfig)) {
-    const userSegment = resolvedCtx?.senderId || "anonymous";
-    if (effectiveSkip) {
-      return {
-        bankId,
-        resolvedCtx,
-        identityError:
-          `Hindsight knowledge tools skipped: ${formatIdentitySkipReason(effectiveSkip)}. ` +
-          "Knowledge tools use the same per-user memory bank as auto-recall/retain.",
-      };
-    }
-    if (userSegment === "anonymous") {
-      return {
-        bankId,
-        resolvedCtx,
-        identityError:
-          "Hindsight knowledge tools skipped: missing stable sender identity. " +
-          "Knowledge tools use the same per-user memory bank as auto-recall/retain.",
-      };
-    }
-    if (bankId === getDefaultBankId(pluginConfig)) {
-      return {
-        bankId,
-        resolvedCtx,
-        identityError:
-          "Hindsight knowledge tools skipped: could not resolve per-user memory bank. " +
-          "Knowledge tools use the same per-user memory bank as auto-recall/retain.",
-      };
-    }
-  }
-
-  return { bankId, resolvedCtx };
-}
-
 /**
  * Render the event window a memory carries. `mentioned_at` says when the fact
  * was stated; `occurred_start`/`occurred_end` say when the event itself
@@ -1383,6 +1942,7 @@ const NO_KEY_REQUIRED_PROVIDERS = new Set([
   "ollama",
   "openai-codex",
   "claude-code",
+  "cursor",
   "github-copilot",
 ]);
 
@@ -1450,6 +2010,22 @@ export function detectExternalApi(pluginConfig?: PluginConfig): {
     apiUrl: pluginConfig?.hindsightApiUrl ?? null,
     apiToken: pluginConfig?.hindsightApiToken ?? null,
   };
+}
+
+/**
+ * The Hindsight API this plugin is currently talking to, whichever mode it is
+ * in: the configured external API, or the local daemon we spawned ourselves.
+ *
+ * Capability probing must not care which one it is — the embedded daemon serves
+ * the same `/version` endpoint as any other Hindsight API. Treating local-daemon
+ * mode as a special case is precisely what left `supportsUpdateModeAppend` stuck
+ * at `false` there, silently downgrading every retain to a per-turn document id.
+ * (#3686)
+ */
+function getActiveApiEndpoint(): { apiUrl: string | null; apiToken: string | null } {
+  const externalApi = detectExternalApi(currentPluginConfig ?? undefined);
+  if (externalApi.apiUrl) return externalApi;
+  return { apiUrl: hindsightServer?.getBaseUrl() ?? null, apiToken: null };
 }
 
 /**
@@ -1567,52 +2143,89 @@ export function createAsyncRetainOperationId(): string {
 }
 
 /**
- * Probe `<apiUrl>/version` once at service.start to learn the running
- * Hindsight API capabilities. Returns `null` (treated as "no append support")
- * if the endpoint is unreachable or returns malformed payload — conservative
- * fallback path is the right call when we can't be sure.
+ * What a `<apiUrl>/version` probe learned. `answered` is false when the server
+ * gave no answer (network error, timeout, 5xx): that says nothing about its
+ * capabilities, unlike a 4xx or a payload without `api_version`, which mean a
+ * legacy server. `failure` says why `capabilities` is null.
+ */
+interface HindsightApiCapabilityProbe {
+  capabilities: HindsightApiCapabilities | null;
+  answered: boolean;
+  failure?: string;
+}
+
+const CAPABILITY_PROBE_RETRY_DELAY_MS = 1000;
+
+/**
+ * Probe `<apiUrl>/version` to learn the running Hindsight API capabilities.
+ * `capabilities` is `null` (treated as "no append support") when the endpoint
+ * is unreachable or returns a malformed payload — the conservative fallback is
+ * the right call when we can't be sure.
+ *
+ * Only a missing answer is retried, up to `attempts` tries: a 4xx or a parsed
+ * payload is the server's answer. The (re)connect callers pass 3, like the
+ * health check before them, because one blip there used to leave append off
+ * until restart (#7066). The per-retain and queue-flush callers keep 1: they
+ * run again on the next turn or timer, and retries would stall a turn.
  */
 async function fetchHindsightApiCapabilities(
   apiUrl: string,
   apiToken?: string | null,
-  serviceSignal?: globalThis.AbortSignal
-): Promise<HindsightApiCapabilities | null> {
+  serviceSignal?: globalThis.AbortSignal,
+  attempts = 1
+): Promise<HindsightApiCapabilityProbe> {
   const versionUrl = `${apiUrl.replace(/\/$/, "")}/version`;
-  try {
-    const headers: Record<string, string> = { "User-Agent": USER_AGENT };
-    if (apiToken) headers["Authorization"] = `Bearer ${apiToken}`;
-    const timeoutSignal = AbortSignal.timeout(5000);
-    const response = await fetch(versionUrl, {
-      signal: serviceSignal ? AbortSignal.any([serviceSignal, timeoutSignal]) : timeoutSignal,
-      headers,
-    });
-    if (!response.ok) {
-      debug(`[Hindsight] /version returned HTTP ${response.status}; assuming legacy`);
-      return null;
+  let failure = "aborted";
+  for (let attempt = 1; attempt <= attempts && !serviceSignal?.aborted; attempt++) {
+    if (attempt > 1) {
+      debug(`[Hindsight] /version probe failed (${failure}), retrying...`);
+      await new Promise((resolve) => setTimeout(resolve, CAPABILITY_PROBE_RETRY_DELAY_MS));
+      if (serviceSignal?.aborted) break;
     }
-    const data = await response.json();
-    const capabilities = parseHindsightApiCapabilities(data);
-    if (!capabilities) {
-      debug(`[Hindsight] /version payload missing api_version; assuming legacy`);
+    try {
+      const headers: Record<string, string> = { "User-Agent": USER_AGENT };
+      if (apiToken) headers["Authorization"] = `Bearer ${apiToken}`;
+      const timeoutSignal = AbortSignal.timeout(5000);
+      const response = await fetch(versionUrl, {
+        signal: serviceSignal ? AbortSignal.any([serviceSignal, timeoutSignal]) : timeoutSignal,
+        headers,
+      });
+      if (!response.ok) {
+        failure = `HTTP ${response.status}`;
+        if (response.status >= 500) continue;
+        debug(`[Hindsight] /version returned ${failure}; assuming legacy`);
+        return { capabilities: null, answered: true, failure };
+      }
+      const capabilities = parseHindsightApiCapabilities(await response.json());
+      if (!capabilities) {
+        debug(`[Hindsight] /version payload missing api_version; assuming legacy`);
+        return { capabilities: null, answered: true, failure: "no api_version in payload" };
+      }
+      return { capabilities, answered: true };
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
     }
-    return capabilities;
-  } catch (error) {
-    debug(`[Hindsight] /version probe failed: ${String(error)}; assuming legacy`);
-    return null;
   }
+  debug(`[Hindsight] /version probe got no answer: ${failure}`);
+  return { capabilities: null, answered: false, failure };
 }
 
+/**
+ * Re-read `/version` and return the async-retain operation-id capability. The
+ * same answer updates append support too (see `detectAppendCapability`): this
+ * runs before a retain while the capability is unknown and on queue flushes,
+ * which is how a start probe that got no answer recovers without a restart.
+ * It used to update the operation-id flag only, so append stayed off (#7066).
+ */
 export async function refreshAsyncRetainOperationIdCapability(
   apiUrl: string,
   apiToken?: string | null,
   expectedGeneration = serviceGeneration,
   signal: globalThis.AbortSignal | undefined = serviceAbortController?.signal
 ): Promise<AsyncRetainOperationIdCapability> {
-  const capabilities = await fetchHindsightApiCapabilities(apiUrl, apiToken, signal);
-  const capability = asyncRetainOperationIdCapabilityFromCapabilities(capabilities);
+  await detectAppendCapability(apiUrl, apiToken, expectedGeneration, signal, 1);
   if (expectedGeneration !== serviceGeneration || signal?.aborted) return "unknown";
-  asyncRetainOperationIdCapability = capability;
-  return capability;
+  return asyncRetainOperationIdCapability;
 }
 
 async function refreshQueueOperationIdCapability(
@@ -1624,14 +2237,14 @@ async function refreshQueueOperationIdCapability(
     asyncRetainOperationIdCapability = "unknown";
     return "unknown";
   }
-  const externalApi = detectExternalApi(currentPluginConfig);
-  if (!externalApi.apiUrl) {
+  const endpoint = getActiveApiEndpoint();
+  if (!endpoint.apiUrl) {
     asyncRetainOperationIdCapability = "unknown";
     return "unknown";
   }
   return refreshAsyncRetainOperationIdCapability(
-    externalApi.apiUrl,
-    externalApi.apiToken,
+    endpoint.apiUrl,
+    endpoint.apiToken,
     expectedGeneration,
     signal
   );
@@ -1645,40 +2258,59 @@ async function refreshQueueOperationIdCapability(
  * overwrites prior turns server-side, and append itself requires stored
  * document text.
  *
- * Called from the same code paths as the health check, so capability is
- * always re-evaluated when the plugin (re)connects to the API.
+ * Called wherever the plugin (re)connects to an API — external *and* local
+ * daemon. It used to hang off the `checkExternalApiHealth` call sites only,
+ * which is why local-daemon mode never probed at all and silently retained
+ * with per-turn document ids. (#3686)
+ *
+ * A probe that got no answer leaves append as it was: it says nothing about
+ * the server, and the operation-id flag it leaves "unknown" makes the next
+ * retain probe again. It used to count as "older than 0.5.0", which pinned
+ * append off until restart after one blip at start (#7066).
  */
 async function detectAppendCapability(
   apiUrl: string,
   apiToken?: string | null,
   expectedGeneration = serviceGeneration,
-  signal: globalThis.AbortSignal | undefined = serviceAbortController?.signal
+  signal: globalThis.AbortSignal | undefined = serviceAbortController?.signal,
+  attempts = 3
 ): Promise<void> {
-  const capabilities = await fetchHindsightApiCapabilities(apiUrl, apiToken, signal);
+  const probe = await fetchHindsightApiCapabilities(apiUrl, apiToken, signal, attempts);
   if (expectedGeneration !== serviceGeneration || signal?.aborted) return;
-  const supported = supportsAppendFromCapabilities(capabilities);
+  const { capabilities } = probe;
   asyncRetainOperationIdCapability = asyncRetainOperationIdCapabilityFromCapabilities(capabilities);
-  const transitionedToUnsupported = supportsUpdateModeAppend && !supported;
-  const firstProbe = !appendCapabilityProbed;
-  appendCapabilityProbed = true;
-  supportsUpdateModeAppend = supported;
-  if (supported && capabilities) {
-    debug(
-      `[Hindsight] API version ${capabilities.version} supports update_mode=append with stored document text`
+  if (!probe.answered) {
+    if (appendCapabilityState !== "unprobed") return;
+    appendCapabilityState = "unanswered";
+    log.warn(
+      `[Hindsight] ⚠️  API at ${apiUrl} did not answer /version (${probe.failure}). ` +
+        `Retaining with per-turn document ids until it does; the next retain asks again.`
     );
     return;
   }
-  // Warn on the first probe when unsupported, and on any transition from
+  const supported = supportsAppendFromCapabilities(capabilities);
+  const transitionedToUnsupported = supportsUpdateModeAppend && !supported;
+  const firstAnswer = appendCapabilityState !== "answered";
+  const recovered = appendCapabilityState === "unanswered";
+  appendCapabilityState = "answered";
+  supportsUpdateModeAppend = supported;
+  if (supported && capabilities) {
+    const message = `API version ${capabilities.version} supports update_mode=append with stored document text`;
+    if (recovered) log.info(`/version answered: ${message}`);
+    else debug(`[Hindsight] ${message}`);
+    return;
+  }
+  // Warn on the first answer when unsupported, and on any transition from
   // supported -> unsupported. Stay silent on subsequent re-probes that
   // confirm the same unsupported state.
-  if (!firstProbe && !transitionedToUnsupported) return;
-  const version = capabilities?.version ?? null;
+  if (!firstAnswer && !transitionedToUnsupported) return;
   const reason =
-    capabilities !== null &&
-    meetsMinimumVersion(capabilities.version, MIN_VERSION_FOR_UPDATE_MODE_APPEND) &&
-    !capabilities.storeDocumentText
-      ? `reports version "${capabilities.version}" but has features.store_document_text disabled`
-      : `reports version "${version ?? "unknown"}", which is older than ${MIN_VERSION_FOR_UPDATE_MODE_APPEND}`;
+    capabilities === null
+      ? `gave no version (${probe.failure}), so it is treated as older than ${MIN_VERSION_FOR_UPDATE_MODE_APPEND}`
+      : meetsMinimumVersion(capabilities.version, MIN_VERSION_FOR_UPDATE_MODE_APPEND) &&
+          !capabilities.storeDocumentText
+        ? `reports version "${capabilities.version}" but has features.store_document_text disabled`
+        : `reports version "${capabilities.version}", which is older than ${MIN_VERSION_FOR_UPDATE_MODE_APPEND}`;
   log.warn(
     `[Hindsight] ⚠️  API at ${apiUrl} ${reason}. ` +
       `Falling back to per-turn document ids — each retain becomes its own document instead of accumulating into one per-session document. ` +
@@ -1687,6 +2319,14 @@ async function detectAppendCapability(
 }
 
 async function checkExternalApiHealth(apiUrl: string, apiToken?: string | null): Promise<void> {
+  // /health accepts any token, so an unresolved SecretRef would pass here and then
+  // send "Bearer [object Object]" on every call. Fail init instead. (#6201)
+  if (apiToken != null && typeof apiToken !== "string") {
+    throw new Error(
+      "hindsightApiToken is an unresolved SecretRef (OpenClaw passed the reference, not its value); " +
+        "check that the secret it points to exists"
+    );
+  }
   const healthUrl = `${apiUrl.replace(/\/$/, "")}/health`;
   const maxRetries = 3;
   const retryDelay = 2000;
@@ -1792,6 +2432,7 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
         ? config.bankId.trim()
         : undefined,
     bankIdPrefix: config.bankIdPrefix,
+    agentBankMap: normalizeAgentBankMap(config.agentBankMap),
     retainTags: normalizeRetainTags(config.retainTags),
     retainSource:
       typeof config.retainSource === "string" && config.retainSource.trim().length > 0
@@ -1811,7 +2452,14 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
           ])
         )
       : ["heartbeat"],
-    autoRecall: config.autoRecall !== false, // Default: true (on) — backward compatible
+    // "tools" is Hermes's tools-only mode: the agent recalls through hindsight_recall instead.
+    autoRecall: config.autoRecall !== false && config.memoryMode !== "tools", // Default: true (on)
+    memoryMode:
+      config.memoryMode === "context" || config.memoryMode === "tools"
+        ? config.memoryMode
+        : "hybrid",
+    // allowKnowledgeDelete is the deprecated old name, read as a fallback. Remove in 2.x.
+    allowPageDelete: (config.allowPageDelete ?? config.allowKnowledgeDelete) === true,
     dynamicBankGranularity: Array.isArray(config.dynamicBankGranularity)
       ? config.dynamicBankGranularity
       : DEFAULT_DYNAMIC_BANK_GRANULARITY,
@@ -1823,6 +2471,8 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
     recallMaxTokens: config.recallMaxTokens || 1024,
     recallTypes: Array.isArray(config.recallTypes) ? config.recallTypes : ["observation"],
     preferObservations: config.preferObservations === true, // Default: false — backward compatible
+    recallMinScores: config.recallMinScores,
+    recallIncludeChunks: config.recallIncludeChunks === true,
     recallRoles: Array.isArray(config.recallRoles) ? config.recallRoles : ["user", "assistant"],
     retainEveryNTurns:
       typeof config.retainEveryNTurns === "number" && config.retainEveryNTurns >= 1
@@ -1862,8 +2512,19 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
       ? config.statelessSessionPatterns
       : [],
     skipStatelessSessions: config.skipStatelessSessions !== false,
+    skipOperationalSessions: config.skipOperationalSessions !== false,
     debug: config.debug ?? false,
     debugPerfTiming: config.debugPerfTiming === true,
+    // Both were missing from this whitelist, so the logger always ran at
+    // `info` with a 5-minute summary whatever the user configured.
+    logLevel:
+      config.logLevel && ["off", "error", "warning", "info", "debug"].includes(config.logLevel)
+        ? config.logLevel
+        : undefined,
+    logSummaryIntervalMs:
+      typeof config.logSummaryIntervalMs === "number" && config.logSummaryIntervalMs >= 0
+        ? config.logSummaryIntervalMs
+        : undefined,
     // Retain queue: kept off the strict whitelist before — user values were
     // silently dropped before queue init read them. (#1443)
     retainQueuePath:
@@ -1876,7 +2537,6 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
       typeof config.retainQueueFlushIntervalMs === "number" && config.retainQueueFlushIntervalMs > 0
         ? config.retainQueueFlushIntervalMs
         : undefined,
-    enableKnowledgeTools: config.enableKnowledgeTools === true,
     senderPrefixPattern,
   };
 }
@@ -1900,7 +2560,9 @@ export default function (api: MoltbotPluginAPI) {
     // Get plugin config first (needed for debug flag and service registration)
     const pluginConfig = getPluginConfig(api);
     // If logLevel is 'debug', also enable legacy debug flag
-    debugEnabled = pluginConfig.debug ?? pluginConfig.logLevel === "debug";
+    // `debug` is always a boolean here (getPluginConfig defaults it, and so does
+    // the schema), so `??` never reached logLevel and `logLevel: "debug"` was a no-op.
+    debugEnabled = pluginConfig.debug === true || pluginConfig.logLevel === "debug";
 
     // Configure structured logger — route through OpenClaw's api.logger for consistent formatting
     if (api.logger) setApiLogger(api.logger);
@@ -1923,7 +2585,9 @@ export default function (api: MoltbotPluginAPI) {
     api.registerService({
       id: "hindsight-memory",
       async start() {
+        preServiceController.abort();
         serviceAbortController?.abort();
+        inflightRecalls.clear();
         const serviceController = new AbortController();
         serviceAbortController = serviceController;
         const startGeneration = ++serviceGeneration;
@@ -1974,64 +2638,24 @@ export default function (api: MoltbotPluginAPI) {
         // Get API port from config (default: 9077)
         const apiPort = pluginConfig.apiPort || 9077;
 
+        // Both modes get the queue: a local daemon is unreachable while it is
+        // still booting or after it has crashed, and a retain that fails then is
+        // just as lost as one that fails against a remote API. (#3686)
+        initRetainQueue(pluginConfig, startGeneration, serviceController.signal);
+
         if (externalApi.apiUrl) {
           // External API mode - skip local daemon
           usingExternalApi = true;
           debug(`[Hindsight] ✓ Using external API: ${externalApi.apiUrl}`);
 
-          // Initialize retain queue (external API mode only)
-          try {
-            const queueDir = pluginConfig.retainQueuePath
-              ? dirname(pluginConfig.retainQueuePath)
-              : join(homedir(), ".openclaw", "data");
-            mkdirSync(queueDir, { recursive: true });
-            const queuePath =
-              pluginConfig.retainQueuePath || join(queueDir, "hindsight-retain-queue.jsonl");
-            const queueFlushInterval =
-              pluginConfig.retainQueueFlushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
-            const queueMaxAge = pluginConfig.retainQueueMaxAgeMs ?? -1;
-            retainQueue = new RetainQueue({ filePath: queuePath, maxAgeMs: queueMaxAge });
-            const pending = retainQueue.size();
-            if (pending > 0) {
-              log.info(
-                `retain queue: ${pending} items pending from previous session, will flush shortly`
-              );
-            }
-            debug(`[Hindsight] Retain queue initialized: ${queuePath}`);
-
-            // Periodic flush timer
-            if (queueFlushInterval > 0) {
-              retainQueueFlushTimer = setInterval(() => {
-                void flushRetainQueue(
-                  undefined,
-                  undefined,
-                  undefined,
-                  startGeneration,
-                  serviceController.signal
-                );
-              }, queueFlushInterval);
-              retainQueueFlushTimer.unref?.();
-            }
-          } catch (error) {
-            // Degrade, don't refuse to start: without the queue a failed retain
-            // is dropped exactly as it was before the queue existed, which is
-            // worth far less than taking the whole plugin down over an
-            // unwritable state directory.
-            retainQueue = null;
-            log.warn(`could not initialize retain queue, continuing without it: ${error}`);
-          }
-
           if (externalApi.apiToken) {
             debug("[Hindsight] API token configured");
           }
         } else {
-          debug(
-            `[Hindsight] Daemon idle timeout: ${pluginConfig.daemonIdleTimeout}s (0 = never timeout)`
-          );
           debug(`[Hindsight] API Port: ${apiPort}`);
         }
 
-        // Initialize (runs synchronously in service.start())
+        // Initialize; start() does not wait for it (see below)
         debug("[Hindsight] Starting initialization...");
         initPromise = (async () => {
           try {
@@ -2065,7 +2689,7 @@ export default function (api: MoltbotPluginAPI) {
                   `initialized (mode: ${mode}, bank: ${defaultBankId}, autoRecall: ${autoRecall}, autoRetain: ${autoRetain})`
                 );
               }
-              isInitialized = true;
+              markInitialized();
               debug("[Hindsight] ✓ Ready (external API mode)");
             } else {
               // Local daemon mode - start hindsight-embed daemon
@@ -2088,6 +2712,11 @@ export default function (api: MoltbotPluginAPI) {
               // Start the embedded server
               debug("[Hindsight] Starting embedded server...");
               await hindsightServer.start();
+
+              // The daemon is a Hindsight API like any other: probe it for the
+              // same capabilities as an external one, or retains here silently
+              // fall back to per-turn document ids. (#3686)
+              await detectAppendCapability(hindsightServer.getBaseUrl());
 
               // Initialize client pointed at the local daemon URL
               debug("[Hindsight] Creating HindsightClient (local daemon)...");
@@ -2113,7 +2742,7 @@ export default function (api: MoltbotPluginAPI) {
                   `initialized (mode: ${mode}, bank: ${defaultBankId}, autoRecall: ${autoRecall}, autoRetain: ${autoRetain})`
                 );
               }
-              isInitialized = true;
+              markInitialized();
               debug("[Hindsight] ✓ Ready");
             }
           } catch (error) {
@@ -2122,119 +2751,137 @@ export default function (api: MoltbotPluginAPI) {
           }
         })();
 
-        // Wait for initialization to complete
-        try {
-          await initPromise;
-        } catch (error) {
-          log.error("initial initialization failed", error);
-          // Continue to health check below
-        }
+        // OpenClaw (2026.11+) fails a service whose start() runs past ~5s, stops it
+        // and drops every later turn. A health check against a down API, or a
+        // booting local daemon, takes longer, so finish in the background: the
+        // hooks wait on initPromise and recover lazily on their own. (#6196)
+        void (async () => {
+          // Wait for initialization to complete
+          try {
+            await initPromise;
+          } catch (error) {
+            log.error("initial initialization failed", error);
+            // Continue to health check below
+          }
+          // stop() (or a newer start()) may have run while this was in the
+          // background; don't build a client or spawn a daemon for it.
+          if (startGeneration !== serviceGeneration) return;
 
-        // External API mode: check external API health
-        if (usingExternalApi) {
-          const externalApi = detectExternalApi(pluginConfig);
-          if (externalApi.apiUrl && isInitialized) {
-            try {
-              await checkExternalApiHealth(externalApi.apiUrl, externalApi.apiToken);
-              await detectAppendCapability(externalApi.apiUrl, externalApi.apiToken);
-              debug("[Hindsight] External API is healthy");
-              return;
-            } catch (error) {
-              log.error("external API health check failed", error);
-              // Reset state for reinitialization attempt
+          // External API mode: check external API health
+          if (usingExternalApi) {
+            const externalApi = detectExternalApi(pluginConfig);
+            if (externalApi.apiUrl && isInitialized) {
+              try {
+                await checkExternalApiHealth(externalApi.apiUrl, externalApi.apiToken);
+                await detectAppendCapability(externalApi.apiUrl, externalApi.apiToken);
+                debug("[Hindsight] External API is healthy");
+                return;
+              } catch (error) {
+                log.error("external API health check failed", error);
+                // Reset state for reinitialization attempt
+                client = null;
+                clientOptions = null;
+                banksWithDefaultsApplied.clear();
+                isInitialized = false;
+              }
+            }
+          } else {
+            // Local daemon mode: check daemon health (handles SIGUSR1 restart case)
+            if (hindsightServer && isInitialized) {
+              const healthy = await hindsightServer.checkHealth();
+              if (healthy) {
+                // Same re-probe the external branch does after its health check:
+                // the daemon may have been restarted (SIGUSR1) onto a different
+                // embed version since we last looked. (#3686)
+                await detectAppendCapability(hindsightServer.getBaseUrl());
+                debug("[Hindsight] Daemon is healthy");
+                return;
+              }
+
+              debug("[Hindsight] Daemon is not responding - reinitializing...");
+              // Reset state for reinitialization
+              hindsightServer = null;
               client = null;
               clientOptions = null;
               banksWithDefaultsApplied.clear();
               isInitialized = false;
             }
           }
-        } else {
-          // Local daemon mode: check daemon health (handles SIGUSR1 restart case)
-          if (hindsightServer && isInitialized) {
-            const healthy = await hindsightServer.checkHealth();
-            if (healthy) {
-              debug("[Hindsight] Daemon is healthy");
-              return;
-            }
 
-            debug("[Hindsight] Daemon is not responding - reinitializing...");
-            // Reset state for reinitialization
-            hindsightServer = null;
-            client = null;
-            clientOptions = null;
-            banksWithDefaultsApplied.clear();
-            isInitialized = false;
+          // Reinitialize if needed (fresh start or recovery)
+          if (!isInitialized) {
+            debug("[Hindsight] Reinitializing...");
+            const reinitPluginConfig = getPluginConfig(api);
+            currentPluginConfig = reinitPluginConfig;
+            const llmConfig = detectLLMConfig(reinitPluginConfig);
+            const externalApi = detectExternalApi(reinitPluginConfig);
+            const apiPort = reinitPluginConfig.apiPort || 9077;
+
+            if (externalApi.apiUrl) {
+              // External API mode
+              usingExternalApi = true;
+
+              await checkExternalApiHealth(externalApi.apiUrl, externalApi.apiToken);
+              await detectAppendCapability(externalApi.apiUrl, externalApi.apiToken);
+
+              clientOptions = buildClientOptions(llmConfig, reinitPluginConfig, externalApi);
+              banksWithDefaultsApplied.clear();
+              client = new HindsightClient(clientOptions);
+              const defaultBankId = deriveBankId(undefined, reinitPluginConfig);
+
+              if (usesStaticBank(reinitPluginConfig)) {
+                await ensureBankDefaultsApplied(defaultBankId, reinitPluginConfig);
+              }
+
+              markInitialized();
+              debug("[Hindsight] Reinitialization complete (external API mode)");
+            } else {
+              // Local daemon mode
+              hindsightServer = new HindsightServer({
+                profile: "openclaw",
+                port: apiPort,
+                embedVersion: reinitPluginConfig.embedVersion,
+                embedPackagePath: reinitPluginConfig.embedPackagePath,
+                env: {
+                  HINDSIGHT_API_LLM_PROVIDER: llmConfig.provider || "",
+                  HINDSIGHT_API_LLM_API_KEY: llmConfig.apiKey || "",
+                  HINDSIGHT_API_LLM_MODEL: llmConfig.model,
+                  HINDSIGHT_API_LLM_BASE_URL: llmConfig.baseUrl,
+                  HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT: String(
+                    reinitPluginConfig.daemonIdleTimeout ?? 0
+                  ),
+                },
+                logger: embedLogger,
+              });
+
+              await hindsightServer.start();
+              await detectAppendCapability(hindsightServer.getBaseUrl());
+
+              clientOptions = { baseUrl: hindsightServer.getBaseUrl() };
+              banksWithDefaultsApplied.clear();
+              client = new HindsightClient(clientOptions);
+              const defaultBankId = deriveBankId(undefined, reinitPluginConfig);
+
+              if (usesStaticBank(reinitPluginConfig)) {
+                await ensureBankDefaultsApplied(defaultBankId, reinitPluginConfig);
+              }
+
+              markInitialized();
+              debug("[Hindsight] Reinitialization complete");
+            }
           }
-        }
-
-        // Reinitialize if needed (fresh start or recovery)
-        if (!isInitialized) {
-          debug("[Hindsight] Reinitializing...");
-          const reinitPluginConfig = getPluginConfig(api);
-          currentPluginConfig = reinitPluginConfig;
-          const llmConfig = detectLLMConfig(reinitPluginConfig);
-          const externalApi = detectExternalApi(reinitPluginConfig);
-          const apiPort = reinitPluginConfig.apiPort || 9077;
-
-          if (externalApi.apiUrl) {
-            // External API mode
-            usingExternalApi = true;
-
-            await checkExternalApiHealth(externalApi.apiUrl, externalApi.apiToken);
-            await detectAppendCapability(externalApi.apiUrl, externalApi.apiToken);
-
-            clientOptions = buildClientOptions(llmConfig, reinitPluginConfig, externalApi);
-            banksWithDefaultsApplied.clear();
-            client = new HindsightClient(clientOptions);
-            const defaultBankId = deriveBankId(undefined, reinitPluginConfig);
-
-            if (usesStaticBank(reinitPluginConfig)) {
-              await ensureBankDefaultsApplied(defaultBankId, reinitPluginConfig);
-            }
-
-            isInitialized = true;
-            debug("[Hindsight] Reinitialization complete (external API mode)");
-          } else {
-            // Local daemon mode
-            hindsightServer = new HindsightServer({
-              profile: "openclaw",
-              port: apiPort,
-              embedVersion: reinitPluginConfig.embedVersion,
-              embedPackagePath: reinitPluginConfig.embedPackagePath,
-              env: {
-                HINDSIGHT_API_LLM_PROVIDER: llmConfig.provider || "",
-                HINDSIGHT_API_LLM_API_KEY: llmConfig.apiKey || "",
-                HINDSIGHT_API_LLM_MODEL: llmConfig.model,
-                HINDSIGHT_API_LLM_BASE_URL: llmConfig.baseUrl,
-                HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT: String(
-                  reinitPluginConfig.daemonIdleTimeout ?? 0
-                ),
-              },
-              logger: embedLogger,
-            });
-
-            await hindsightServer.start();
-
-            clientOptions = { baseUrl: hindsightServer.getBaseUrl() };
-            banksWithDefaultsApplied.clear();
-            client = new HindsightClient(clientOptions);
-            const defaultBankId = deriveBankId(undefined, reinitPluginConfig);
-
-            if (usesStaticBank(reinitPluginConfig)) {
-              await ensureBankDefaultsApplied(defaultBankId, reinitPluginConfig);
-            }
-
-            isInitialized = true;
-            debug("[Hindsight] Reinitialization complete");
-          }
-        }
+        })().catch((error) => {
+          log.error("initialization failed, will retry on the next turn", error);
+        });
       },
 
       async stop() {
         try {
           serviceGeneration++;
+          preServiceController.abort();
           serviceAbortController?.abort();
           serviceAbortController = null;
+          inflightRecalls.clear();
           debug("[Hindsight] Service stopping...");
 
           // Only stop daemon if in local mode
@@ -2265,6 +2912,9 @@ export default function (api: MoltbotPluginAPI) {
           usingExternalApi = false;
           banksWithDefaultsApplied.clear();
           isInitialized = false;
+          // Later copies may still route their hooks through this copy's handle
+          // (see markInitialized); let it initialize lazily like an unstarted copy.
+          initPromise = null;
 
           stopLogger();
           debug("[Hindsight] Service stopped");
@@ -2289,7 +2939,14 @@ export default function (api: MoltbotPluginAPI) {
     debug("[Hindsight] Registering agent hooks...");
     log.info("registering agent hooks");
 
-    api.on("before_dispatch", async (event: any, ctx?: PluginHookAgentContext) => {
+    // Inbound identity capture: cache the sender and dispatch surface per session
+    // before the agent runs, for banks keyed by user or channel.
+    //
+    // This used `before_dispatch`, which carries the same fields. OpenClaw refuses
+    // to start or resume a Goal while any plugin holds `before_dispatch` (it can't
+    // replay it after a restart), so the plugin blocked Goals. `message_received`
+    // fires earlier on the same inbound path and is not on that list. (#5177)
+    api.on("message_received", async (event: any, ctx?: PluginHookAgentContext) => {
       try {
         const sessionKey =
           ctx?.sessionKey ?? (typeof event?.sessionKey === "string" ? event.sessionKey : undefined);
@@ -2297,8 +2954,9 @@ export default function (api: MoltbotPluginAPI) {
           return;
         }
 
+        // A message hook's channelId is the surface ("telegram", "webchat").
         const dispatchChannel =
-          (typeof event?.channel === "string" ? event.channel : undefined) ||
+          (typeof ctx?.channelId === "string" ? ctx.channelId : undefined) ||
           ctx?.messageProvider ||
           parseSessionKey(sessionKey).provider;
         const { resolvedCtx, skipReason } = resolveAndCacheIdentity({
@@ -2315,7 +2973,7 @@ export default function (api: MoltbotPluginAPI) {
 
         if (skipReason) {
           debug(
-            `[Hindsight] before_dispatch marked session ${sessionKey} to skip this turn: ${formatIdentitySkipReason(skipReason)}`
+            `[Hindsight] message_received marked session ${sessionKey} to skip this turn: ${formatIdentitySkipReason(skipReason)}`
           );
           logSkipOnce("dispatch", sessionKey, skipReason);
           return;
@@ -2325,15 +2983,15 @@ export default function (api: MoltbotPluginAPI) {
         }
 
         debug(
-          `[Hindsight] before_dispatch cached identity for ${sessionKey}: ${resolvedCtx.messageProvider}/${resolvedCtx.channelId} sender=${resolvedCtx.senderId}`
+          `[Hindsight] message_received cached identity for ${sessionKey}: ${resolvedCtx.messageProvider}/${resolvedCtx.channelId} sender=${resolvedCtx.senderId}`
         );
       } catch (error) {
-        log.warn(`before_dispatch identity cache error: ${error}`);
+        log.warn(`message_received identity cache error: ${error}`);
       }
     });
 
     // No `before_agent_start` registration: the callback used to call
-    // `resolveAndCacheIdentity()` and emit a debug log, but `before_dispatch`
+    // `resolveAndCacheIdentity()` and emit a debug log, but `message_received`
     // already populates the identity cache earlier in the inbound path,
     // `before_prompt_build` re-resolves before recall (and can infer
     // `senderId` from prompt content when ctx is missing it), and `agent_end`
@@ -2342,7 +3000,29 @@ export default function (api: MoltbotPluginAPI) {
 
     // Auto-recall: Inject relevant memories before agent processes the message
     // Hook signature: (event, ctx) where event has {prompt, messages?} and ctx has agent context
-    api.on("before_prompt_build", async (event: any, ctx?: PluginHookAgentContext) => {
+    const autoRecall = async (event: any, ctx?: PluginHookAgentContext) => {
+      const recallLifecycle = captureHookLifecycle();
+      const isCurrentRecall = recallLifecycle.isCurrent;
+      if (!isCurrentRecall()) return;
+      // Prompts are rebuilt inside a run (tool loops, a user message sent while the
+      // agent works), so only the first build of a run marks where it started.
+      const runSessionKey = ctx?.sessionKey;
+      if (
+        runSessionKey &&
+        !runStartBySession.has(runSessionKey) &&
+        Array.isArray(event?.messages)
+      ) {
+        setCappedMapValue(
+          runStartBySession,
+          runSessionKey,
+          runStartMarker(withoutPluginSteering(event.messages), event.currentUserMessage)
+        );
+        if (typeof event.currentUserMessage === "string" && event.currentUserMessage.trim()) {
+          setCappedMapValue(runUserTextBySession, runSessionKey, event.currentUserMessage);
+        } else {
+          runUserTextBySession.delete(runSessionKey);
+        }
+      }
       // Optional perf instrumentation (#1406). Captured here at hook entry so
       // the early-return paths below don't influence the measurement of slow
       // recall calls — perf lines are only emitted on the recall path.
@@ -2357,6 +3037,10 @@ export default function (api: MoltbotPluginAPI) {
         // Session pattern filtering
         const sessionKey = ctx?.sessionKey;
         if (sessionKey) {
+          if (isActiveMemoryChildSession(sessionKey)) {
+            debug(`[Hindsight] Skipping recall: Active Memory child turn '${sessionKey}'`);
+            return;
+          }
           const ignorePatterns = compileSessionPatterns(pluginConfig.ignoreSessionPatterns ?? []);
           if (ignorePatterns.length > 0 && matchesSessionPattern(sessionKey, ignorePatterns)) {
             debug(
@@ -2428,9 +3112,16 @@ export default function (api: MoltbotPluginAPI) {
         // Get the user's latest message for recall — only the raw user text, not the full prompt
         // rawMessage is clean user text; prompt includes envelope, system events, media notes, etc.
         debug(
-          `[Hindsight] extractRecallQuery input lengths - raw: ${event.rawMessage?.length ?? 0}, prompt: ${event.prompt?.length ?? 0}`
+          `[Hindsight] extractRecallQuery input lengths - current: ${event.currentUserMessage?.length ?? 0}, raw: ${event.rawMessage?.length ?? 0}, prompt: ${event.prompt?.length ?? 0}`
         );
-        const extracted = extractRecallQuery(event.rawMessage, event.prompt);
+        // Current hosts send the request as currentUserMessage and no rawMessage; the
+        // assembled prompt can lead with enough context that the query cap drops the
+        // question itself. (#6515)
+        const userText =
+          typeof event.currentUserMessage === "string" && event.currentUserMessage.trim()
+            ? event.currentUserMessage
+            : event.rawMessage;
+        const extracted = extractRecallQuery(userText, event.prompt);
         if (!extracted) {
           debug("[Hindsight] extractRecallQuery returned null, skipping recall");
           return;
@@ -2442,7 +3133,9 @@ export default function (api: MoltbotPluginAPI) {
         debug(`[Hindsight] extractRecallQuery result length: ${extracted.length}`);
         const recallContextTurns = pluginConfig.recallContextTurns ?? 1;
         const recallMaxQueryChars = pluginConfig.recallMaxQueryChars ?? 800;
-        const sessionMessages = event.context?.sessionEntry?.messages ?? event.messages ?? [];
+        const sessionMessages = withoutPluginSteering(
+          event.context?.sessionEntry?.messages ?? event.messages ?? []
+        );
         const messageCount = sessionMessages.length;
         debug(
           `[Hindsight] event.messages count: ${messageCount}, roles: ${sessionMessages.map((m: any) => m.role).join(",")}`
@@ -2474,11 +3167,13 @@ export default function (api: MoltbotPluginAPI) {
         }
 
         await clientGlobal.waitForReady();
+        if (!isCurrentRecall()) return;
 
         // Get client configured for this context's bank (async to handle mission setup)
         const client = await clientGlobal.getClientForContext(resolvedCtxForRecall);
+        if (!isCurrentRecall()) return;
         if (!client) {
-          debug("[Hindsight] Client not initialized, skipping auto-recall");
+          log.warn("client not initialized, skipping auto-recall for this turn");
           return;
         }
 
@@ -2502,15 +3197,24 @@ export default function (api: MoltbotPluginAPI) {
               budget: pluginConfig.recallBudget,
               types: pluginConfig.recallTypes,
               preferObservations: pluginConfig.preferObservations,
+              minScores: pluginConfig.recallMinScores,
             },
-            recallTimeoutMs
+            recallTimeoutMs,
+            recallLifecycle.signal
           );
           inflightRecalls.set(recallKey, recallPromise);
-          void recallPromise.catch(() => {}).finally(() => inflightRecalls.delete(recallKey));
+          void recallPromise
+            .catch(() => {})
+            .finally(() => {
+              // An old generation can settle after start() installed a successor.
+              if (inflightRecalls.get(recallKey) === recallPromise)
+                inflightRecalls.delete(recallKey);
+            });
         }
 
         const recallStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
         const response = await recallPromise;
+        if (!isCurrentRecall()) return;
         const recallElapsedMs = pluginConfig.debugPerfTiming ? Date.now() - recallStart : 0;
 
         if (!response.results || response.results.length === 0) {
@@ -2583,14 +3287,30 @@ ${memoriesFormatted}
             `[Hindsight] Auto-recall timed out after ${pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS}ms, skipping memory injection`
           );
         } else if (error instanceof Error && error.name === "AbortError") {
-          log.warn(
-            `[Hindsight] Auto-recall aborted after ${pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS}ms, skipping memory injection`
-          );
+          // An AbortError now has two sources. The deadline is handled above as a
+          // TimeoutError; this branch is reached when the service was stopped or
+          // restarted mid-recall, which is not a timeout — quoting recallTimeoutMs
+          // there reports a deadline that never elapsed, with a number unrelated
+          // to the time actually spent. (#4450)
+          if (recallLifecycle.signal?.aborted) {
+            debug("[Hindsight] Auto-recall cancelled: service stopped, skipping memory injection");
+          } else {
+            log.warn(
+              `[Hindsight] Auto-recall aborted after ${pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS}ms, skipping memory injection`
+            );
+          }
+        } else if (bankNotWrittenYet(error)) {
+          // A new bank's first turn: nothing retained yet, so nothing to recall.
+          debug("[Hindsight] Auto-recall: bank has no memories yet, skipping memory injection");
         } else {
           log.error("auto-recall error", error);
         }
         return;
       }
+    };
+    api.on("before_prompt_build", autoRecall, {
+      timeoutMs:
+        (pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS) + RECALL_HOOK_TIMEOUT_MARGIN_MS,
     });
 
     // Shared retain path for `agent_end` (per-turn cadence) and `session_end`
@@ -2606,13 +3326,7 @@ ${memoriesFormatted}
       const force = retainOptions.force === true;
       const hookName = retainOptions.hookName;
       const retainGeneration = serviceGeneration;
-      const retainController = serviceAbortController;
-      const retainSignal = retainController?.signal;
-      const retainLifecycleIsCurrent = () =>
-        retainController !== null &&
-        serviceAbortController === retainController &&
-        retainGeneration === serviceGeneration &&
-        !retainSignal?.aborted;
+      const { signal: retainSignal, isCurrent: retainLifecycleIsCurrent } = captureHookLifecycle();
       if (!retainLifecycleIsCurrent()) return;
       // Optional perf instrumentation (#1406). Only emitted when an actual
       // retain RPC fires; the many early-return skip paths are not measured.
@@ -2626,6 +3340,19 @@ ${memoriesFormatted}
           (eventSessionKey
             ? ({ sessionKey: eventSessionKey } as PluginHookAgentContext)
             : undefined);
+
+        // Taken (and cleared) before any skip below, so the next run marks its own start.
+        const runStartKey = effectiveCtx?.sessionKey;
+        const runStart =
+          !force && runStartKey && runStartBySession.has(runStartKey)
+            ? runStartBySession.get(runStartKey)
+            : undefined;
+        const runUserText =
+          !force && runStartKey ? runUserTextBySession.get(runStartKey) : undefined;
+        if (!force && runStartKey) {
+          runStartBySession.delete(runStartKey);
+          runUserTextBySession.delete(runStartKey);
+        }
 
         // Check if this provider is excluded
         if (
@@ -2641,6 +3368,10 @@ ${memoriesFormatted}
         // Session pattern filtering
         const agentEndSessionKey = effectiveCtx?.sessionKey;
         if (agentEndSessionKey) {
+          if (isActiveMemoryChildSession(agentEndSessionKey)) {
+            debug(`[Hindsight] Skipping retain: Active Memory child turn '${agentEndSessionKey}'`);
+            return;
+          }
           const ignorePatterns = compileSessionPatterns(pluginConfig.ignoreSessionPatterns ?? []);
           if (
             ignorePatterns.length > 0 &&
@@ -2715,10 +3446,18 @@ ${memoriesFormatted}
           return;
         }
 
-        if (
-          !Array.isArray(event.context?.sessionEntry?.messages ?? event.messages) ||
-          (event.context?.sessionEntry?.messages ?? event.messages ?? []).length === 0
-        ) {
+        // Resolved once: `session_end` carries no transcript, so the forced flush
+        // has to fetch it. Without this the guard below ended every session-close
+        // flush before it began. (#4341)
+        let eventMessages = event.context?.sessionEntry?.messages ?? event.messages;
+        if (force && (!Array.isArray(eventMessages) || eventMessages.length === 0)) {
+          eventMessages = await sessionEndMessages(event, ctx?.endedTranscript);
+          if (Array.isArray(eventMessages)) {
+            debug(`[Hindsight Hook] session_end: read ${eventMessages.length} messages`);
+          }
+        }
+
+        if (!Array.isArray(eventMessages) || eventMessages.length === 0) {
           debug("[Hindsight Hook] No messages in event, skipping retention");
           return;
         }
@@ -2730,7 +3469,7 @@ ${memoriesFormatted}
 
         // Chunked retention: skip non-Nth turns and use a sliding window when firing
         const retainEveryN = pluginConfig.retainEveryNTurns ?? 1;
-        const allMessages = event.context?.sessionEntry?.messages ?? event.messages ?? [];
+        const allMessages = withoutPluginSteering(eventMessages);
         let messagesToRetain = allMessages;
         let retainFullWindow = false;
 
@@ -2795,6 +3534,37 @@ ${memoriesFormatted}
           return;
         }
 
+        // Each `/new` or `/reset` starts a new document, and a window never reaches back
+        // past it (#4622). session_end flushes the turns the last agent_end counted: on a
+        // reset the host has already opened the next window, so it reuses that agent_end's
+        // document, and its transcript (`endedTranscript`) already stops at the boundary.
+        const resetKey = effectiveCtx?.sessionKey || "session";
+        let resetId: string | undefined;
+        if (force) {
+          resetId = resetIdBySession.get(resetKey);
+          resetIdBySession.delete(resetKey);
+        } else {
+          const window = await readResetWindow(
+            resolvedCtxForRetain,
+            retainFullWindow ? messagesToRetain.length : 1
+          );
+          resetId = window?.resetId;
+          setCappedMapValue(resetIdBySession, resetKey, resetId);
+          // The window counts the transcript from the boundary on; the newest that many
+          // messages of the snapshot are the ones after it.
+          const windowSize = window?.messageCount;
+          if (
+            retainFullWindow &&
+            windowSize !== undefined &&
+            windowSize < messagesToRetain.length
+          ) {
+            debug(
+              `[Hindsight Hook] Dropping ${messagesToRetain.length - windowSize} messages from before the last reset`
+            );
+            messagesToRetain = messagesToRetain.slice(messagesToRetain.length - windowSize);
+          }
+        }
+
         const inlineRetainTags = normalizeRetainTags(
           messagesToRetain.flatMap((msg: any) => {
             if (msg?.role !== "user") {
@@ -2817,10 +3587,31 @@ ${memoriesFormatted}
           })
         );
 
+        const runStartIdx = retainFullWindow
+          ? undefined
+          : retainStartIndex(messagesToRetain, runStart);
+        if (runStart !== undefined && runStartIdx === undefined) {
+          debug(
+            "[Hindsight Hook] Run start not found in transcript, retaining from the last user message"
+          );
+        }
+        if (
+          runStartIdx !== undefined &&
+          runUserText &&
+          !messagesToRetain.slice(runStartIdx).some((m: any) => m?.role === "user")
+        ) {
+          debug("[Hindsight Hook] Run has no user message in its snapshot, restoring its request");
+          messagesToRetain = [
+            ...messagesToRetain.slice(0, runStartIdx),
+            { role: "user", content: runUserText },
+            ...messagesToRetain.slice(runStartIdx),
+          ];
+        }
         const retention = prepareRetentionTranscript(
           messagesToRetain,
           pluginConfig,
-          retainFullWindow
+          retainFullWindow,
+          runStartIdx
         );
         if (!retention) {
           debug("[Hindsight Hook] No messages to retain (filtered/short/no-user)");
@@ -2846,17 +3637,17 @@ ${memoriesFormatted}
         // Get client configured for this context's bank (async to handle mission setup)
         const client = await clientGlobal.getClientForContext(resolvedCtxForRetain);
         if (!retainLifecycleIsCurrent()) return;
-        if (!client) {
-          log.warn("client not initialized, skipping retain");
-          return;
-        }
 
         // Use the cached capability, and only pay for a /version round trip while
         // it is still unknown. Probing on every retain would put an extra
         // request in front of every turn, and the answer changes at most once
         // per server restart — the queue flush re-probes on its own timer.
+        // The probe also refreshes append support, so it runs before the request
+        // is built: once a start probe that got no answer is answered here, this
+        // turn already goes to the session document (#7066). No client means
+        // the API is down and the turn is queued, so there is nothing to ask.
         const retainOperationIdCapability =
-          usingExternalApi && asyncRetainOperationIdCapability === "unknown"
+          client && asyncRetainOperationIdCapability === "unknown"
             ? await refreshQueueOperationIdCapability(retainGeneration, retainSignal)
             : asyncRetainOperationIdCapability;
         if (!retainLifecycleIsCurrent()) return;
@@ -2875,8 +3666,23 @@ ${memoriesFormatted}
             tags: inlineRetainTags,
             appendSupported: supportsUpdateModeAppend,
             operationId: createAsyncRetainOperationId(),
+            resetId,
           }
         );
+
+        if (!client) {
+          // No client means the API was unreachable at start or at lazy init: the
+          // exact case the queue exists for, so don't drop the turn. (#6196)
+          if (retainQueue) {
+            retainQueue.enqueue(bankId, retainRequest, retainRequest.metadata);
+            log.warn(
+              `API unreachable — retain queued (${retainQueue.size()} pending, bank: ${bankId}): client not initialized`
+            );
+          } else {
+            log.warn("client not initialized and no retain queue, skipping retain");
+          }
+          return;
+        }
 
         // Retain to Hindsight
         debug(
@@ -2910,7 +3716,7 @@ ${memoriesFormatted}
         } catch (retainError) {
           if (!retainLifecycleIsCurrent()) return;
           retainElapsedMs = pluginConfig.debugPerfTiming ? Date.now() - retainStart : 0;
-          // Queue the failed retain for later delivery (external API mode only)
+          // Queue the failed retain for later delivery
           if (retainQueue) {
             retainQueue.enqueue(bankId, retainRequest, retainRequest.metadata);
             retainOutcome = "queued";
@@ -2952,53 +3758,107 @@ ${memoriesFormatted}
     debug("[Hindsight] Hooks registered");
     log.info("agent hooks registered");
 
-    // Register knowledge tools (opt-in via enableKnowledgeTools config flag)
-    if (pluginConfig.enableKnowledgeTools && typeof api.registerTool === "function") {
-      try {
-        const apiUrl = (() => {
-          const ext = detectExternalApi(pluginConfig);
-          return ext?.apiUrl || `http://localhost:${pluginConfig.apiPort || 9077}`;
-        })();
-        const apiToken = pluginConfig.hindsightApiToken || undefined;
-
-        // Factory: called per session with agent context, returns tools scoped to that bank.
-        // Identity is resolved the same way as auto-recall/retain so PluginToolContext
-        // (which lacks senderId/messageProvider) still routes to the per-user bank.
-        const factory = (ctx: PluginToolContext) => {
-          const resolution = resolveBankIdForKnowledgeTools(ctx, pluginConfig);
-          const tools = createKnowledgeTools({
-            apiUrl,
-            apiToken,
-            bankId: resolution.bankId,
-          });
-          return tools.map((t) => ({
-            name: t.name,
-            label: t.label,
-            description: t.description,
-            parameters: t.parameters,
-            async execute(_id: string, params: Record<string, unknown>) {
-              if (resolution.identityError) {
-                return {
-                  content: [{ type: "text", text: resolution.identityError }],
-                  details: {},
-                };
-              }
-              const config = currentPluginConfig || pluginConfig;
-              await ensureBankDefaultsApplied(resolution.bankId, config);
-              return { ...(await t.execute(params)), details: {} };
+    // OpenClaw's own memory surfaces read through this when Hindsight holds the
+    // memory slot; without it they all report "memory plugin unavailable". (#4916)
+    api.registerMemoryCapability?.({
+      providerRuntime: createMemoryProviderRuntime({
+        providerId: "hindsight-openclaw",
+        agentBank: (agentId) => agentOnlyBankId(agentId, currentPluginConfig || pluginConfig),
+        recall: async (bankId, query, signal) => {
+          const live = await readyClient();
+          if (!live) throw new Error("Hindsight client is not initialized");
+          const config = currentPluginConfig || pluginConfig;
+          const response = await scopeClient(live.client, bankId).recall(
+            {
+              query,
+              maxTokens: config.recallMaxTokens,
+              budget: config.recallBudget,
+              types: config.recallTypes,
             },
+            config.recallTimeoutMs,
+            signal
+          );
+          return (response.results ?? []).map((r) => ({
+            id: r.id,
+            text: r.text,
+            score: r.scores?.final,
           }));
-        };
+        },
+        getMemory: async (bankId, memoryId, signal) => {
+          const live = await readyClient();
+          if (!live) throw new Error("Hindsight client is not initialized");
+          const res = await fetch(
+            `${live.options.baseUrl.replace(/\/$/, "")}/v1/default/banks/${encodeURIComponent(bankId)}/memories/${encodeURIComponent(memoryId)}`,
+            { headers: authHeaders(live.options), signal }
+          );
+          if (res.status === 404) return null;
+          if (!res.ok) throw new Error(`Hindsight memory lookup failed: HTTP ${res.status}`);
+          const body = (await res.json()) as { text?: unknown };
+          return typeof body.text === "string" ? body.text : null;
+        },
+        healthy: async () => {
+          const live = await readyClient().catch(() => null);
+          if (!live) return false;
+          // Bounded: OpenClaw's status call waits on this, and a hung API must read
+          // as unavailable rather than hang the Memory page.
+          const res = await fetch(`${live.options.baseUrl.replace(/\/$/, "")}/health`, {
+            headers: authHeaders(live.options),
+            signal: AbortSignal.timeout(5000),
+          }).catch(() => null);
+          return res?.ok === true;
+        },
+      }),
+      // Active Memory's deep-recall turn runs only the tools named here; without
+      // them it falls back to memory-core's tools, which are gone once Hindsight
+      // owns the memory slot. (#6303)
+      // Not hindsight_reflect: its LLM rounds run the child past Active Memory's
+      // timeout, so it ends with no summary at all.
+      recallToolNames: ["hindsight_recall"],
+    });
 
-        api.registerTool(factory, {
-          names: [...TOOL_NAMES],
-          optional: false,
-        });
-        log.info("knowledge tools registered");
-      } catch (err) {
-        log.warn(`knowledge tools registration failed: ${err}`);
-      }
+    // Deprecated tool names, remove in 2.x: an allow/deny list naming an old tool no longer matches.
+    for (const old of oldToolNamesIn(api.config)) {
+      log.warn(
+        `config names the tool ${old}, which is now ${RENAMED_TOOL_NAMES[old]}: rename it there`
+      );
     }
+    // Hermes's agent tools on this session's own bank. (#5635)
+    api.registerTool?.(
+      (toolCtx) =>
+        createHindsightTools(
+          {
+            bankFor: (ctx) => {
+              const config = currentPluginConfig || pluginConfig;
+              // The same identity resolution auto-recall runs, so the tools land on its bank.
+              const { resolvedCtx, skipReason } = resolveAndCacheIdentity({
+                sessionKey: ctx.sessionKey,
+                ctx: {
+                  agentId: ctx.agentId,
+                  sessionKey: ctx.sessionKey,
+                  workspaceDir: ctx.workspaceDir,
+                },
+                senderIdHint: ctx.requesterSenderId,
+                // Control UI session keys carry no provider, and message_received
+                // does not fire for them, so the run's surface is the only one. (#6572)
+                dispatchChannel: ctx.messageChannel,
+                pluginConfig: config,
+              });
+              return skipReason
+                ? { error: skipReason.detail }
+                : { bankId: deriveBankId(resolvedCtx, config) };
+            },
+            clientFor: async (bankId) => {
+              const live = await readyClient();
+              if (!live) throw new Error("Hindsight client is not initialized");
+              await ensureBankDefaultsApplied(bankId, currentPluginConfig || pluginConfig);
+              return live.client;
+            },
+            config: () => currentPluginConfig || pluginConfig,
+          },
+          toolCtx
+        ),
+      { names: HINDSIGHT_TOOL_NAMES }
+    );
   } catch (error) {
     log.error("plugin loading error", error);
     if (error instanceof Error) {
@@ -3060,22 +3920,32 @@ export function buildRetainRequest(
     appendSupported?: boolean;
     /** Stable UUID allocated before the initial asynchronous retain request. */
     operationId?: string;
+    /** The session's reset generation (`readResetWindow`); one document per generation. */
+    resetId?: string;
   }
 ): RetainRequest {
   const resolvedCtx = resolveSessionIdentity(effectiveCtx);
   const parsedSession = resolvedCtx?.sessionKey ? parseSessionKey(resolvedCtx.sessionKey) : {};
   const turnIndex = options?.turnIndex ?? nextDocumentSequence(resolvedCtx);
   const retentionScope = options?.retentionScope || "turn";
-  const documentBase = getSessionDocumentBase(resolvedCtx);
+  // A session never reset keeps the id it always had, so upgrading does not split
+  // documents that already exist. (#4622)
+  const documentBase = options?.resetId
+    ? `${getSessionDocumentBase(resolvedCtx)}:reset:${sanitizeDocumentIdPart(options.resetId, "reset")}`
+    : getSessionDocumentBase(resolvedCtx);
   const documentKind = retentionScope === "window" ? "window" : "turn";
   // Retains are session-scoped: all turns accumulate under one document id when
   // the API can append. On legacy APIs without append support, every retain on
   // the same id would silently overwrite prior turns (behavior pre-#932), so
   // fall back to per-turn ids there.
   const useSessionScopedDoc = options?.appendSupported === true;
+  // The fallback id carries a per-process boot token because `turnIndex` comes
+  // from an in-memory counter: without it, a host restart replays
+  // `…:turn:000001` onto the previous cycle's document and `update_mode:
+  // 'replace'` deletes what was there. (#3686)
   const documentId = useSessionScopedDoc
     ? documentBase
-    : `${documentBase}:${documentKind}:${String(turnIndex).padStart(6, "0")}`;
+    : `${documentBase}:${documentKind}:${getDocumentIdBootToken()}:${String(turnIndex).padStart(6, "0")}`;
   const provider = effectiveCtx?.messageProvider || parsedSession.provider;
   const channelId = sanitizeChannelId(effectiveCtx?.channelId, provider) || parsedSession.channel;
   const channelType = effectiveCtx?.messageProvider;
@@ -3093,11 +3963,20 @@ export function buildRetainRequest(
         ? pluginConfig.retainContext.trim()
         : DEFAULT_RETAIN_CONTEXT,
     metadata: {
-      retained_at: new Date(now).toISOString(),
-      message_count: String(messageCount),
+      // An append stamps its metadata on every memory the session document already has, so
+      // values that change per call would rewrite all of them each turn (#6241). Appends omit them.
+      ...(useSessionScopedDoc
+        ? {}
+        : {
+            retained_at: new Date(now).toISOString(),
+            message_count: String(messageCount),
+            turn_index: String(turnIndex),
+            ...(options?.windowTurns !== undefined
+              ? { window_turns: String(options.windowTurns) }
+              : {}),
+          }),
       source: pluginConfig.retainSource || "openclaw",
       retention_scope: retentionScope,
-      turn_index: String(turnIndex),
       session_key: resolvedCtx?.sessionKey,
       agent_id: resolvedCtx?.agentId || parsedSession.agentId,
       provider,
@@ -3105,7 +3984,6 @@ export function buildRetainRequest(
       channel_id: channelId,
       thread_id: threadId,
       sender_id: resolvedCtx?.senderId,
-      ...(options?.windowTurns !== undefined ? { window_turns: String(options.windowTurns) } : {}),
     },
     tags: mergedTags.length > 0 ? mergedTags : undefined,
     ...(options?.operationId ? { operationId: options.operationId } : {}),
@@ -3113,10 +3991,79 @@ export function buildRetainRequest(
   };
 }
 
+/** A message's identity across hooks: the same message serializes the same way. */
+function messageFingerprint(message: unknown): string {
+  return createHash("sha256")
+    .update(JSON.stringify(message) ?? "")
+    .digest("hex");
+}
+
+/**
+ * Drops the messages a host plugin pushed into a running turn (OpenClaw's Advisor
+ * steering a run off course): role "user", but text no user wrote. Kept, they were
+ * stored as the user's words, moved where a run's retention starts, and counted as
+ * turns (#6918). OpenClaw stamps them with `__openclaw.pluginSteering`. `display:
+ * false` and `internal_system` provenance are not used as signals: OpenClaw also sets
+ * them on real requests (goal resumes, cron prompts, agent-run prompts).
+ */
+export function withoutPluginSteering<T>(messages: T[]): T[] {
+  return messages.filter((m: any) => m?.__openclaw?.pluginSteering === undefined);
+}
+
+function messageText(message: any): string {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((block: any) => block?.type === "text" && typeof block?.text === "string")
+    .map((block: any) => block.text)
+    .join("\n");
+}
+
+/**
+ * Where a run starts, from the messages before_prompt_build sees: the fingerprint
+ * of the last message the session already had, or null when it had none.
+ *
+ * Saving only from the last user message lost every message before it whenever
+ * one run held more than one user message — a user writing again while the agent
+ * was still working (OpenClaw steering) — so the first request and the agent's
+ * work on it never reached memory (#5569). agent_end saves from this marker instead.
+ * The current request may already be the last message; it belongs to this run.
+ */
+export function runStartMarker(messages: unknown[], currentUserMessage?: string): string | null {
+  let end = messages.length;
+  const last: any = messages[end - 1];
+  if (
+    last?.role === "user" &&
+    typeof currentUserMessage === "string" &&
+    messageText(last).trim() === currentUserMessage.trim()
+  ) {
+    end -= 1;
+  }
+  return end > 0 ? messageFingerprint(messages[end - 1]) : null;
+}
+
+/**
+ * The index of the run's first message in `messages`, or undefined when the run
+ * start is unknown or no longer in the transcript (compaction rewrote it).
+ */
+export function retainStartIndex(
+  messages: unknown[],
+  marker: string | null | undefined
+): number | undefined {
+  if (marker === undefined) return undefined;
+  if (marker === null) return 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messageFingerprint(messages[i]) === marker) return i + 1;
+  }
+  return undefined;
+}
+
 export function prepareRetentionTranscript(
   messages: any[],
   pluginConfig: PluginConfig,
-  retainFullWindow = false
+  retainFullWindow = false,
+  runStartIdx?: number
 ): { transcript: string; messageCount: number } | null {
   if (!messages || messages.length === 0) {
     return null;
@@ -3127,7 +4074,8 @@ export function prepareRetentionTranscript(
     // Chunked retention: retain the full sliding window (already sliced by caller)
     targetMessages = messages;
   } else {
-    // Default: retain only the last turn (user message + assistant responses)
+    // Default: retain this run — from its start when known, else from the last
+    // user message. Never later than the last user message.
     let lastUserIdx = -1;
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i].role === "user") {
@@ -3138,7 +4086,9 @@ export function prepareRetentionTranscript(
     if (lastUserIdx === -1) {
       return null; // No user message found in turn
     }
-    targetMessages = messages.slice(lastUserIdx);
+    targetMessages = messages.slice(
+      runStartIdx === undefined ? lastUserIdx : Math.min(runStartIdx, lastUserIdx)
+    );
   }
 
   const format = pluginConfig.retainFormat ?? "json";
@@ -3210,7 +4160,34 @@ export function prepareRetentionTranscript(
 // loops on Hindsight's own MCP surface. Mirrors the claude-code integration.
 const OPERATIONAL_TOOL_PATTERN =
   /(?:recall|retain|reflect|search|extract|create_|delete_|update_|get_|list_)/i;
+// OpenClaw's tool-search mode exposes discovery as tools of their own; their
+// results are tool names, descriptions and schemas — the harness, not the
+// conversation (#6893). `tool_call` is a real invocation and stays.
+const DISCOVERY_TOOL_NAMES = new Set(["tool_search", "tool_describe"]);
+// OpenClaw code mode (2026.11+) hides every tool behind one `exec` tool that
+// runs JavaScript (`arguments.code`; the shell `exec` takes `command` instead).
+// Discovery happens inside that code: `catalog.search(q)`, `<tool>.describe()`,
+// `API.read(file)`. Retaining those cells turned tool descriptions into memories
+// ("The tool 'hindsight_reflect' synthesizes…") that crowded out real facts in
+// recall (#6893). The plugin's own `hindsight_*` tools are called the same way.
+// Matching on the code also drops a cell that finds a tool and calls it in one
+// go; the assistant's reply still records what was done.
+const CODE_MODE_SKIP_PATTERN =
+  /\bcatalog\.search\s*\(|\.describe\s*\(|\bAPI\.read\s*\(|\bhindsight_\w+\s*\(/;
 const TOOL_RESULT_MAX_CHARS = 2000;
+
+/**
+ * Tool calls left out of the retained transcript, call and result both:
+ * Hindsight's own tools (operational `mcp__*` ones and the plugin's native
+ * `hindsight_*` ones — their results are memories already, so retaining them
+ * again is a feedback loop) and OpenClaw's tool discovery.
+ */
+function isUnretainedToolCall(name: string, args: unknown): boolean {
+  if (name.startsWith("mcp__")) return OPERATIONAL_TOOL_PATTERN.test(name.split("__").pop() ?? "");
+  if (name.startsWith("hindsight_") || DISCOVERY_TOOL_NAMES.has(name)) return true;
+  const code = (args as { code?: unknown } | null | undefined)?.code;
+  return name === "exec" && typeof code === "string" && CODE_MODE_SKIP_PATTERN.test(code);
+}
 
 /**
  * Build an Anthropic-shaped message array from OpenClaw's session messages.
@@ -3230,10 +4207,24 @@ function buildAnthropicStructuredMessages(
 ): Array<{ role: string; content: any[]; timestamp?: string }> {
   const allowedRoles = new Set(pluginConfig.retainRoles || ["user", "assistant"]);
   const out: Array<{ role: string; content: any[]; timestamp?: string }> = [];
+  // A result arrives as its own message, linked to its call only by id.
+  const skippedCallIds = new Set<string>();
+  for (const msg of messages) {
+    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    for (const block of msg.content) {
+      if (
+        block?.type === "toolCall" &&
+        typeof block.id === "string" &&
+        isUnretainedToolCall(String(block.name), block.arguments)
+      )
+        skippedCallIds.add(block.id);
+    }
+  }
 
   for (const msg of messages) {
     const rawRole = msg?.role;
     if (rawRole === "toolResult") {
+      if (skippedCallIds.has(msg.toolCallId)) continue;
       const toolResultBlock = buildToolResultBlock(msg);
       if (!toolResultBlock) continue;
       // Fold tool_result into a synthetic user message (Anthropic convention),
@@ -3302,9 +4293,7 @@ function extractStructuredBlocks(content: any, role: string): any[] {
       if (cleaned) blocks.push({ type: "text", text: cleaned });
     } else if (blockType === "toolCall" && role === "assistant") {
       const name = typeof block.name === "string" ? block.name : "unknown";
-      // Skip Hindsight's own MCP operational tools to avoid feedback loops.
-      if (name.startsWith("mcp__") && OPERATIONAL_TOOL_PATTERN.test(name.split("__").pop() ?? ""))
-        continue;
+      if (isUnretainedToolCall(name, block.arguments)) continue;
       const input = block.arguments && typeof block.arguments === "object" ? block.arguments : {};
       const id = typeof block.id === "string" ? block.id : undefined;
       const toolUse: any = { type: "tool_use", name, input };
