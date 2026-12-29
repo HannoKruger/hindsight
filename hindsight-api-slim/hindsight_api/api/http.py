@@ -4917,6 +4917,7 @@ def create_app(
                 poll_interval_ms=config.worker_poll_interval_ms,
                 schema=schema,
                 tenant_extension=memory._tenant_extension,
+                max_retries=config.worker_max_retries,
                 max_slots=config.worker_max_slots,
                 slot_reservations=config.worker_slot_reservations,
                 consolidation_bank_priority=config.worker_consolidation_bank_priority or None,
