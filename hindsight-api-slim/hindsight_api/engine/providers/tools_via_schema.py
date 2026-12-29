@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -295,6 +296,42 @@ def schema_format(held: ResponseSchema) -> type[SchemaFormat]:
     return type(held.name, (SchemaFormat,), {"schema": held.schema})
 
 
+def is_tool_turn(response_format: Any) -> bool:
+    return isinstance(response_format, type) and issubclass(response_format, SchemaFormat)
+
+
+_WRITTEN_CALL = re.compile(r"\s*(?:<tool_call>\s*)?<function=([^>\s]+)>(.*?)</function>", re.DOTALL)
+_WRITTEN_ARGUMENT = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+
+
+def written_call_reply(response_format: Any, content: str) -> str | None:
+    """A tool turn answered with Qwen's call written out as text, as the reply the schema asked for.
+
+    Qwen writes ``<tool_call><function=name><parameter=key>value</parameter></function></tool_call>``
+    whenever functions are described to it. An engine turns that into ``tool_calls`` only for a
+    request that declares ``tools``, which a tool turn never does, so the text arrives as content.
+    """
+    written = _WRITTEN_CALL.match(content or "") if is_tool_turn(response_format) else None
+    if written is None:
+        return None
+    name, body = written.groups()
+    turn = current_schema_tool_turn()
+    declared = next((_function(tool) for tool in (turn.tools if turn else []) if _function(tool)["name"] == name), {})
+    properties = declared.get("parameters", {}).get("properties", {})
+    arguments = {
+        key: value if properties.get(key, {}).get("type") == "string" else _json_or_text(value)
+        for key, value in _WRITTEN_ARGUMENT.findall(body)
+    }
+    return json.dumps({"call": {"name": name, "arguments": arguments}}, ensure_ascii=False)
+
+
+def _json_or_text(value: str) -> Any:
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
 def native_call_reply(response_format: Any, tool_calls: Any) -> str | None:
     """A tool turn answered with a native call, as the reply the schema asked for.
 
@@ -313,7 +350,7 @@ def native_call_reply(response_format: Any, tool_calls: Any) -> str | None:
     LiteLLM (Bedrock). GitHub Copilot answers through an agent session with no tool-call field,
     and xAI's typed reply parses none; neither serves a model seen doing this.
     """
-    if not (isinstance(response_format, type) and issubclass(response_format, SchemaFormat)) or not tool_calls:
+    if not is_tool_turn(response_format) or not tool_calls:
         return None
     first = tool_calls[0]
     function = first.get("function") if isinstance(first, dict) else getattr(first, "function", None)

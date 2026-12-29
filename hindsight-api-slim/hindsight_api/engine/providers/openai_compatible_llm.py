@@ -74,7 +74,12 @@ from hindsight_api.engine.providers.openai_compatible_headers import (
     with_openai_compatible_user_agent,
     with_openrouter_attribution,
 )
-from hindsight_api.engine.providers.tools_via_schema import native_call_reply, with_schema_on_turn
+from hindsight_api.engine.providers.tools_via_schema import (
+    is_tool_turn,
+    native_call_reply,
+    with_schema_on_turn,
+    written_call_reply,
+)
 from hindsight_api.engine.remote_retry import jittered_backoff
 from hindsight_api.engine.response_models import (
     BatchRequest,
@@ -1538,7 +1543,9 @@ class OpenAICompatibleLLM(LLMInterface):
                         "type": "json_schema",
                         "json_schema": {"name": "response", "strict": False, "schema": schema},
                     }
-                elif self._supports_json_mode(scope):
+                # Strata checks JSON mode only after the model has written its reply, and answers 502
+                # when that is a call in the model's own format, which written_call_reply can read.
+                elif self._supports_json_mode(scope) and not is_tool_turn(response_format):
                     call_params["messages"] = _ensure_json_word_in_user_message(call_params["messages"])
                     call_params["response_format"] = {"type": "json_object"}
 
@@ -1597,6 +1604,7 @@ class OpenAICompatibleLLM(LLMInterface):
                     content = _strip_reasoning_tags(content)
                     if len(content) < original_len:
                         logger.debug(f"Stripped {original_len - len(content)} chars of reasoning tokens")
+                    content = written_call_reply(response_format, content) or content
 
                     # Fences (MiniMax, some Ollama models, Claude via proxies) are stripped and
                     # small slips repaired locally instead of paid for with a retry (#7231). The
